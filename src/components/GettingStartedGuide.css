@@ -1,0 +1,143 @@
+/* DRIPZ V4 — compact standalone artwork and copy panels. */
+.dripz-guide-overlay {
+  position:fixed; inset:0; z-index:2147483001; display:grid; place-items:center;
+  padding:14px; box-sizing:border-box; background:rgba(3,4,10,.78);
+  backdrop-filter:blur(13px); -webkit-backdrop-filter:blur(13px);
+  color:#f7f5ff; font-family:inherit; overscroll-behavior:contain;
+}
+.dripz-guide-overlay *, .dripz-guide-overlay *::before, .dripz-guide-overlay *::after {box-sizing:border-box}
+.dripz-guide-dialog {
+  /* Make the optional transparent PNG stronger or softer here (0 to 1). */
+  --guide-intro-opacity:.34;
+  --guide-card-color:#a88bf5;
+  isolation:isolate; position:relative; display:flex; flex-direction:column;
+  width:min(410px,100%); max-height:calc(100vh - 28px); max-height:calc(100dvh - 28px);
+  min-width:0; overflow:hidden; border:1px solid #c6b6ef38; border-radius:23px; outline:none;
+  background:radial-gradient(ellipse at 50% 4%,#332841 0%,transparent 55%),linear-gradient(153deg,#1b1927,#10111c 68%,#0e1019);
+  box-shadow:inset 0 1px 0 #fff2,0 28px 80px #000b,0 0 54px #856bc318;
+  animation:dripz-guide-enter .23s cubic-bezier(.2,.75,.25,1) both;
+}
+/* The texture is behind every interaction. No image can intercept clicks. */
+.dripz-guide-intro-overlay {
+  position:absolute; inset:0; z-index:-2; width:100%; height:100%;
+  object-fit:cover; object-position:center; opacity:var(--guide-intro-opacity);
+  pointer-events:none; user-select:none;
+}
+.dripz-guide-intro-overlay[hidden] {display:none!important}
+.dripz-guide-dialog::before {
+  content:""; position:absolute; inset:0; z-index:-1; pointer-events:none;
+  background:radial-gradient(ellipse at 50% 30%,color-mix(in srgb,var(--guide-card-color) 13%,transparent),transparent 58%),
+    linear-gradient(180deg,#10111b1f,transparent 39%,#10111b75 100%);
+}
+.dripz-guide-dialog::after {
+  content:""; position:absolute; z-index:2; pointer-events:none; inset:0; border-radius:inherit;
+  box-shadow:inset 0 1px 0 #fff1,inset 0 -1px 0 #ffffff08;
+}
+@keyframes dripz-guide-enter {from{opacity:0;transform:translateY(6px) scale(.98)}to{opacity:1;transform:none}}
+.dripz-guide-header {display:flex; flex:0 0 auto; align-items:center; justify-content:space-between; gap:10px; padding:18px 18px 13px}
+.dripz-guide-header-text {min-width:0}
+.dripz-guide-title {color:#afaabd; font-size:10px; font-weight:700; margin:0 0 5px; letter-spacing:.08em; text-transform:uppercase}
+.dripz-guide-header h2 {font-size:clamp(18px,4.5vw,23px); color:#f7f6fd; font-weight:800; letter-spacing:-.035em; margin:0; line-height:1.2; overflow-wrap:anywhere}
+.dripz-guide-header-actions {display:flex; flex:none; align-items:center; gap:9px}
+.dripz-guide-count {white-space:nowrap; font-size:12px; color:#d9d6e9; font-weight:700; font-variant-numeric:tabular-nums}
+.dripz-guide-count span {color:#777286; margin:0 1px}
+.dripz-guide-overlay button {color:inherit; font:inherit; cursor:pointer; transition:background .18s,border-color .18s,box-shadow .18s,transform .18s}
+.dripz-guide-overlay button:focus-visible {outline:2px solid #c2aaff; outline-offset:3px}
+.dripz-guide-overlay button:not(:disabled):active {transform:scale(.97)}
+.dripz-guide-close {width:34px;height:34px;display:grid;place-items:center;flex:none;border:1px solid #d4d2ef29;border-radius:50%;background:#ffffff08;color:#cac7db;padding:0}
+.dripz-guide-close:hover {background:#ffffff17;border-color:#d4d2ef55}
+.dripz-guide-progress {flex:0 0 auto;height:3px;display:flex;gap:4px;margin:0 18px}
+.dripz-guide-progress span {flex:1;border-radius:5px;background:#383344}
+.dripz-guide-progress span.done {background:#806d9e}
+.dripz-guide-progress span.current {background:linear-gradient(90deg,color-mix(in srgb,var(--guide-card-color) 85%,white),#f5edff);box-shadow:0 0 10px color-mix(in srgb,var(--guide-card-color) 60%,transparent)}
+.dripz-guide-scroll {
+  overflow:auto;min-height:0;min-width:0;padding:19px 18px 15px;
+  overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#51465f transparent;
+}
+/* Layout only. No border, background, shadow or padding around both panels. */
+.dripz-guide-slide {display:flex;flex-direction:column;align-items:center;gap:14px;min-width:0;animation:dripz-guide-slide .2s ease-out both}
+@keyframes dripz-guide-slide {from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.dripz-guide-art {
+  position:relative;isolation:isolate;overflow:hidden;display:grid;place-items:center;
+  flex:none;width:min(184px,100%);aspect-ratio:1/1;border-radius:19px;
+  border:1px solid #a294d35c;border-color:color-mix(in srgb,var(--guide-card-color) 58%,#262433);
+  background:radial-gradient(ellipse at 50% 52%,#332747 0%,transparent 72%),#10111a;
+  background:radial-gradient(ellipse at 50% 47%,color-mix(in srgb,var(--guide-card-color) 34%,#11111c),transparent 70%),
+    linear-gradient(145deg,#23202d,#0e111b 72%);
+  box-shadow:inset 0 1px 0 #ffffff24,inset 0 -12px 28px #0005,0 9px 23px #0006,0 0 27px color-mix(in srgb,var(--guide-card-color) 20%,transparent);
+}
+.dripz-guide-art::before {
+  content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:repeating-linear-gradient(128deg,#ffffff09 0px,#ffffff09 1px,transparent 1px,transparent 5px);
+  mask-image:radial-gradient(ellipse at 50% 50%,transparent 28%,#000 100%);
+}
+.dripz-guide-art::after {
+  content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+  background:linear-gradient(134deg,#ffffff17,transparent 30%,transparent 83%,#ffffff09);
+  box-shadow:inset 0 1px 0 #ffffff20,inset 1px 0 0 #ffffff08;
+}
+.dripz-guide-art-light {
+  position:absolute;z-index:-1;inset:auto 13% 7%;height:24%;border-radius:50%;
+  background:var(--guide-card-color);opacity:.28;filter:blur(19px);pointer-events:none;
+}
+.dripz-guide-art img {position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:contain;padding:13px;filter:drop-shadow(0 9px 10px #0008)}
+.dripz-guide-art-fallback {font-size:66px;color:var(--guide-card-color);text-shadow:0 0 18px #fff2,0 9px 16px #0009}
+.dripz-guide-copy {
+  position:relative;width:100%;min-width:0;padding:14px 14px 13px;text-align:center;
+  border-radius:14px;border:1px solid #afa3cc32;
+  border-color:color-mix(in srgb,var(--guide-card-color) 27%,#282533);
+  background:linear-gradient(142deg,#ffffff09,transparent 38%),linear-gradient(180deg,#191a25e8,#11141fe8);
+  box-shadow:inset 0 1px 0 #ffffff10,0 7px 20px #0003;
+}
+.dripz-guide-copy::before {
+  content:"";position:absolute;left:17%;right:17%;top:0;height:1px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--guide-card-color) 48%,transparent),transparent);
+}
+.dripz-guide-copy h3 {margin:0 0 7px;color:#faf8ff;font-size:clamp(21px,5vw,25px);font-weight:850;letter-spacing:-.035em;line-height:1.15;overflow-wrap:anywhere}
+.dripz-guide-copy p {margin:0 auto;max-width:330px;font-size:13px;line-height:1.57;color:#d0cedb;overflow-wrap:anywhere}
+.dripz-guide-copy .dripz-guide-note {margin-top:10px;padding-top:9px;border-top:1px solid #d1c7e618;color:#b7b4c8;font-size:11.5px;line-height:1.45}
+.dripz-guide-footer {
+  flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:12px 18px 16px;border-top:1px solid #b5a9d21c;
+  background:linear-gradient(180deg,#ffffff02,#090b1355);
+}
+.dripz-guide-actions {display:flex;gap:7px;align-items:center}
+.dripz-guide-skip {background:none;border:0;color:#b0adc2!important;padding:9px 0;font-size:12px!important;font-weight:650!important}
+.dripz-guide-skip:hover {color:white!important}
+.dripz-guide-primary,.dripz-guide-secondary {
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:42px;min-width:78px;
+  padding:9px 12px;border-radius:11px;font-size:13px!important;font-weight:750!important;white-space:nowrap;
+}
+.dripz-guide-primary {
+  background:linear-gradient(145deg,#8c72db,#6147a3);border:1px solid #c8b5ff57;
+  box-shadow:inset 0 1px 0 #ffffff2e,0 6px 16px #7853c43f;color:#fff;
+}
+.dripz-guide-primary:hover {background:linear-gradient(145deg,#a184ef,#6e51ba);box-shadow:inset 0 1px 0 #ffffff35,0 5px 19px #8f66df54}
+.dripz-guide-secondary {background:linear-gradient(145deg,#ffffff0f,#ffffff05);border:1px solid #d4cce525}
+.dripz-guide-secondary:not(:disabled):hover {background:#ffffff10;border-color:#d4cce544}
+.dripz-guide-secondary:disabled {opacity:.35;cursor:default}
+@media(max-width:460px) {
+  .dripz-guide-overlay {padding:10px}
+  .dripz-guide-dialog {border-radius:20px;max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px)}
+  .dripz-guide-header {padding:15px 14px 12px}
+  .dripz-guide-progress {margin-inline:14px}
+  .dripz-guide-scroll {padding:15px 14px 13px}
+  .dripz-guide-slide {gap:12px}
+  .dripz-guide-art {width:min(166px,100%)}
+  .dripz-guide-copy {padding:13px 12px 12px}
+  .dripz-guide-footer {padding:10px 14px max(12px,env(safe-area-inset-bottom));}
+}
+@media(max-height:560px) {
+  .dripz-guide-art {width:min(138px,100%,29dvh)}
+  .dripz-guide-scroll {padding-top:12px;padding-bottom:10px}
+  .dripz-guide-slide {gap:10px}
+}
+@media(max-width:320px) {
+  .dripz-guide-header-actions {gap:6px}
+  .dripz-guide-primary,.dripz-guide-secondary {min-width:62px;padding-inline:7px}
+  .dripz-guide-actions {gap:5px}
+}
+@media(prefers-reduced-motion:reduce) {
+  .dripz-guide-dialog,.dripz-guide-slide {animation:none}
+  .dripz-guide-overlay button {transition:none}
+}

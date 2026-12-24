@@ -1,190 +1,71 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
-import type { ReactNode } from "react";
-import Near2Img from "@/assets/near2.png";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
+
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode, MouseEvent as ReactMouseEvent } from "react";
+import { useLocation } from "react-router-dom";
+import { activeRead, assertHistoryActive, HistoryReadStopped, newSlot, readSlot, isFresh, eligibleAction, sameAction, gameForKind, localMarkerCanBeCleared, isTransactionsRoute, type HistorySlot, type ActiveRead, type EligibleAction } from "@/lib/transactionPanelSafety";
+import { playSound, unlockAudio } from "@/audio";
+import { notify } from "@/notifications/index";
+
+type TransactionFeedback = "uiSuccess" | "uiError";
+function playTransactionClick() {
+  const started = performance.now();
+  void unlockAudio().then(() => {
+    if (performance.now() - started < 150) playSound("uiClick");
+  }).catch(()=>{});
+}
+function transactionClickCapture(event: ReactMouseEvent<HTMLDivElement>) {
+  if (!(event.target instanceof Element)) return;
+  const control = event.target.closest('button, a[href]');
+  if (!control || !event.currentTarget.contains(control) || control.closest(':disabled, [aria-disabled="true"]')) return;
+  playTransactionClick();
+}
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { PublicKey, type Connection } from "@solana/web3.js";
+import { utils } from "@coral-xyz/anchor";
+import { useDripzNetwork } from "@/components/navigation";
+import { asBig, amount, CORE, MINT, TOKEN, pda, le64, decode } from "@/solana/client";
+import { pendingSubmission, submissionInFlight, checkPendingSubmission, acknowledgePendingSubmission, SUBMISSION_EVENT, WalletContextChangedError, SubmissionUncertainError } from "@/solana/submissionRecovery";
+import { cachedRounds, cachedRetainedJackpots, account, roundKey, sendChecked, buildClaim, buildCaseClaim, buildCancelFlip, invalidateRounds, checked, playerKey, tokenAccount } from "@/solana/actions";
+import SolanaImg from "@/assets/solana.png";
+import DripzImg from "@/assets/dripz.png";
 import BgImg from "@/assets/bg.png";
 
-const NEAR2_SRC = (Near2Img as any)?.src ?? (Near2Img as any);
-const BG_SRC = (BgImg as any)?.src ?? (BgImg as any);
-
-
-const SWAP_API_BASE_RAW =
-  ((import.meta as any)?.env?.VITE_SWAP_API_BASE ||
-    (import.meta as any)?.env?.VITE_BRIDGE_API_BASE ||
-    (import.meta as any)?.env?.NEXT_PUBLIC_SWAP_API_BASE ||
-    "") as string;
-
-function normalizeSwapApiBase(raw: string) {
-  let base = String(raw || "").trim().replace(/\/+$/, "");
-
-  // Keep the env forgiving. The correct value is the Render origin only:
-  // https://your-service.onrender.com
-  // If /api/swap was accidentally included, strip it so requests do not become
-  // /api/swap/api/swap/...
-  base = base.replace(/\/api\/swap\/?$/i, "").replace(/\/+$/, "");
-
-  return base;
-}
-
-const SWAP_API_BASE = normalizeSwapApiBase(String(SWAP_API_BASE_RAW || ""));
-
-async function readSwapApiJson(res: Response) {
-  const text = await res.text().catch(() => "");
-  let json: any = null;
-
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = null;
-  }
-
-  if (!res.ok) {
-    throw new Error(
-      json?.error ||
-        json?.message ||
-        text ||
-        `Swap API failed (${res.status})`
-    );
-  }
-
-  return json;
-}
-
-async function fetchSwapTransactionHistory(accountId: string): Promise<SwapTransactionRow[]> {
-  if (!SWAP_API_BASE) {
-    throw new Error("Missing VITE_SWAP_API_BASE. Set it to your Render backend URL.");
-  }
-
-  const params = new URLSearchParams({
-    account_id: accountId,
-    limit: "100",
-  });
-
-  const url = `${SWAP_API_BASE}/api/swap/transactions/history?${params.toString()}`;
-
-  const json = await readSwapApiJson(
-    await fetch(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    })
-  );
-
-  const rows = json?.transactions;
-  return Array.isArray(rows) ? (rows as SwapTransactionRow[]) : [];
-}
-
-interface WalletSelectorHook {
-  signedAccountId: string | null;
-  viewFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-  }) => Promise<any>;
-  callFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-    deposit?: string;
-    gas?: string;
-  }) => Promise<any>;
-}
-
-type TabKey = "refunds" | "all" | "deposits" | "withdrawals" | "wallet" | "jackpot" | "coinflip" | "spin" | "dominion" | "crackr" | "rps" | "mines";
-type UpcomingGame = "dominion" | "crackr" | "rps" | "mines";
-const GAME_PREPARATIONS: Record<UpcomingGame, { label: string; description: string }> = {
-  dominion: { label: "Dominion", description: "Sector battles, contributions, round results and payouts will display here." },
-  crackr: { label: "Crackr", description: "Safe attempts, matched numbers, prizes and safe-cracking results will display here." },
-  rps: { label: "RPS", description: "Rock Paper Scissors matches, opponents, results and payouts will display here." },
-  mines: { label: "Mines", description: "Mines sessions, revealed tiles, cashouts and results will display here." },
-};
-
-type TxStatus = "pending" | "win" | "loss" | "refunded";
-
-type SwapTransactionRow = {
-  id: string;
-  account_id: string;
-  direction: string;
-  asset: string;
-  amount: string | null;
-  status: string | null;
-  deposit_address: string | null;
-  destination_address: string | null;
-  refund_address: string | null;
-  near_tx_hash: string | null;
-  destination_tx_hash: string | null;
-  quote_amount_out: string | null;
-  quote_expiry: string | null;
-  error: string | null;
-  created_at: string;
-  updated_at: string | null;
-  meta?: any;
-};
-
-type Tx = {
-  hash: string; // game receipt, round or spin ID
-  game: "coinflip" | "jackpot" | "spin";
-  txHash?: string;
-
-  status?: TxStatus;
-  amountYocto?: string;
-
-  // on-chain ts
-  blockTimestampNs?: string;
-
-  // Coinflip extras
-  coinflipGameId?: string;
-
-  // Spin extras
-  spinSeq?: string;
-  spinId?: string; // ✅ verify key (account:nonce_ms)
-  spinTier?: string;
-  spinNote?: string;
-  blockHeight?: string;
-
-};
-
-// 🔐 Contracts
-const COINFLIP_CONTRACT = "dripzcf.near";
-const JACKPOT_CONTRACT = "dripzjp.near";
-const SPIN_CONTRACT =
-  (import.meta as any)?.env?.VITE_SPIN_CONTRACT ||
-  (import.meta as any)?.env?.NEXT_PUBLIC_SPIN_CONTRACT ||
-  "dripzrewards.near";
-
-
-// UI settings
-const GAS = "30000000000000"; // kept
-const GAS_CF_REFUND = "150000000000000";
-const YOCTO = 10n ** 24n;
+const SOLANA_SRC = (SolanaImg as any)?.src ?? SolanaImg;
+const DRIPZ_SRC = (DripzImg as any)?.src ?? DripzImg;
+const BG_SRC = (BgImg as any)?.src ?? BgImg;
 const PAGE_SIZE = 10;
+const EMPTY_TXS: Tx[] = [];
+const EMPTY_CLAIMS: RefundableItem[] = [];
+const LAMPORTS_PER_SOL_BIGINT = 1_000_000_000n;
+type GameKey = "coinflip" | "jackpot" | "spin";
+type TokenRewardKey = "xp" | "stake" | "unstake" | "burn" | "stakeReward";
+type RewardKey = "weekly" | TokenRewardKey;
+function isTokenReward(key: string): key is TokenRewardKey {
+  return key === "xp" || key === "stake" || key === "unstake" || key === "burn" || key === "stakeReward";
+}
+type ActivityKey = GameKey | RewardKey;
+type TabKey = "all" | GameKey | "weekly" | "dripz";
+type FilterKey = TabKey | "refunds";
+type TxStatus = "pending" | "win" | "loss" | "refunded" | "cancelled" | "paid" | "claimable" | "converted" | "staked" | "unstaked" | "burned";
+type Tx = {
+  hash: string; game: ActivityKey; signature?: string; status: TxStatus;
+  amountLamports: string; timestampMs?: number;
+  coinflipGameId?: string; jackpotRoundId?: string; spinId?: string;
+  spinSeq?: string; spinTier?: string;
+  weekId?: string; weekPlace?: number; tokenUnits?: string; xpLimitMicros?: string;
+};
+type RefundableItem = EligibleAction;
+const GAME_NAMES: Record<ActivityKey, string> = { coinflip: "Coinflip", jackpot: "Jackpot", spin: "Daily Case", weekly: "Leaderboard Rewards", xp: "XP Conversion", stake: "Staking", unstake: "Unstaking", burn: "Burning", stakeReward: "Staking Reward" };
+const FILTER_OPTIONS: { group: string; items: { value: FilterKey; label: string; detail: string }[] }[] = [
+  { group: "Overview", items: [ { value: "all", label: "All Transactions", detail: "" }, { value: "refunds", label: "Refunds", detail: "Claims & refunds" } ] },
+  { group: "Games", items: [ { value: "coinflip", label: "Coinflip", detail: "" }, { value: "jackpot", label: "Jackpot", detail: "" } ] },
+  { group: "Rewards", items: [ { value: "spin", label: "Daily Cases", detail: "" }, { value: "weekly", label: "Leaderboard Rewards", detail: "" }, { value: "dripz", label: "$DRIPZ", detail: "" } ] },
+];
 
-// How many raw txs to try enriching per “fill” step
-const ENRICH_BATCH = 10;
-
-// Retry/backoff for RPC so pending doesn’t get stuck forever on a single failure
-const MAX_RPC_ATTEMPTS = 30;
-const RETRY_COOLDOWN_MS = 8000;
-
-// ✅ Infinite history paging (NearBlocks)
-const NEARBLOCKS_PER_PAGE = 25;
-const INITIAL_NEARBLOCKS_PAGES = 2;
-const LOAD_MORE_PAGES = 2;
-
-// Jackpot scan safety (on-chain rounds)
-const JACKPOT_MAX_ROUNDS_SCAN_PER_LOAD = 400;
-
-
-// Spin paging
-const SPIN_PAGE_FETCH = 25;
-
-// module-scope retry bookkeeping
-const rpcAttemptCount = new Map<string, number>();
-const rpcLastAttemptMs = new Map<string, number>();
-
-// ✅ SAME pulse animation as Profile page
 const PULSE_CSS = `
 @keyframes dripzPulse {
   0% {
@@ -333,7 +214,7 @@ const TX_JP_THEME_CSS = `
   .txRefundStat{display:flex;flex-direction:column;gap:8px;min-width:0;padding:15px;border-radius:14px;border:1px solid rgba(166,141,255,.13);background:rgba(116,89,195,.065)}
   .txRefundStat>span{font-size:10px;color:#aca5c5;font-weight:750}
   .txRefundStat strong{font-size:17px;font-weight:900;min-width:0;overflow:hidden;text-overflow:ellipsis}
-  .txRefundStat .txNearIcon{width:15px;height:15px}
+  .txRefundStat .txSolIcon{width:15px;height:15px}
   .txRefundListHead{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:5px 27px 12px;color:#a79fbd;font-size:10px;letter-spacing:.13em;font-weight:850}
   .txRefundRefresh{background:rgba(136,92,255,.1);border:1px solid rgba(168,140,255,.22);border-radius:10px;padding:8px 12px;color:#d8cbff;font-weight:800;font-size:11px;cursor:pointer}
   .txRefundRefresh:disabled{opacity:.5;cursor:not-allowed}
@@ -349,6 +230,8 @@ const TX_JP_THEME_CSS = `
   .txRefundAction:hover{filter:brightness(1.12)}.txRefundAction:disabled{opacity:.5;cursor:wait}
   .txRefundFooter{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:15px 26px;border-top:1px solid rgba(163,137,255,.1);color:#8e89a6;font-size:10px;line-height:1.5}
   .txRefundFooter button{flex:none;border:1px solid rgba(155,122,250,.27);background:rgba(127,91,218,.14);color:#eee6ff;border-radius:10px;padding:9px 15px;cursor:pointer;font-weight:800}
+  @media(prefers-reduced-motion:reduce){.dripzPulseDot{animation:none!important}}
+  @media(max-width:991px){.txInner{padding-bottom:calc(96px + env(safe-area-inset-bottom,0px))}}
   @media(max-width:520px){.txRefundOverlay{padding:10px;align-items:center}.txRefundModal{max-height:90vh;border-radius:19px}.txRefundTop{padding:19px 16px 15px}.txRefundTop h2{font-size:19px}.txRefundIcon{width:39px;height:39px}.txRefundStats{padding:12px;gap:6px}.txRefundStat{padding:10px 8px}.txRefundStat strong{font-size:12px}.txRefundBlock{display:none}.txRefundStats{grid-template-columns:1fr 1.4fr}.txRefundListHead{padding:5px 15px 12px}.txRefundList{padding:0 12px 13px}.txRefundGame{flex-wrap:wrap}.txRefundFooter{padding:12px 15px}.txRefundFooter span{max-width:70%}}
   /* ✅ Tabs */
   .txTabs{
@@ -656,13 +539,13 @@ const TX_JP_THEME_CSS = `
     max-width: 340px;
   }
 
-  .txNearInline{
+  .txSolInline{
     display:inline-flex;
     align-items:center;
     gap: 7px;
     white-space:nowrap;
   }
-  .txNearIcon{
+  .txSolIcon{
     width: 15px;
     height: 15px;
     opacity: .95;
@@ -670,7 +553,7 @@ const TX_JP_THEME_CSS = `
     flex: 0 0 auto;
     filter: drop-shadow(0px 2px 0px rgba(0,0,0,0.45));
   }
-  .txNearAmt{
+  .txSolAmt{
     font-size: 13px;
     font-weight: 1000;
     color: #fff;
@@ -797,8 +680,8 @@ const TX_JP_THEME_CSS = `
       letter-spacing: 0.07em;
     }
 
-    .txNearIcon{ width: 14px; height: 14px; }
-    .txNearAmt{ font-size: 12px; }
+    .txSolIcon{ width: 14px; height: 14px; }
+    .txSolAmt{ font-size: 12px; }
   }
 
 /* 2026 DRIPZ TRANSACTION CENTER · responsive visual refresh */
@@ -871,28 +754,125 @@ const TX_JP_THEME_CSS = `
 .txFilterCheck{display:grid;place-items:center;flex-shrink:0;width:22px;height:22px;border-radius:50%;background:#6c46db;color:#fff;font-size:12px;font-weight:900}
 @media(max-width:650px){.txFilterBar{padding:0;gap:0}.txFilterControls{width:100%}.txFilterMenu{max-height:min(430px,58vh)}}
 
+
+/* Solana address and action controls within the original layout. */
+.txFilterBar,.txListCard,.txRefundModal{color:#fff}
+.txVerifyValue{min-width:0;max-width:min(320px,100%)}
+.txVerifyRow{min-width:0}
+.txRefundGameInfo{overflow-wrap:anywhere}
+.txRefundGameTitle span{overflow-wrap:anywhere}
+.txRefundModal .txError{margin:0 25px 10px}
+.txSectionHeader{flex-wrap:wrap}
+.txCopyBtn:focus-visible,.txRefundAction:focus-visible,.txRefundClose:focus-visible{outline:2px solid #b69cff;outline-offset:2px}
+@media(max-width:520px){.txItemLeft{gap:8px;flex-wrap:wrap}.txItemMain{flex:1 1 100%;width:100%}.txVerifyValue{max-width:min(220px,100%)}.txItemRight{align-self:flex-start}.txRefundModal .txError{margin:0 12px 10px}}
 `;
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+function safeString(value: any): string {
+  return String(value ?? "").trim();
 }
 
+function safeBigInt(value: any): bigint {
+  try {
+    return BigInt(safeString(value) || "0");
+  } catch {
+    return 0n;
+  }
+}
+
+function lamportsToSol4(value: string): string {
+  try {
+    const lamports = BigInt(value || "0");
+    const sign = lamports < 0n ? "-" : "";
+    const abs = lamports < 0n ? -lamports : lamports;
+    const whole = abs / LAMPORTS_PER_SOL_BIGINT;
+    const frac = (abs % LAMPORTS_PER_SOL_BIGINT)
+      .toString()
+      .padStart(9, "0")
+      .slice(0, 4);
+    return `${sign}${whole.toString()}.${frac}`;
+  } catch {
+    return "0.0000";
+  }
+}
+
+function formatTimestamp(ms?: number) {
+  if (!ms) return "";
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return "";
+  }
+}
+
+function txKey(tx: Tx) {
+  return isTokenReward(tx.game) ? tx.hash : tx.signature || tx.hash;
+}
+
+function mergeUniqueTxs(rows: Tx[]): Tx[] {
+  const map = new Map<string, Tx>();
+  for (const row of rows) {
+    const key = txKey(row);
+    const prev = map.get(key);
+    map.set(key, prev ? { ...prev, ...row } : row);
+  }
+
+  return [...map.values()].sort((a, b) => {
+    const A = Number(a.timestampMs || 0);
+    const B = Number(b.timestampMs || 0);
+    if (A !== B) return B - A;
+    return txKey(b).localeCompare(txKey(a));
+  });
+}
+
+function isDisplayReceipt(tx: Tx) {
+  return ["win", "loss", "refunded", "pending", "cancelled", "paid", "claimable", "converted", "staked", "unstaked", "burned"].includes(tx.status);
+}
+
+function statusMeta(status: TxStatus) {
+  if (status === "staked") return { label: "STAKED", badge: "txBadge txBadgeRefund", dot: "txDot txDotRefund" };
+  if (status === "unstaked") return { label: "UNSTAKED", badge: "txBadge txBadgeWin", dot: "txDot txDotWin" };
+  if (status === "burned") return { label: "BURNED", badge: "txBadge txBadgeLoss", dot: "txDot txDotLoss" };
+  if (status === "paid" || status === "converted") return { label: status === "paid" ? "PAID" : "CONVERTED", badge: "txBadge txBadgeWin", dot: "txDot txDotWin" };
+  if (status === "claimable") return { label: "CLAIMABLE", badge: "txBadge txBadgeRefund", dot: "txDot txDotRefund" };
+  if (status === "cancelled") return { label: "CANCELLED", badge: "txBadge txBadgeRefund", dot: "txDot txDotRefund" };
+  if (status === "win") {
+    return { label: "WIN", badge: "txBadge txBadgeWin", dot: "txDot txDotWin" };
+  }
+  if (status === "loss") {
+    return { label: "LOSS", badge: "txBadge txBadgeLoss", dot: "txDot txDotLoss" };
+  }
+  if (status === "refunded") {
+    return {
+      label: "REFUND",
+      badge: "txBadge txBadgeRefund",
+      dot: "txDot txDotRefund",
+    };
+  }
+  return {
+    label: "PENDING",
+    badge: "txBadge txBadgePending",
+    dot: "txDot txDotPending",
+  };
+}
+
+
 async function copyTextToClipboard(text: string) {
-  const t = String(text || "");
-  if (!t) return false;
+  const value = safeString(text);
+  if (!value) return false;
+
   try {
     if (navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(t);
+      await navigator.clipboard.writeText(value);
       return true;
     }
   } catch {}
+
   try {
     const el = document.createElement("textarea");
-    el.value = t;
+    el.value = value;
     el.setAttribute("readonly", "true");
     el.style.position = "fixed";
     el.style.left = "-9999px";
-    el.style.top = "0";
     document.body.appendChild(el);
     el.select();
     const ok = document.execCommand("copy");
@@ -903,2262 +883,637 @@ async function copyTextToClipboard(text: string) {
   }
 }
 
-function yoctoToNear4(yocto: string) {
-  try {
-    const y = BigInt(yocto || "0");
-    const whole = y / YOCTO;
-    const frac4 = (y % YOCTO) / 10n ** 20n;
-    return `${whole.toString()}.${frac4.toString().padStart(4, "0")}`;
-  } catch {
-    return "0.0000";
-  }
+
+// Reward history is read-only. Core token actions are verified against their exact SPL CPI;
+// wallet-authorized burns are verified against parsed SPL burn instructions.
+const WEEK_DISC = [189,31,84,251,1,211,185,155];
+const CORE_TOKEN_ACTIONS = [
+  { game: "xp", status: "converted", bytes: 24, disc: [31,146,30,36,41,7,218,17] },
+  { game: "stake", status: "staked", bytes: 16, disc: [206,176,202,18,200,209,179,108] },
+  { game: "unstake", status: "unstaked", bytes: 16, disc: [90,95,107,42,205,124,50,225] },
+  { game: "stakeReward", status: "paid", bytes: 8, disc: [62,145,133,242,244,59,53,139] },
+] as const;
+// Bound the cold scan; older pages are fetched only when requested.
+const XP_SCAN_SIZE = 10;
+const GAME_CACHE_MS = 30_000;
+const WEEK_CACHE_MS = 120_000;
+const TOKEN_CACHE_MS = 60_000;
+const FAILURE_COOLDOWN_MS = 10_000;
+const MAX_RECEIPT_CACHE = 2_000;
+const XP_RPC_DELAY_MS = 250;
+const waitForXpRpc = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+// Never render the RPC's raw error: it can contain a private endpoint/API key.
+function xpRpcFailure(error: unknown): { message: string; retryable: boolean } {
+  const e = error as { code?: unknown; message?: unknown; status?: unknown } | null;
+  const raw = String(e?.message ?? error ?? "");
+  const code = String(e?.code ?? e?.status ?? "");
+  if (code === "429" || /429|rate.limit|too many requests/i.test(raw)) return { message: "RPC rate limit reached", retryable: true };
+  if (code === "-32601" || /method not found|not supported|does not support|unsupported method|not allowed|disabled|not permitted/i.test(raw)) return { message: "RPC does not support this history request", retryable: false };
+  if (code === "401" || code === "403" || /\b(?:401|403)\b|unauthorized|forbidden|access denied/i.test(raw)) return { message: "RPC access denied for history requests", retryable: false };
+  if (/non-mainnet/i.test(raw)) return { message: "RPC is not connected to Mainnet", retryable: false };
+  if (/\b(?:500|502|503|504)\b|timeout|timed out|network|temporarily unavailable|failed to fetch|fetch failed|socket|ECONN/i.test(raw)) return { message: "RPC temporarily unavailable", retryable: true };
+  return { message: "RPC history request failed", retryable: false };
 }
-
-function isDisplayReceipt(tx: Tx) {
-  return tx.status === "win" || tx.status === "loss" || tx.status === "refunded";
-}
-
-function formatBlockTimestamp(tsNs?: string) {
-  if (!tsNs) return "";
-  try {
-    const ms = Number(BigInt(tsNs) / 1_000_000n);
-    return new Date(ms).toLocaleString();
-  } catch {
-    return "";
-  }
-}
-
-function formatIsoTimestamp(value?: string | null) {
-  const s = String(value || "").trim();
-  if (!s) return "";
-  const ms = Date.parse(s);
-  if (!Number.isFinite(ms)) return "";
-  return new Date(ms).toLocaleString();
-}
-
-function shortTxId(value?: string | null) {
-  const clean = String(value || "").trim();
-  if (!clean) return "";
-  if (clean.length <= 18) return clean;
-  return `${clean.slice(0, 8)}…${clean.slice(-8)}`;
-}
-
-function normalizeSwapStatus(status?: string | null) {
-  const st = String(status || "PENDING").trim().toUpperCase();
-  if (st === "SUCCESS" || st === "COMPLETED") return "SUCCESS";
-  if (st === "FAILED" || st === "REFUNDED" || st === "INCOMPLETE_DEPOSIT") return st;
-  if (st === "WAITING_DEPOSIT" || st === "WAITING" || st === "PROCESSING" || st === "SUBMITTED") return st;
-  return st || "PENDING";
-}
-
-function swapStatusMeta(status?: string | null) {
-  const st = normalizeSwapStatus(status);
-  if (st === "SUCCESS") return { label: "SUCCESS", badge: "txBadge txBadgeWin", dot: "txDot txDotWin" };
-  if (st === "FAILED" || st === "REFUNDED" || st === "INCOMPLETE_DEPOSIT") {
-    return { label: st, badge: "txBadge txBadgeLoss", dot: "txDot txDotLoss" };
-  }
-  return { label: st, badge: "txBadge txBadgePending", dot: "txDot txDotPending" };
-}
-
-function displaySwapAmount(row: SwapTransactionRow) {
-  const amt = String(row.amount || "").trim();
-  if (!amt) return "—";
-  const direction = String(row.direction || "").toUpperCase();
-  if (direction === "FROM_NEAR") return `${amt} NEAR`;
-  return `${amt} ${String(row.asset || "").toUpperCase()}`;
-}
-
-function atomicToDecimalDisplay(
-  value?: string | null,
-  decimals = 0,
-  maxDecimals = 8,
-) {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-
-  // If the backend already saved a formatted decimal, keep it as decimal.
-  if (raw.includes(".")) {
-    const n = Number(raw.replace(/,/g, ""));
-    if (!Number.isFinite(n)) return raw;
-
-    return n.toLocaleString(undefined, {
-      minimumFractionDigits: 0,
-      maximumFractionDigits: maxDecimals,
-    });
-  }
-
-  const digits = raw.replace(/[^\d]/g, "");
-  if (!digits) return "";
-
-  try {
-    const amount = BigInt(digits);
-    const base = 10n ** BigInt(Math.max(0, decimals));
-
-    if (base <= 1n) {
-      return amount.toString();
-    }
-
-    const whole = amount / base;
-    const frac = amount % base;
-    const fracStr = frac
-      .toString()
-      .padStart(decimals, "0")
-      .replace(/0+$/, "")
-      .slice(0, maxDecimals);
-
-    const wholeNumber = Number(whole.toString());
-    const wholeFormatted = Number.isSafeInteger(wholeNumber)
-      ? wholeNumber.toLocaleString()
-      : whole.toString();
-
-    return fracStr ? `${wholeFormatted}.${fracStr}` : wholeFormatted;
-  } catch {
-    return raw;
-  }
-}
-
-function decimalsForSwapAsset(asset?: string | null) {
-  const a = String(asset || "").toUpperCase();
-
-  if (a === "SOL") return 9;
-  if (a === "USDC") return 6;
-  if (a === "BTC") return 8;
-  if (a === "ETH") return 18;
-  if (a === "NEAR") return 24;
-
-  return 9;
-}
-
-function displaySwapOutput(row: SwapTransactionRow) {
-  const raw = String(row.quote_amount_out || "").trim();
-  if (!raw) return "";
-
-  const direction = String(row.direction || "").toUpperCase();
-  const asset = String(row.asset || "").toUpperCase();
-
-  if (direction === "FROM_NEAR") {
-    const out = atomicToDecimalDisplay(raw, decimalsForSwapAsset(asset), 8);
-    return out ? `Estimated output: ${out} ${asset}` : "";
-  }
-
-  const out = atomicToDecimalDisplay(raw, 24, 4);
-  return out ? `Estimated output: ${out} NEAR` : "";
-}
-
-function txHashForSwap(row: SwapTransactionRow) {
-  return (
-    String(row.destination_tx_hash || "").trim() ||
-    String(row.near_tx_hash || "").trim() ||
-    String(row.deposit_address || "").trim() ||
-    String(row.id || "").trim()
-  );
-}
-
-function txKey(t: Tx) {
-  return t.txHash || t.hash;
-}
-
-function mergeRawAppend(prev: Tx[], incoming: Tx[]) {
-  if (!incoming || incoming.length === 0) return prev;
-  const seen = new Set(prev.map(txKey));
-  const out = [...prev];
-  for (const t of incoming) {
-    const k = txKey(t);
-    if (!seen.has(k)) {
-      seen.add(k);
-      out.push(t);
+type GameHistory = { rows: Tx[]; warning: string };
+type RefundHistory = { rows:Tx[];claims:RefundableItem[];checkedAt:number;warning:string };
+type TokenReceipt = { rows: Tx[]; incomplete: boolean };
+type TokenHistory = { rows: Tx[]; before?: string; warning: string; incomplete: boolean; retryOlder?: string; headSignature?: string; headAt: number; scanFailed: boolean; exhausted: boolean };
+type HistoryCache = {
+  games: HistorySlot<GameHistory>; refunds: HistorySlot<RefundHistory>; weekly: HistorySlot<Tx[]>; tokens: HistorySlot<TokenHistory>;
+  receipts: Map<string, TokenReceipt>;
+};
+// Memory only: no wallet history or endpoint credentials written to browser storage.
+const historyCaches = new WeakMap<Connection, Map<string, HistoryCache>>();
+function historyCache(connection: Connection, wallet: string): HistoryCache {
+  let wallets = historyCaches.get(connection);
+  if (!wallets) { wallets = new Map(); historyCaches.set(connection, wallets); }
+  let cache = wallets.get(wallet);
+  if (!cache) {
+    cache = { games: newSlot(), refunds: newSlot(), weekly: newSlot(), tokens: newSlot(), receipts: new Map() };
+    wallets.set(wallet, cache);
+    if (wallets.size > 8) {
+      const first = wallets.keys().next().value;
+      if (first !== undefined) wallets.delete(first);
     }
   }
-  return out;
+  else { wallets.delete(wallet); wallets.set(wallet,cache); }
+  return cache;
+}
+function rememberReceipt(cache: Map<string, TokenReceipt>, signature: string, receipt: TokenReceipt) {
+  cache.set(signature, receipt);
+  if (cache.size > MAX_RECEIPT_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+async function readWeeklyRewardHistory(connection: Connection, wallet: PublicKey, active:ActiveRead): Promise<Tx[]> {
+  const { core } = await activeRead(active,()=>checked(connection));
+  const accounts = await activeRead(active,()=>connection.getProgramAccounts(CORE, { commitment: "confirmed", filters: [
+    { memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Uint8Array.from(WEEK_DISC)) } },
+  ] }));
+  const rows: Tx[] = [];
+  for (const { pubkey, account: info } of accounts) {
+    const week = decode(core, "week", info);
+    if (!week.finalized) continue;
+    if (!pda(CORE, "week", le64(week.id)).equals(pubkey)) throw Error("Invalid weekly reward account");
+    if(!Array.isArray(week.leaders))throw Error("Invalid weekly reward roster");
+    const matching=week.leaders.filter((leader:any)=>leader.wallet.equals(wallet));
+    if(matching.length>1)throw Error("Duplicate weekly reward entry");
+    const index=week.leaders.findIndex((leader:any)=>leader.wallet.equals(wallet));
+    if (index < 0) continue;
+    const budget = asBig(week.budget);
+    if (budget < 0n) throw Error("Invalid weekly reward budget");
+    if (budget === 0n) continue;
+    const count = week.leaders.length;
+    const splits: bigint[] = week.splits.slice(0, count).map((value: number) => BigInt(value));
+    const denom = splits.reduce((sum, split) => sum + split, 0n);
+    if (splits.length !== count || denom <= 0n || splits.some(split => split < 0n)) throw Error("Invalid weekly reward splits");
+    const payout = index === count - 1
+      ? budget - splits.slice(0, index).reduce((sum, split) => sum + budget * split / denom, 0n)
+      : budget * splits[index] / denom;
+    if(payout<0n||typeof week.leaders[index].claimed!=="boolean")throw Error("Invalid weekly payout state");
+    if (payout === 0n) continue;
+    rows.push({ hash: pubkey.toBase58(), game: "weekly", status: week.leaders[index].claimed ? "paid" : "claimable",
+      amountLamports: payout.toString(), timestampMs: Number(asBig(week.end)) * 1000,
+      weekId: week.id.toString(), weekPlace: index + 1 });
+  }
+  return rows;
 }
 
-function statusMeta(status: TxStatus | undefined) {
-  if (status === "win")
-    return { label: "WIN", badge: "txBadge txBadgeWin", dot: "txDot txDotWin" };
-  if (status === "loss")
-    return { label: "LOSS", badge: "txBadge txBadgeLoss", dot: "txDot txDotLoss" };
-  if (status === "refunded")
-    return {
-      label: "REFUND",
-      badge: "txBadge txBadgeRefund",
-      dot: "txDot txDotRefund",
-    };
-  return {
-    label: "PENDING",
-    badge: "txBadge txBadgePending",
-    dot: "txDot txDotPending",
-  };
+function readU64At(bytes: Uint8Array, offset: number): bigint {
+  let value = 0n;
+  for (let i = 7; i >= 0; i--) value = (value << 8n) | BigInt(bytes[offset+i]);
+  return value;
 }
-
-function isTestnetAccount(accountId: string) {
-  return accountId.endsWith(".testnet");
-}
-
-function nearblocksBaseFor(contractId: string) {
-  return isTestnetAccount(contractId)
-    ? "https://api-testnet.nearblocks.io"
-    : "https://api.nearblocks.io";
-}
-
-const CUSTOM_KEYED_RPC =
-  import.meta.env.VITE_NEAR_RPC_URL ||
-  import.meta.env.VITE_NEAR_RPC ||
-  "https://rpc.mainnet.near.org";
-async function rpcPost(method: string, params: any, customRpc: string = CUSTOM_KEYED_RPC) {
-  const res = await fetch(customRpc, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: `${method}-${Date.now()}`,
-      method,
-      params,
-    }),
+function tokenReceipts(tx: Awaited<ReturnType<Connection["getParsedTransaction"]>>, signature: string, wallet: PublicKey): { rows: Tx[]; incomplete: boolean } {
+  const rows: Tx[] = [];
+  let incomplete = false;
+  if (!tx || !tx.meta || tx.meta.err) return { rows, incomplete };
+  const meta = tx.meta;
+  const message = tx.transaction.message;
+  const owner = wallet.toBase58();
+  if (!message.accountKeys.some(key => key.signer && key.pubkey.equals(wallet))) return { rows, incomplete };
+  const player = playerKey(wallet);
+  const rewards = pda(CORE, "rewards");
+  const mint = MINT.toBase58();
+  const ata = tokenAccount(wallet).toBase58();
+  const timestampMs = tx.blockTime == null ? undefined : tx.blockTime * 1000;
+  type Instruction = typeof message.instructions[number];
+  function readBurn(ix: Instruction, id: string) {
+    if (!ix.programId.equals(TOKEN) || !("parsed" in ix)) return;
+    const parsed = ix.parsed;
+    const info = parsed?.info;
+    if ((parsed?.type !== "burnChecked" && parsed?.type !== "burn") || info?.mint !== mint || info?.authority !== owner) return;
+    // The app burns from the wallet's canonical ATA. Other owned accounts are
+    // accepted only with matching pre-transaction owner/mint metadata.
+    const sourceIndex = message.accountKeys.findIndex(key => key.pubkey.toBase58() === info.account);
+    const owned = info.account === ata || meta.preTokenBalances?.some(balance =>
+      balance.accountIndex === sourceIndex && balance.mint === mint && balance.owner === owner && balance.uiTokenAmount.decimals === 6);
+    if (!owned) return;
+    const raw = String(parsed.type === "burnChecked" ? info.tokenAmount?.amount ?? "" : info.amount ?? "");
+    if ((parsed.type === "burnChecked" && info.tokenAmount?.decimals !== 6) || !/^\d+$/.test(raw) || BigInt(raw) <= 0n) { incomplete = true; return; }
+    rows.push({ hash: `${signature}:${id}`, signature, game: "burn", status: "burned", amountLamports: "0", tokenUnits: raw, timestampMs });
+  }
+  message.instructions.forEach((ix, index) => {
+    readBurn(ix, String(index));
+    if (!ix.programId.equals(CORE) || !("data" in ix) || !("accounts" in ix)) return;
+    try {
+      const bytes = utils.bytes.bs58.decode(ix.data);
+      const action = CORE_TOKEN_ACTIONS.find(item => item.disc.every((b,i) => bytes[i] === b));
+      if (!action || !ix.accounts[1]?.equals(wallet)) return;
+      const staking = action.game === "stake" || action.game === "unstake";
+      const vault = pda(CORE, staking ? "stake-vault" : "reward-vault");
+      if (bytes.length !== action.bytes || ix.accounts.length !== 8 || !ix.accounts[0].equals(pda(CORE,"config")) ||
+          !ix.accounts[2].equals(player) || !ix.accounts[3].equals(rewards) || !ix.accounts[4].equals(MINT) ||
+          !ix.accounts[5].equals(vault) || !ix.accounts[7].equals(TOKEN)) { incomplete = true; return; }
+      const userTokens = ix.accounts[6].toBase58();
+      const source = action.game === "stake" ? userTokens : vault.toBase58();
+      const destination = action.game === "stake" ? vault.toBase58() : userTokens;
+      const authority = action.game === "stake" ? owner : rewards.toBase58();
+      const inner = meta.innerInstructions?.find(group => group.index === index)?.instructions ?? [];
+      let units = 0n;
+      for (const transfer of inner) {
+        if (!transfer.programId.equals(TOKEN) || !("parsed" in transfer)) continue;
+        const parsed = transfer.parsed;
+        const info = parsed?.info;
+        if (parsed?.type !== "transferChecked" || info?.source !== source || info?.destination !== destination ||
+            info?.mint !== mint || info?.authority !== authority || info?.tokenAmount?.decimals !== 6) continue;
+        const raw = String(info.tokenAmount.amount ?? "");
+        if (/^\d+$/.test(raw)) units += BigInt(raw);
+      }
+      if (units <= 0n || (staking && units !== readU64At(bytes,8))) { incomplete = true; return; }
+      rows.push({ hash: `${signature}:${index}`, signature, game: action.game, status: action.status,
+        amountLamports: "0", tokenUnits: units.toString(), timestampMs,
+        ...(action.game === "xp" ? { xpLimitMicros: readU64At(bytes,8).toString() } : {}) });
+    } catch { incomplete = true; }
   });
-
-  const json = await res.json().catch(() => null);
-  if (!res.ok || json?.error) {
-    throw new Error(
-      String(
-        json?.error?.data ||
-          json?.error?.message ||
-          `RPC ${method} failed (${res.status})`
-      )
-    );
+  // Also include wallet-authorized SPL burns performed inside another instruction.
+  for (const group of meta.innerInstructions ?? []) {
+    group.instructions.forEach((ix, index) => readBurn(ix, `${group.index}:inner:${index}`));
   }
-  return json?.result;
+  return { rows, incomplete };
 }
-
-async function rpcView(contractId: string, method: string, args: Record<string, unknown> = {}) {
-  const argsBase64 = btoa(unescape(encodeURIComponent(JSON.stringify(args || {}))));
-  const result = await rpcPost("query", {
-    request_type: "call_function",
-    finality: "optimistic",
-    account_id: contractId,
-    method_name: method,
-    args_base64: argsBase64,
-  });
-
-  const raw = Array.isArray(result?.result)
-    ? new Uint8Array(result.result)
-    : new Uint8Array([]);
-  const decoded = new TextDecoder().decode(raw);
-  if (!decoded) return null;
-  return JSON.parse(decoded);
-}
-
-/* ---------------- STALE REFUND RULE (coinflip mirror) ---------------- */
-const LOCK_WINDOW_BLOCKS_UI = 40;
-const STALE_REFUND_BLOCKS_UI = 3000;
-
-async function fetchBlockHeightOnce(): Promise<number | null> {
-  try {
-    const result = await rpcPost("block", { finality: "optimistic" });
-    const h = Number(result?.header?.height);
-    return Number.isFinite(h) ? h : null;
-  } catch {
-    return null;
-  }
-}
-
-function toStr(x: any) {
-  return x === null || x === undefined ? "" : String(x);
-}
-function toNum(x: any): number | null {
-  const n = Number(x);
-  return Number.isFinite(n) ? n : null;
-}
-
-/** ✅ FIX: split union into named variants + type guard so TS always narrows cleanly */
-type RefundableCoinflipItem = {
-  kind: "coinflip";
-  id: string; // game id
-  wagerYocto: string;
-  status: string;
-  reason: string;
-};
-
-type RefundableItem = RefundableCoinflipItem;
-
-function computeRefundableReason(game: any, height: number): { ok: boolean; reason: string } {
-  const status = toStr(game?.status);
-  const joinedH = toNum(game?.joined_height);
-  const lockMin = toNum(game?.lock_min_height);
-
-  if (status === "JOINED" && lockMin != null) {
-    if (height > lockMin + LOCK_WINDOW_BLOCKS_UI) {
-      return { ok: true, reason: "Commit window expired" };
-    }
-    return { ok: false, reason: "Commit window not expired yet" };
-  }
-
-  if (joinedH != null) {
-    const age = height - joinedH;
-    if (age >= STALE_REFUND_BLOCKS_UI) {
-      return { ok: true, reason: "Stale refund threshold reached" };
-    }
-    return { ok: false, reason: "Not stale yet" };
-  }
-
-  return { ok: false, reason: "Not refundable yet" };
-}
-
-/* ---------------- Spin helpers ---------------- */
-
-type SpinResultView = {
-  account_id: string;
-  ts_ms: string;
-  level: string;
-  tier: string;
-  payout_yocto: string;
-  balance_before_yocto: string;
-  balance_after_yocto: string;
-  note?: string;
-
-  spin_id?: string; // account:nonce_ms
-  nonce_ms?: string;
-  seq?: string;
-  block_height?: string;
-};
-
-function msToNsStr(msStr: string | undefined): string | undefined {
-  const s = String(msStr || "").trim();
-  if (!s) return undefined;
-  const n = Number(s);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  try {
-    return (BigInt(Math.floor(n)) * 1_000_000n).toString();
-  } catch {
-    return undefined;
-  }
-}
-
-function mapSpinToTx(r: SpinResultView): Tx {
-  const payout = String(r?.payout_yocto ?? "0");
-  let payoutN = 0n;
-  try {
-    payoutN = BigInt(payout);
-  } catch {
-    payoutN = 0n;
-  }
-
-  const status: TxStatus = payoutN > 0n ? "win" : "loss";
-
-  const seq = String(r?.seq ?? "").trim();
-  const spinId = String(r?.spin_id ?? "").trim();
-  const nonce = String(r?.nonce_ms ?? "").trim();
-  const idPart = seq || spinId || nonce || String(r?.ts_ms ?? "0");
-
-  return {
-    hash: `spin-${idPart}`,
-    game: "spin",
-    status,
-    amountYocto: payout,
-    blockTimestampNs: msToNsStr(String(r?.ts_ms ?? "")),
-    spinSeq: seq || undefined,
-    spinId: spinId || undefined,
-    spinTier: String(r?.tier ?? ""),
-    spinNote: String(r?.note ?? ""),
-    blockHeight: String(r?.block_height ?? ""),
-  };
-}
-
-type CoinflipLedgerEventKind = "BET" | "PAYOUT" | "REFUND" | "FEE";
-
-type CoinflipLedgerEventView = {
-  id: string;
-  kind: CoinflipLedgerEventKind;
-  ts_ns: string;
-  height: string;
-  player: string;
-  counterparty?: string;
-  wager_yocto?: string;
-  payout_yocto?: string;
-  fee_yocto?: string;
-  house_fee_yocto?: string;
-  spin_fee_yocto?: string;
-  delta_yocto: string;
-  game_id?: string;
-  outcome?: string;
-  winner?: string;
-  note?: string;
-};
-
-type CoinflipGameView = {
-  id: string;
-  creator: string;
-  joiner?: string;
-  wager: string;
-  pot?: string;
-  creator_side?: string;
-  joiner_side?: string;
-  creator_seed_hex: string;
-  joiner_seed_hex?: string;
-  created_height: string;
-  joined_height?: string;
-  lock_min_height?: string;
-  lock_height?: string;
-  rand1_hex?: string;
-  finalized_height?: string;
-  rand2_hex?: string;
-  outcome?: string;
-  winner?: string;
-  house_fee?: string;
-  spin_fee?: string;
-  fee?: string;
-  payout?: string;
-  status: string;
-};
-
-function mapCoinflipGameViewToTx(game: CoinflipGameView | null | undefined, accountId: string, tsNs?: string): Tx | null {
-  if (!game?.id) return null;
-
-  const status = String(game.status || "").toUpperCase();
-  const winner = String(game.winner || "").trim();
-  const wager = String(game.wager || "0");
-  const payout = String(game.payout || game.pot || "0");
-
-  let uiStatus: TxStatus = "pending";
-  let amountYocto = wager;
-
-  if (winner) {
-    uiStatus = winner === accountId ? "win" : "loss";
-    amountYocto = winner === accountId ? payout : wager;
-  } else if (status === "PAID" || status === "FINALIZED") {
-    uiStatus = "loss";
-    amountYocto = wager;
-  } else if (status === "REFUNDED" || status === "CANCELLED") {
-    uiStatus = "refunded";
-    amountYocto = payout !== "0" ? payout : wager;
-  } else {
-    uiStatus = "pending";
-    amountYocto = wager;
-  }
-
-  return {
-    hash: `coinflip-${game.id}`,
-    game: "coinflip",
-    status: uiStatus,
-    amountYocto,
-    blockTimestampNs: tsNs,
-    coinflipGameId: String(game.id),
-  };
-}
-
-/* ---------------- Verify copy helpers ---------------- */
-
-function getVerifyCopyPayload(
-  tx: Tx
-):
-  | { mode: "coinflip" | "jackpot" | "spin"; value: string }
-  | null {
-  if (tx.game === "jackpot" && tx.hash.startsWith("round-")) {
-    const rid = tx.hash.slice(6).trim();
-    return rid ? { mode: "jackpot", value: rid } : null;
-  }
-
-  if (tx.game === "spin") {
-    const sid = String(tx.spinId || "").trim();
-    if (sid.includes(":") && sid.length > 5) return { mode: "spin", value: sid };
-    return null;
-  }
-
-  // coinflip
-  const gid = String(tx.coinflipGameId || "").trim();
-  if (gid && /^\d+$/.test(gid)) return { mode: "coinflip", value: gid };
-
-  if (tx.hash.startsWith("refund-stale-")) {
-    const m = tx.hash.match(/^refund-stale-([0-9]+)/);
-    const g = m?.[1] ? String(m[1]).trim() : "";
-    if (g && /^\d+$/.test(g)) return { mode: "coinflip", value: g };
-  }
-
-  return null;
-}
-
-function displayIdForTx(tx: Tx): string {
-  if (tx.game === "jackpot" && tx.hash.startsWith("round-")) {
-    return `Round ${tx.hash.slice(6)}`;
-  }
-
-  if (tx.game === "spin") {
-    if (tx.spinSeq && /^\d+$/.test(tx.spinSeq)) return `Case #${tx.spinSeq}`;
-    return "Case";
-  }
-
-  if (tx.hash.startsWith("refund-stale-")) {
-    const m = tx.hash.match(/^refund-stale-([0-9]+)/);
-    const gid = m?.[1] ? String(m[1]) : tx.coinflipGameId;
-    return gid ? `Game ${gid}` : "Game (refund)";
-  }
-
-  if (tx.coinflipGameId) return `Game ${tx.coinflipGameId}`;
-
-  return "Game (pending)";
-}
-
-/* ---------------- Component ---------------- */
-
-export default function TransactionsPanel() {
-  const { signedAccountId, viewFunction, callFunction } =
-    useWalletSelector() as WalletSelectorHook;
-
-  const [activeTab, setActiveTab] = useState<TabKey>("all");
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [refundModalOpen, setRefundModalOpen] = useState(false);
-  const filterMenuRef = useRef<HTMLDivElement | null>(null);
-  const filterOptions: { group: string; items: { value: TabKey; label: string; detail: string }[] }[] = [
-    { group: "Overview", items: [
-      { value: "all", label: "All Transactions", detail: "" },
-      { value: "refunds", label: "Refunds", detail: "" },
-    ] },
-    { group: "Wallet", items: [
-      { value: "deposits", label: "Deposits", detail: "" },
-      { value: "withdrawals", label: "Withdrawals", detail: "" },
-      { value: "spin", label: "Daily Cases", detail: "" },
-    ] },
-    { group: "Games", items: [
-      { value: "coinflip", label: "Coinflip", detail: "" },
-      { value: "jackpot", label: "Jackpot", detail: "" },
-      { value: "dominion", label: "Dominion", detail: "Coming soon!" },
-      { value: "crackr", label: "Crackr", detail: "Coming soon!" },
-      { value: "rps", label: "RPS", detail: "Coming soon!" },
-      { value: "mines", label: "Mines", detail: "Coming soon!" },
-    ] },
-  ];
-  const selectedFilterLabel = filterOptions.flatMap(group => group.items).find(item => item.value === activeTab)?.label ?? "All transactions";
-
-  useEffect(() => {
-    if (!filterOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!filterMenuRef.current?.contains(event.target as Node)) setFilterOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setFilterOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [filterOpen]);
-
-  useEffect(() => {
-    if (!refundModalOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setRefundModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [refundModalOpen]);
-
-  const [walletTxs, setWalletTxs] = useState<SwapTransactionRow[]>([]);
-  const [walletLoading, setWalletLoading] = useState(false);
-  const [walletError, setWalletError] = useState<string>("");
-  const [walletPage, setWalletPage] = useState(0);
-  const [allPage, setAllPage] = useState(0);
-
-  const [loadedJackpot, setLoadedJackpot] = useState(false);
-  const [loadedCoinflip, setLoadedCoinflip] = useState(false);
-  const [loadedSpin, setLoadedSpin] = useState(false);
-
-  const [loadingJackpot, setLoadingJackpot] = useState(false);
-  const [loadingCoinflip, setLoadingCoinflip] = useState(false);
-  const [loadingSpin, setLoadingSpin] = useState(false);
-
-  const [coinflipTxs, setCoinflipTxs] = useState<Tx[]>([]);
-  const [jackpotTxs, setJackpotTxs] = useState<Tx[]>([]);
-  const [spinTxs, setSpinTxs] = useState<Tx[]>([]);
-
-  const [coinflipPage, setCoinflipPage] = useState(0);
-  const [jackpotPage, setJackpotPage] = useState(0);
-  const [spinPage, setSpinPage] = useState(0);
-
-  const enrichedTxHashCache = useRef<Set<string>>(new Set());
-  const [coinflipEnrichCursor, setCoinflipEnrichCursor] = useState(0);
-
-  const coinflipNextApiPageRef = useRef<number>(1);
-  const [coinflipHasMore, setCoinflipHasMore] = useState<boolean>(true);
-  const [coinflipLoadingMore, setCoinflipLoadingMore] = useState<boolean>(false);
-
-  const jackpotNextRoundIdRef = useRef<bigint | null>(null);
-  const [jackpotHasMore, setJackpotHasMore] = useState<boolean>(true);
-  const [jackpotLoadingMore, setJackpotLoadingMore] = useState<boolean>(false);
-
-  const [spinHasMore, setSpinHasMore] = useState<boolean>(true);
-  const [spinLoadingMore, setSpinLoadingMore] = useState<boolean>(false);
-  const spinTotalCountRef = useRef<number | null>(null);
-
-
-  const [refundableLoading, setRefundableLoading] = useState(false);
-  const [refundableError, setRefundableError] = useState<string | null>(null);
-  const [refundingKey, setRefundingKey] = useState<string | null>(null);
-  const [refundableItems, setRefundableItems] = useState<RefundableItem[]>([]);
-  const [lastCheckedHeight, setLastCheckedHeight] = useState<number | null>(null);
-
-  const loadTokenRef = useRef<number>(0);
-
-  const [lastCopied, setLastCopied] = useState<string>("");
-
-  const refundableTotalYocto = useMemo(() => {
-    try {
-      let sum = 0n;
-      for (const g of refundableItems) sum += BigInt(g.wagerYocto || "0");
-      return sum.toString();
-    } catch {
-      return "0";
-    }
-  }, [refundableItems]);
-
-  useEffect(() => {
-    setActiveTab("all");
-
-    setWalletTxs([]);
-    setWalletLoading(false);
-    setWalletError("");
-    setWalletPage(0);
-    setAllPage(0);
-
-    setLoadedJackpot(false);
-    setLoadedCoinflip(false);
-    setLoadedSpin(false);
-
-    setLoadingJackpot(false);
-    setLoadingCoinflip(false);
-    setLoadingSpin(false);
-
-    setCoinflipTxs([]);
-    setJackpotTxs([]);
-    setSpinTxs([]);
-
-    setCoinflipPage(0);
-    setJackpotPage(0);
-    setSpinPage(0);
-
-    enrichedTxHashCache.current = new Set();
-    rpcAttemptCount.clear();
-    rpcLastAttemptMs.clear();
-    setCoinflipEnrichCursor(0);
-
-    coinflipNextApiPageRef.current = 1;
-    setCoinflipHasMore(true);
-    setCoinflipLoadingMore(false);
-
-    jackpotNextRoundIdRef.current = null;
-    setJackpotHasMore(true);
-    setJackpotLoadingMore(false);
-
-    spinTotalCountRef.current = null;
-    setSpinHasMore(true);
-    setSpinLoadingMore(false);
-
-
-    setRefundableLoading(false);
-    setRefundableError(null);
-    setRefundingKey(null);
-    setRefundableItems([]);
-    setLastCheckedHeight(null);
-
-    setLastCopied("");
-
-    loadTokenRef.current += 1;
-  }, [signedAccountId]);
-
-  useEffect(() => {
-    if (!signedAccountId) return;
-    void refreshRefundables();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signedAccountId]);
-
-  useEffect(() => {
-    if (!signedAccountId) return;
-    if (!loadedJackpot && !loadingJackpot) void loadJackpotInitial();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signedAccountId]);
-
-  useEffect(() => {
-    if (!signedAccountId) return;
-
-    if ((activeTab === "jackpot" || activeTab === "all") && !loadedJackpot && !loadingJackpot) {
-      void loadJackpotInitial();
-    }
-    if ((activeTab === "coinflip" || activeTab === "all") && !loadedCoinflip && !loadingCoinflip) {
-      void loadCoinflipInitial();
-    }
-    if ((activeTab === "spin" || activeTab === "all") && !loadedSpin && !loadingSpin) {
-      void loadSpinInitial();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, signedAccountId]);
-
-  useEffect(() => {
-    if (!signedAccountId) return;
-    if (!["all", "wallet", "deposits", "withdrawals"].includes(activeTab)) return;
-    void loadWalletSwapTransactions();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, signedAccountId]);
-
-  async function loadWalletSwapTransactions() {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-
-    setWalletLoading(true);
-    setWalletError("");
-
-    try {
-      const rows = await fetchSwapTransactionHistory(accountId);
-
-      setWalletTxs(rows);
-      setWalletPage(0);
-    } catch (e: any) {
-      console.error("Failed to load swap transactions from backend:", e);
-      setWalletError(
-        e?.message ||
-          "Failed to load deposits and withdraws from the backend."
-      );
-      setWalletTxs([]);
-    } finally {
-      setWalletLoading(false);
-    }
-  }
-
-  async function loadJackpotInitial() {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-
-    const token = ++loadTokenRef.current;
-    setLoadingJackpot(true);
-
-    try {
-      jackpotNextRoundIdRef.current = null;
-      setJackpotHasMore(true);
-      setJackpotLoadingMore(false);
-
-      const jackpotRes = await loadJackpotEventsPaged(accountId, {
-        startRoundId: null,
-        maxEvents: INITIAL_NEARBLOCKS_PAGES * NEARBLOCKS_PER_PAGE,
-        maxRoundsScan: JACKPOT_MAX_ROUNDS_SCAN_PER_LOAD,
-      });
-
-      if (token !== loadTokenRef.current) return;
-
-      jackpotNextRoundIdRef.current = jackpotRes.nextRoundId;
-      setJackpotHasMore(jackpotRes.hasMore);
-      setJackpotTxs(jackpotRes.events);
-      setJackpotPage(0);
-      setLoadedJackpot(true);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      if (token === loadTokenRef.current) setLoadingJackpot(false);
-    }
-  }
-
-  async function loadCoinflipInitial() {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-
-    const token = ++loadTokenRef.current;
-    setLoadingCoinflip(true);
-
-    try {
-      enrichedTxHashCache.current = new Set();
-      rpcAttemptCount.clear();
-      rpcLastAttemptMs.clear();
-      setCoinflipEnrichCursor(0);
-
-      coinflipNextApiPageRef.current = 0;
-      setCoinflipHasMore(true);
-      setCoinflipLoadingMore(false);
-
-      const ledgerRows = (await (viewFunction
-        ? viewFunction({
-            contractId: COINFLIP_CONTRACT,
-            method: "get_player_ledger",
-            args: { player: accountId, from_index: 0, limit: INITIAL_NEARBLOCKS_PAGES * NEARBLOCKS_PER_PAGE, newest_first: true },
-          })
-        : rpcView(COINFLIP_CONTRACT, "get_player_ledger", {
-            player: accountId,
-            from_index: 0,
-            limit: INITIAL_NEARBLOCKS_PAGES * NEARBLOCKS_PER_PAGE,
-            newest_first: true,
-          }))) as CoinflipLedgerEventView[] | null;
-
-      if (token !== loadTokenRef.current) return;
-
-      const rows = Array.isArray(ledgerRows) ? ledgerRows : [];
-      const byGame = new Map<string, CoinflipLedgerEventView>();
-      for (const ev of rows) {
-        const gid = String(ev?.game_id || "").trim();
-        if (!gid) continue;
-        if (!byGame.has(gid)) byGame.set(gid, ev);
-      }
-
-      const resolved: Tx[] = [];
-      for (const [gid, ev] of byGame) {
-        let game: CoinflipGameView | null = null;
-        try {
-          game = (await (viewFunction
-            ? viewFunction({ contractId: COINFLIP_CONTRACT, method: "get_game", args: { game_id: gid } })
-            : rpcView(COINFLIP_CONTRACT, "get_game", { game_id: gid }))) as CoinflipGameView | null;
-        } catch {
-          game = null;
-        }
-
-        const tsNs = String(ev?.ts_ns || "").trim() || undefined;
-        const mapped = mapCoinflipGameViewToTx(game, accountId, tsNs);
-        if (mapped) {
-          mapped.txHash = undefined;
-          mapped.hash = String(ev?.id || `coinflip-${gid}`);
-          resolved.push(mapped);
-        } else {
-          resolved.push({
-            hash: String(ev?.id || `coinflip-${gid}`),
-            game: "coinflip",
-            status: ev?.kind === "REFUND" ? "refunded" : "pending",
-            amountYocto: String(ev?.payout_yocto || ev?.wager_yocto || "0"),
-            blockTimestampNs: tsNs,
-            coinflipGameId: gid,
-          });
-        }
-      }
-
-      resolved.sort((a, b) => {
-        const aa = BigInt(a.blockTimestampNs || "0");
-        const bb = BigInt(b.blockTimestampNs || "0");
-        return aa === bb ? 0 : aa > bb ? -1 : 1;
-      });
-
-      coinflipNextApiPageRef.current = rows.length;
-      setCoinflipHasMore(rows.length >= INITIAL_NEARBLOCKS_PAGES * NEARBLOCKS_PER_PAGE);
-      setCoinflipTxs(resolved);
-      setCoinflipPage(0);
-      setCoinflipEnrichCursor(999999);
-      setLoadedCoinflip(true);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      if (token === loadTokenRef.current) setLoadingCoinflip(false);
-    }
-  }
-
-  async function loadSpinInitial() {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-
-    const token = ++loadTokenRef.current;
-    setLoadingSpin(true);
-
-    try {
-      spinTotalCountRef.current = null;
-      setSpinHasMore(true);
-      setSpinLoadingMore(false);
-
-      let total = 0;
-      try {
-        const c = await rpcView(SPIN_CONTRACT, "get_player_spin_count", { player: accountId });
-        total = Number(String(c ?? "0"));
-        if (!Number.isFinite(total) || total < 0) total = 0;
-      } catch {
-        total = 0;
-      }
-
-      if (token !== loadTokenRef.current) return;
-
-      spinTotalCountRef.current = total;
-
-      const rows = (await rpcView(SPIN_CONTRACT, "get_player_spins", { player: accountId, from_offset: 0, limit: SPIN_PAGE_FETCH })) as SpinResultView[] | null;
-
-      if (token !== loadTokenRef.current) return;
-
-      const arr = Array.isArray(rows) ? rows : [];
-      const mapped = arr.map(mapSpinToTx);
-
-      setSpinTxs(mapped);
-      setSpinPage(0);
-
-      const hasMore = total > mapped.length && mapped.length > 0;
-      setSpinHasMore(hasMore);
-
-      setLoadedSpin(true);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      if (token === loadTokenRef.current) setLoadingSpin(false);
-    }
-  }
-
-  async function refreshRefundables() {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-
-    const token = loadTokenRef.current;
-
-    setRefundableError(null);
-    setRefundableLoading(true);
-
-    try {
-      const h = await fetchBlockHeightOnce();
-      if (token !== loadTokenRef.current) return;
-
-      setLastCheckedHeight(h);
-
-      if (h == null) {
-        setRefundableItems([]);
-        setRefundableError("Failed to fetch current block height. Try Refresh again.");
-        return;
-      }
-
-      const out: RefundableItem[] = [];
-
-      // -------- coinflip refundable --------
-      const idsAny = await rpcView(COINFLIP_CONTRACT, "get_open_game_ids", { player: accountId });
-
-      if (token !== loadTokenRef.current) return;
-
-      const ids: string[] = Array.isArray(idsAny) ? idsAny.map(String) : [];
-      for (let i = 0; i < ids.length; i++) {
-        if (token !== loadTokenRef.current) return;
-        const gid = ids[i];
-
-        let game: any = null;
-        try {
-          game = await rpcView(COINFLIP_CONTRACT, "get_game", { game_id: gid });
-        } catch {
-          game = null;
-        }
-        if (!game) continue;
-
-        const { ok, reason } = computeRefundableReason(game, h);
-        if (!ok) continue;
-
-        out.push({
-          kind: "coinflip",
-          id: toStr(game.id || gid),
-          wagerYocto: toStr(game.wager ?? "0"),
-          status: toStr(game.status),
-          reason,
-        });
-
-        await sleep(18);
-      }
-
-      out.sort((a, b) => b.id.localeCompare(a.id, undefined, { numeric: true }));
-      setRefundableItems(out);
-    } catch (e: any) {
-      setRefundableItems([]);
-      setRefundableError(e?.message || "Failed to load refundable items");
-    } finally {
-      setRefundableLoading(false);
-    }
-  }
-
-  async function refundCoinflipStale(gameId: string) {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-
-    setRefundableError(null);
-    setRefundingKey(`coinflip:${gameId}`);
-
-    try {
-      await callFunction({
-        contractId: COINFLIP_CONTRACT,
-        method: "refund_stale",
-        args: { game_id: gameId },
-        gas: GAS_CF_REFUND,
-        deposit: "0",
-      });
-
-      setRefundableItems((prev) =>
-        prev.filter((x) => !(x.kind === "coinflip" && x.id === gameId))
-      );
-
-      try {
-        const wager =
-          refundableItems.find((x) => x.kind === "coinflip" && x.id === gameId)
-            ?.wagerYocto || "0";
-        const tsNs = (BigInt(Date.now()) * 1_000_000n).toString();
-        setCoinflipTxs((prev) => [
-          {
-            hash: `refund-stale-${gameId}-${Date.now()}`,
-            game: "coinflip",
-            status: "refunded",
-            amountYocto: wager,
-            blockTimestampNs: tsNs,
-            coinflipGameId: gameId,
-          },
-          ...prev,
-        ]);
-      } catch {}
-
-      await sleep(700);
-      await refreshRefundables();
-    } catch (e: any) {
-      setRefundableError(e?.message || "Refund failed");
-    } finally {
-      setRefundingKey(null);
-    }
-  }
-
-  async function loadMoreCoinflipPages(pagesToLoad: number) {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-    if (coinflipLoadingMore) return;
-    if (!coinflipHasMore) return;
-
-    setCoinflipLoadingMore(true);
-    try {
-      const startIndex = coinflipNextApiPageRef.current;
-      const limit = pagesToLoad * NEARBLOCKS_PER_PAGE;
-
-      const ledgerRows = (await (viewFunction
-        ? viewFunction({
-            contractId: COINFLIP_CONTRACT,
-            method: "get_player_ledger",
-            args: { player: accountId, from_index: startIndex, limit, newest_first: true },
-          })
-        : rpcView(COINFLIP_CONTRACT, "get_player_ledger", {
-            player: accountId,
-            from_index: startIndex,
-            limit,
-            newest_first: true,
-          }))) as CoinflipLedgerEventView[] | null;
-
-      const rows = Array.isArray(ledgerRows) ? ledgerRows : [];
-      const byGame = new Map<string, CoinflipLedgerEventView>();
-      for (const ev of rows) {
-        const gid = String(ev?.game_id || "").trim();
-        if (!gid) continue;
-        if (!byGame.has(gid)) byGame.set(gid, ev);
-      }
-
-      const incoming: Tx[] = [];
-      for (const [gid, ev] of byGame) {
-        let game: CoinflipGameView | null = null;
-        try {
-          game = (await (viewFunction
-            ? viewFunction({ contractId: COINFLIP_CONTRACT, method: "get_game", args: { game_id: gid } })
-            : rpcView(COINFLIP_CONTRACT, "get_game", { game_id: gid }))) as CoinflipGameView | null;
-        } catch {
-          game = null;
-        }
-
-        const tsNs = String(ev?.ts_ns || "").trim() || undefined;
-        const mapped = mapCoinflipGameViewToTx(game, accountId, tsNs);
-        if (mapped) {
-          mapped.hash = String(ev?.id || `coinflip-${gid}`);
-          incoming.push(mapped);
-        } else {
-          incoming.push({
-            hash: String(ev?.id || `coinflip-${gid}`),
-            game: "coinflip",
-            status: ev?.kind === "REFUND" ? "refunded" : "pending",
-            amountYocto: String(ev?.payout_yocto || ev?.wager_yocto || "0"),
-            blockTimestampNs: tsNs,
-            coinflipGameId: gid,
-          });
-        }
-      }
-
-      incoming.sort((a, b) => {
-        const aa = BigInt(a.blockTimestampNs || "0");
-        const bb = BigInt(b.blockTimestampNs || "0");
-        return aa === bb ? 0 : aa > bb ? -1 : 1;
-      });
-
-      coinflipNextApiPageRef.current = startIndex + rows.length;
-      setCoinflipHasMore(rows.length >= limit);
-      setCoinflipTxs((prev) => mergeRawAppend(prev, incoming));
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setCoinflipLoadingMore(false);
-    }
-  }
-
-  async function loadMoreJackpotEvents(pagesToLoad: number) {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-    if (jackpotLoadingMore) return;
-    if (!jackpotHasMore) return;
-
-    setJackpotLoadingMore(true);
-    try {
-      const startRoundId = jackpotNextRoundIdRef.current;
-
-      const more = await loadJackpotEventsPaged(accountId, {
-        startRoundId,
-        maxEvents: pagesToLoad * NEARBLOCKS_PER_PAGE,
-        maxRoundsScan: JACKPOT_MAX_ROUNDS_SCAN_PER_LOAD,
-      });
-
-      jackpotNextRoundIdRef.current = more.nextRoundId;
-      setJackpotHasMore(more.hasMore);
-
-      setJackpotTxs((prev) => mergeRawAppend(prev, more.events));
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setJackpotLoadingMore(false);
-    }
-  }
-
-  async function loadMoreSpin(offset: number) {
-    const accountId = signedAccountId;
-    if (!accountId) return;
-    if (spinLoadingMore) return;
-    if (!spinHasMore) return;
-
-    setSpinLoadingMore(true);
-    try {
-      const rows = (await rpcView(SPIN_CONTRACT, "get_player_spins", { player: accountId, from_offset: offset, limit: SPIN_PAGE_FETCH })) as SpinResultView[] | null;
-
-      const arr = Array.isArray(rows) ? rows : [];
-      const mapped = arr.map(mapSpinToTx);
-
-      setSpinTxs((prev) => mergeRawAppend(prev, mapped));
-
-      const total = spinTotalCountRef.current;
-      const nextLen = offset + mapped.length;
-      const hasMore =
-        mapped.length > 0 &&
-        (total == null ? mapped.length === SPIN_PAGE_FETCH : nextLen < total);
-      setSpinHasMore(hasMore);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setSpinLoadingMore(false);
-    }
-  }
-
-  // coinflip enrichment
-  useEffect(() => {
-    if (activeTab !== "coinflip" && activeTab !== "all") return;
-
-    const accountId = signedAccountId;
-    if (!accountId) return;
-    if (coinflipTxs.length === 0) return;
-    if (coinflipTxs.every((t) => !t.txHash && !!t.coinflipGameId)) return;
-
-    let cancelled = false;
-
-    (async () => {
-      try {
-        const neededDisplayCount = (coinflipPage + 1) * PAGE_SIZE;
-
-        let cursor = coinflipEnrichCursor;
-        let working = coinflipTxs;
-
-        while (!cancelled) {
-          const displayCount = working.filter(isDisplayReceipt).length;
-          if (displayCount >= neededDisplayCount) break;
-
-          const start = cursor * ENRICH_BATCH;
-          if (start >= working.length) break;
-
-          const batch = working.slice(start, start + ENRICH_BATCH);
-
-          const toEnrich = batch.filter(
-            (t) =>
-              !!t.txHash &&
-              !enrichedTxHashCache.current.has(t.txHash) &&
-              (t.status === undefined || t.status === "pending")
-          );
-
-          cursor += 1;
-
-          if (toEnrich.length === 0) continue;
-
-          const enriched = await enrichWithRpcLogs(
-            toEnrich,
-            accountId,
-            enrichedTxHashCache,
-            accountId
-          );
-
-          if (cancelled) return;
-
-          const merged = mergeEnrichedTxs(working, enriched);
-          working = merged;
-
-          setCoinflipTxs(merged);
-        }
-
-        if (!cancelled) setCoinflipEnrichCursor(cursor);
-      } catch (e) {
-        console.error(e);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    activeTab,
-    coinflipPage,
-    signedAccountId,
-    coinflipTxs.length,
-    coinflipEnrichCursor,
-  ]);
-
-  if (!signedAccountId) {
-    return (
-      <div
-        className="txOuter"
-        style={{ "--transactions-bg": `url(${BG_SRC})` } as any}
-      >
-        <style>{PULSE_CSS + TX_JP_THEME_CSS}</style>
-
-        <div className="txInner">
-          <div className="txTopBar">
-            <div className="txTopLeft">
-              <div className="txTitle">Activity history</div>
-              <div className="txSub">Connect your wallet to view history.</div>
-            </div>
-
-            <div className="txTopRight">
-              <div className="txPill" style={{ opacity: 0.75 }}>
-                <span className="txPillDot" style={{ opacity: 0.55 }} />
-                Disconnected
-              </div>
-            </div>
-          </div>
-
-          <div className="txCard">
-            <div className="txCardInner">
-              <div style={{ color: "#a2a2a2", fontWeight: 900, fontSize: 12 }}>
-                Connect wallet to see transactions.
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const coinflipRawLastPage = Math.max(0, Math.ceil(coinflipTxs.length / PAGE_SIZE) - 1);
-  const jackpotRawLastPage = Math.max(0, Math.ceil(jackpotTxs.length / PAGE_SIZE) - 1);
-  const spinRawLastPage = Math.max(0, Math.ceil(spinTxs.length / PAGE_SIZE) - 1);
-
-  const onCoinflipNext = () => {
-    setCoinflipPage((p) => {
-      const next = p + 1;
-      if (coinflipHasMore && next >= Math.max(0, coinflipRawLastPage - 1)) {
-        void loadMoreCoinflipPages(LOAD_MORE_PAGES);
-      }
-      return coinflipHasMore ? next : Math.min(next, coinflipRawLastPage);
-    });
-  };
-
-  const onJackpotNext = () => {
-    setJackpotPage((p) => {
-      const next = p + 1;
-      if (jackpotHasMore && next >= Math.max(0, jackpotRawLastPage - 1)) {
-        void loadMoreJackpotEvents(LOAD_MORE_PAGES);
-      }
-      return jackpotHasMore ? next : Math.min(next, jackpotRawLastPage);
-    });
-  };
-
-  const onSpinNext = () => {
-    setSpinPage((p) => {
-      const next = p + 1;
-      if (spinHasMore && next >= Math.max(0, spinRawLastPage - 1)) {
-        void loadMoreSpin(spinTxs.length);
-      }
-      return spinHasMore ? next : Math.min(next, spinRawLastPage);
-    });
-  };
-
-
-  const anyTabLoading =
-    (["wallet", "deposits", "withdrawals"].includes(activeTab) && walletLoading) ||
-    (activeTab === "jackpot" && loadingJackpot) ||
-    (activeTab === "coinflip" && loadingCoinflip) ||
-    (activeTab === "spin" && loadingSpin);
-
-  return (
-    <div
-      className="txOuter"
-      style={{ "--transactions-bg": `url(${BG_SRC})` } as any}
-    >
-      <style>{PULSE_CSS + TX_JP_THEME_CSS}</style>
-
-      <div className="txInner">
-        <div className="txFilterBar">
-          <div className="txFilterControls" ref={filterMenuRef}>
-            <label className="txFilterLabel" id="dripz-history-label">HISTORY</label>
-            <button
-              type="button"
-              className={`txFilterTrigger${filterOpen ? " txFilterTriggerOpen" : ""}`}
-              aria-haspopup="listbox"
-              aria-expanded={filterOpen}
-              aria-labelledby="dripz-history-label dripz-history-value"
-              onClick={() => setFilterOpen(value => !value)}
-            >
-              <span className="txFilterTriggerIcon" aria-hidden="true">▦</span>
-              <span id="dripz-history-value" className="txFilterTriggerText">{selectedFilterLabel}</span>
-              <svg className="txFilterChevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
-            {filterOpen && (
-              <div className="txFilterMenu" role="listbox" aria-label="Transaction category">
-                {filterOptions.map(group => (
-                  <div className="txFilterMenuGroup" key={group.group}>
-                    <div className="txFilterGroupLabel">{group.group}</div>
-                    {group.items.map(item => (
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={activeTab === item.value}
-                        className={`txFilterOption${activeTab === item.value ? " txFilterOptionActive" : ""}`}
-                        key={item.value}
-                        onClick={() => {
-                          setFilterOpen(false);
-                          if (item.value === "refunds") {
-                            setRefundModalOpen(true);
-                            if (signedAccountId) void refreshRefundables();
-                            return;
-                          }
-                          setActiveTab(item.value);
-                          setAllPage(0);
-                          setWalletPage(0);
-                        }}
-                      >
-                        <span className="txFilterOptionContent"><strong>{item.label}</strong><small>{item.detail}</small></span>
-                        {activeTab === item.value && <span className="txFilterCheck" aria-hidden="true">✓</span>}
-                      </button>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {anyTabLoading ? <div className="txEmpty">Loading {activeTab}…</div> : null}
-
-        {activeTab === "all" ? (
-          <AllActivitySection
-            walletTxs={walletTxs}
-            gameTxs={[...coinflipTxs.filter(isDisplayReceipt), ...jackpotTxs.filter(isDisplayReceipt), ...spinTxs.filter(isDisplayReceipt)]}
-            page={allPage}
-            pageSize={PAGE_SIZE}
-            loading={walletLoading || loadingCoinflip || loadingJackpot || loadingSpin}
-            onPrev={() => setAllPage((p) => Math.max(0, p - 1))}
-            onNext={() => setAllPage((p) => p + 1)}
-            onRefresh={() => {
-              void loadWalletSwapTransactions();
-              void loadCoinflipInitial();
-              void loadJackpotInitial();
-              void loadSpinInitial();
-            }}
-            onCopied={setLastCopied}
-            hasMore={coinflipHasMore || jackpotHasMore || spinHasMore}
-            loadMore={() => {
-              if (coinflipHasMore && !coinflipLoadingMore) void loadMoreCoinflipPages(LOAD_MORE_PAGES);
-              if (jackpotHasMore && !jackpotLoadingMore) void loadMoreJackpotEvents(LOAD_MORE_PAGES);
-              if (spinHasMore && !spinLoadingMore) void loadMoreSpin(spinTxs.length);
-            }}
-          />
-        ) : activeTab === "wallet" || activeTab === "deposits" || activeTab === "withdrawals" ? (
-          <WalletSwapSection
-            txs={walletTxs.filter((row) => activeTab === "deposits" ? String(row.direction || "").toUpperCase() !== "FROM_NEAR" : activeTab === "withdrawals" ? String(row.direction || "").toUpperCase() === "FROM_NEAR" : true)}
-            title={activeTab === "deposits" ? "Deposits" : activeTab === "withdrawals" ? "Withdrawals" : "Wallet activity"}
-            loading={walletLoading}
-            error={walletError}
-            page={walletPage}
-            pageSize={PAGE_SIZE}
-            onPrev={() => setWalletPage((p) => Math.max(0, p - 1))}
-            onNext={() =>
-              setWalletPage((p) =>
-                Math.min(Math.max(0, Math.ceil(walletTxs.filter((row) => activeTab === "deposits" ? String(row.direction || "").toUpperCase() !== "FROM_NEAR" : activeTab === "withdrawals" ? String(row.direction || "").toUpperCase() === "FROM_NEAR" : true).length / PAGE_SIZE) - 1), p + 1)
-              )
-            }
-            onRefresh={() => void loadWalletSwapTransactions()}
-            onCopied={(s) => setLastCopied(s)}
-          />
-        ) : activeTab === "jackpot" ? (
-          <Section
-            title="Jackpot Games"
-            contractId={JACKPOT_CONTRACT}
-            txs={jackpotTxs}
-            page={jackpotPage}
-            pageSize={PAGE_SIZE}
-            hasMoreRaw={jackpotHasMore}
-            loadingMore={jackpotLoadingMore}
-            onPrev={() => setJackpotPage((p) => Math.max(0, p - 1))}
-            onNext={onJackpotNext}
-            onCopied={(s) => setLastCopied(s)}
-          />
-        ) : activeTab === "coinflip" ? (
-          <Section
-            title="CoinFlip Games"
-            contractId={COINFLIP_CONTRACT}
-            txs={coinflipTxs}
-            page={coinflipPage}
-            pageSize={PAGE_SIZE}
-            hasMoreRaw={coinflipHasMore}
-            loadingMore={coinflipLoadingMore}
-            onPrev={() => setCoinflipPage((p) => Math.max(0, p - 1))}
-            onNext={onCoinflipNext}
-            onCopied={(s) => setLastCopied(s)}
-          />
-        ) : activeTab === "spin" ? (
-          <Section
-            title="Daily Case"
-            contractId={SPIN_CONTRACT}
-            txs={spinTxs}
-            page={spinPage}
-            pageSize={PAGE_SIZE}
-            hasMoreRaw={spinHasMore}
-            loadingMore={spinLoadingMore}
-            onPrev={() => setSpinPage((p) => Math.max(0, p - 1))}
-            onNext={onSpinNext}
-            onCopied={(s) => setLastCopied(s)}
-          />
-        ) : (
-          <div className="txSection txUpcoming" role="status">
-            <div className="txUpcomingMark">✦</div>
-            <div className="txUpcomingKicker">COMING SOON · HISTORY INTEGRATION</div>
-            <h2>{GAME_PREPARATIONS[activeTab as UpcomingGame].label} transactions</h2>
-            <p>{GAME_PREPARATIONS[activeTab as UpcomingGame].description}</p>
-            <div className="txUpcomingInfo">Transaction history will appear here after this game’s contract and history endpoints are connected. No simulated transactions are shown.</div>
-          </div>
-        )}
-        {refundModalOpen && (
-          <div className="txRefundOverlay" role="presentation" onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setRefundModalOpen(false);
-          }}>
-            <section className="txRefundModal" role="dialog" aria-modal="true" aria-labelledby="txRefundHeading">
-              <div className="txRefundTop">
-                <div className="txRefundHeadingWrap">
-                  <span className="txRefundIcon" aria-hidden="true">↺</span>
-                  <div>
-                    
-                    <h2 id="txRefundHeading">Refunds</h2>
-                  </div>
-                </div>
-                <button className="txRefundClose" type="button" onClick={() => setRefundModalOpen(false)} aria-label="Close refunds">✕</button>
-              </div>
-              <div className="txRefundStats">
-                <div className="txRefundStat"><span>Eligible games</span><strong>{refundableLoading ? "…" : refundableItems.length}</strong></div>
-                <div className="txRefundStat"><span>Available amount</span><strong><NearInlineYocto yocto={refundableTotalYocto} sign={null} /></strong></div>
-                <div className="txRefundStat txRefundBlock"><span>Checked at block</span><strong>{lastCheckedHeight ?? "—"}</strong></div>
-              </div>
-              <div className="txRefundListHead"><span>ELIGIBLE REFUNDS</span><button type="button" className="txRefundRefresh" disabled={refundableLoading} onClick={() => void refreshRefundables()}>{refundableLoading ? "Checking…" : "↻ Refresh"}</button></div>
-              {refundableError && <div className="txError" role="alert">{refundableError}</div>}
-              <div className="txRefundList">
-                {refundableLoading ? (
-                  <div className="txRefundEmpty">Checking your eligible Coinflip games…</div>
-                ) : refundableItems.length === 0 ? (
-                  <div className="txRefundEmpty"><span className="txRefundEmptyIcon">✓</span><strong>All caught up</strong><span>No eligible refunds are available at this time.</span></div>
-                ) : refundableItems.map((game) => {
-                  const key = `coinflip:${game.id}`;
-                  const busy = refundingKey === key;
-                  return (
-                    <div key={key} className="txRefundGame">
-                      <div className="txRefundGameInfo">
-                        <div className="txRefundGameTitle">Coinflip <span>Game #{game.id}</span></div>
-                        <div className="txRefundGameReason">{game.reason} · {game.status}</div>
-                        <div className="txRefundGameAmount"><NearInlineYocto yocto={game.wagerYocto} sign={null} /></div>
-                      </div>
-                      <button className="txRefundAction" type="button" disabled={busy || Boolean(refundingKey)} onClick={() => void refundCoinflipStale(game.id)}>{busy ? "Processing…" : "Claim refund"}</button>
-                    </div>
-                  );
-                })}
-              </div>
-
-            </section>
-          </div>
-        )}
-
-      </div>
-    </div>
-  );
-}
-
-/* ---------------- NEARBLOCKS TX LOADER (COINFLIP) ---------------- */
-
-function extractCoinflipGameIdFromNearblocks(item: any): string | undefined {
-  const direct =
-    item?.args?.game_id ??
-    item?.args?.gameId ??
-    item?.args?.game ??
-    item?.action?.args?.game_id ??
-    item?.action?.args?.gameId ??
-    item?.action?.args?.game ??
-    null;
-
-  const d = direct != null ? String(direct).trim() : "";
-  if (/^\d+$/.test(d)) return d;
-
-  try {
-    const s = JSON.stringify(item ?? {});
-    const m =
-      s.match(/"game_id"\s*:\s*"?(\d+)"?/i) ||
-      s.match(/"gameId"\s*:\s*"?(\d+)"?/i) ||
-      s.match(/game_id=([0-9]+)/i) ||
-      s.match(/game=([0-9]+)/i);
-    const g = m?.[1] ? String(m[1]).trim() : "";
-    if (/^\d+$/.test(g)) return g;
-  } catch {}
-
-  return undefined;
-}
-
-async function fetchNearblocksTxnsPage(
-  apiBase: string,
-  contractId: string,
-  fromAccountId: string,
-  page: number,
-  perPage: number
-): Promise<any[]> {
-  const urlA =
-    `${apiBase}/v1/account/${contractId}/txns` +
-    `?from=${encodeURIComponent(fromAccountId)}` +
-    `&page=${page}&per_page=${perPage}`;
-
-  try {
-    const resA = await fetch(urlA);
-    const jsonA = await resA.json();
-    const txnsA = Array.isArray(jsonA) ? jsonA : jsonA?.txns;
-    if (Array.isArray(txnsA)) return txnsA;
-  } catch {}
-
-  const offset = (page - 1) * perPage;
-  const urlB =
-    `${apiBase}/v1/account/${contractId}/txns` +
-    `?from=${encodeURIComponent(fromAccountId)}` +
-    `&offset=${offset}&limit=${perPage}`;
-
-  const resB = await fetch(urlB);
-  const jsonB = await resB.json();
-  const txnsB = Array.isArray(jsonB) ? jsonB : jsonB?.txns;
-  return Array.isArray(txnsB) ? txnsB : [];
-}
-
-function parseNearblocksItemsToTx(items: any[]): Tx[] {
-  const out: Tx[] = [];
-  const seen = new Set<string>();
-
-  for (const item of items) {
-    const receiptId = item?.receipt_id || item?.receiptId || item?.receipt;
-    const txHash = item?.transaction_hash || item?.transaction_hash_id;
-
-    const blockTs =
-      item?.block_timestamp ??
-      item?.blockTimestamp ??
-      item?.block_timestamp_nanosec ??
-      item?.block_timestamp_ns;
-
-    if (!receiptId || seen.has(receiptId)) continue;
-    seen.add(receiptId);
-
-    const gid = extractCoinflipGameIdFromNearblocks(item);
-
-    out.push({
-      hash: String(receiptId),
-      txHash: txHash ? String(txHash) : undefined,
-      game: "coinflip",
-      status: "pending",
-      blockTimestampNs: blockTs != null ? String(blockTs) : undefined,
-      coinflipGameId: gid,
-    });
-  }
-
-  return out;
-}
-
-async function loadTransactionsPaged(
-  accountId: string,
-  opts: { startPage: number; pages: number; perPage: number }
-): Promise<{ coinflip: Tx[]; nextPage: number; hasMore: boolean }> {
-  const apiBase = nearblocksBaseFor(COINFLIP_CONTRACT);
-
-  let page = opts.startPage;
-  const allItems: any[] = [];
-  let hasMore = true;
-
-  for (let i = 0; i < opts.pages; i++) {
-    const txns = await fetchNearblocksTxnsPage(
-      apiBase,
-      COINFLIP_CONTRACT,
-      accountId,
-      page,
-      opts.perPage
-    );
-
-    if (!txns || txns.length === 0) {
-      hasMore = false;
-      break;
-    }
-
-    allItems.push(...txns);
-
-    if (txns.length < opts.perPage) {
-      hasMore = false;
-      page += 1;
-      break;
-    }
-
-    page += 1;
-  }
-
-  const coinflip = parseNearblocksItemsToTx(allItems);
-  return { coinflip, nextPage: page, hasMore };
-}
-
-/* ---------------- JACKPOT (ON-CHAIN ROUND RESULTS) ---------------- */
-
-async function loadJackpotEventsPaged(
-  accountId: string,
-  opts: { startRoundId: bigint | null; maxEvents: number; maxRoundsScan: number }
-): Promise<{ events: Tx[]; nextRoundId: bigint | null; hasMore: boolean }> {
-  const maxEvents = Math.max(0, opts.maxEvents || 0);
-  const maxRoundsScan = Math.max(1, opts.maxRoundsScan || 200);
-
-  let cursor: bigint;
-
-  if (opts.startRoundId == null) {
-    const activeIdAny = await rpcView(JACKPOT_CONTRACT, "get_active_round_id", {});
-
-    const activeId = BigInt(String(activeIdAny ?? "0"));
-    cursor = activeId > 1n ? activeId - 1n : 0n;
-  } else {
-    cursor = opts.startRoundId;
-  }
-
-  if (cursor <= 0n || maxEvents === 0) {
-    return { events: [], nextRoundId: null, hasMore: false };
-  }
-
-  const events: Tx[] = [];
-  let scanned = 0;
-
-  while (cursor >= 1n && events.length < maxEvents && scanned < maxRoundsScan) {
-    const rid = cursor.toString();
-
-    let round: any = null;
-    try {
-      round = await rpcView(JACKPOT_CONTRACT, "get_round", { round_id: rid });
-    } catch {
-      round = null;
-    }
-
-    scanned++;
-
-    const status = String(round?.status ?? "");
-    if (!round || status === "OPEN") {
-      cursor -= 1n;
+async function readXpRewardHistory(connection: Connection, wallet: PublicKey, cache: HistoryCache, active:ActiveRead, before?: string): Promise<TokenHistory> {
+  await activeRead(active,()=>checked(connection));
+  const previous = cache.tokens.value;
+  const rows: Tx[] = [];
+  let incomplete = previous?.incomplete ?? false;
+  let cursor = before;
+  let headSignature = before ? previous?.headSignature : undefined;
+  let reachedPriorHead = false;
+  let warning = "";
+  const signatures = await activeRead(active,() => connection.getSignaturesForAddress(
+    wallet, { limit: XP_SCAN_SIZE, ...(before ? { before } : {}) }, "finalized"
+  )).catch(error => { if(error instanceof HistoryReadStopped)throw error; throw new Error(`Signature lookup: ${xpRpcFailure(error).message}`); });
+  for (const entry of signatures) {
+    assertHistoryActive(active);
+    const existing = cache.receipts.get(entry.signature);
+    if (!before && entry.signature === previous?.headSignature) reachedPriorHead = true;
+    if (existing) {
+      headSignature ??= entry.signature;
+      rows.push(...existing.rows);
+      cursor = entry.signature;
       continue;
     }
-
-    let joined = false;
+    if (entry.err) { rememberReceipt(cache.receipts, entry.signature, { rows: [], incomplete: false }); headSignature ??= entry.signature; cursor = entry.signature; continue; }
+    // Only unseen finalized signatures need a parsed transaction lookup.
+    await waitForXpRpc(XP_RPC_DELAY_MS);
+    assertHistoryActive(active);
+    let tx: Awaited<ReturnType<Connection["getParsedTransaction"]>>;
     try {
-      const j = await rpcView(JACKPOT_CONTRACT, "get_joined", { round_id: rid, account_id: accountId });
-      joined = !!j;
-    } catch {
-      joined = false;
+      tx = await activeRead(active,() => connection.getParsedTransaction(entry.signature, {
+        commitment: "finalized", maxSupportedTransactionVersion: 0,
+      }));
+    } catch (error) {
+      if(error instanceof HistoryReadStopped||!active())throw new HistoryReadStopped();
+      warning = `${xpRpcFailure(error).message}. Verified token activity is retained; retry to continue.`;
+      break;
     }
-
-    if (!joined) {
-      cursor -= 1n;
-      continue;
-    }
-
-    let wagerYocto = "0";
-    try {
-      const t = await rpcView(JACKPOT_CONTRACT, "get_player_total", { round_id: rid, account_id: accountId });
-      wagerYocto = String(t ?? "0");
-    } catch {
-      wagerYocto = "0";
-    }
-
-    let txStatus: TxStatus = "loss";
-    let amountYocto: string = wagerYocto;
-    let tsNs: string | undefined;
-
-    if (status === "CANCELLED") {
-      txStatus = "refunded";
-      amountYocto = wagerYocto;
-      tsNs = String(round?.cancelled_at_ns ?? round?.ends_at_ns ?? "");
+    if (!tx || !tx.meta) {
+      // Stop at unavailable evidence; never move the cursor past it silently.
+      warning="A finalized transaction could not be loaded. Retry to continue.";
+      break;
     } else {
-      const winner = String(round?.winner ?? "");
-      if (winner === accountId) {
-        txStatus = "win";
-        amountYocto = String(round?.prize_yocto ?? round?.total_pot_yocto ?? "0");
-      } else {
-        txStatus = "loss";
-        amountYocto = wagerYocto;
-      }
-      tsNs = String(round?.paid_at_ns ?? round?.ends_at_ns ?? "");
+      try {
+        const verified = tokenReceipts(tx, entry.signature, wallet);
+        rows.push(...verified.rows); incomplete ||= verified.incomplete;
+        // Cache negative matches too, but never cache unavailable/incomplete metadata.
+        if (!verified.incomplete) rememberReceipt(cache.receipts, entry.signature, verified);
+      } catch { incomplete = true; }
     }
-
-    events.push({
-      hash: `round-${rid}`,
-      game: "jackpot",
-      status: txStatus,
-      amountYocto,
-      blockTimestampNs: tsNs && tsNs !== "0" ? tsNs : undefined,
-    });
-
-    cursor -= 1n;
+    headSignature ??= entry.signature;
+    cursor = entry.signature;
   }
+  // Reuse the old tail only when the refreshed page actually reaches its prior
+  // head, and does not already extend past its old cursor. Cached receipts from
+  // unrelated, non-contiguous scans are not evidence of complete coverage.
+  const reuseTail = !before && !warning && reachedPriorHead && previous &&
+    (previous.exhausted || (previous.before !== undefined && !signatures.some(entry => entry.signature === previous.before)));
+  const exhausted = !warning && (reuseTail ? Boolean(previous?.exhausted) : signatures.length < XP_SCAN_SIZE);
+  const next = warning ? cursor : exhausted ? undefined : reuseTail ? previous?.before : cursor;
+  return { rows: mergeUniqueTxs([...(previous?.rows ?? []), ...rows]), before: next, incomplete,
+    headSignature, headAt: before ? previous?.headAt ?? 0 : Date.now(), scanFailed: Boolean(warning), exhausted,
+    warning: [warning, incomplete ? "Some historical transactions could not be verified; only verified token activity is shown." : ""].filter(Boolean).join(" "),
+    ...(warning && before ? { retryOlder: cursor ?? before } : {}) };
 
-  const nextRoundId = cursor >= 1n ? cursor : null;
-  return { events, nextRoundId, hasMore: nextRoundId !== null };
 }
 
-/* ---------------- RPC LOG ENRICHMENT (COINFLIP) ---------------- */
-
-function parseCoinflipGameIdFromLogs(logs: string[]): string | undefined {
-  for (const line of logs) {
-    const m =
-      line.match(/game_id=([0-9]+)/i) ||
-      line.match(/game=([0-9]+)/i) ||
-      line.match(/gid=([0-9]+)/i);
-    if (m?.[1]) {
-      const g = String(m[1]).trim();
-      if (/^\d+$/.test(g)) return g;
-    }
-  }
-  return undefined;
+function displayIdForTx(tx: Tx) {
+  if (tx.game === "weekly") return `Week #${tx.weekId} · Place #${tx.weekPlace}`;
+  if (tx.game === "xp") return "XP to $DRIPZ Conversion";
+  if (isTokenReward(tx.game)) return GAME_NAMES[tx.game];
+  if (tx.game === "spin") return tx.spinSeq ? `Case #${tx.spinSeq}` : "Daily Case";
+  return tx.game === "jackpot" ? `Jackpot • Round ${tx.hash.slice(0,8)}…` : `Game ${tx.hash.slice(0,8)}…`;
+}
+function getVerifyValue(tx: Tx) { return tx.signature || tx.hash; }
+function SolInlineLamports({lamports, sign}: {lamports:string; sign:"+"|"-"|null}) {
+  return <span className="txSolInline"><img src={SOLANA_SRC} className="txSolIcon" alt="SOL" draggable={false}/><span className="txSolAmt">{sign || ""}{lamportsToSol4(lamports)}</span></span>;
 }
 
-async function enrichWithRpcLogs(
-  txs: Tx[],
-  accountIdForTxStatus: string,
-  cacheRef?: { current: Set<string> },
-  signedAccountId: string = accountIdForTxStatus
-): Promise<Tx[]> {
-  const out: Tx[] = [];
-  const now = Date.now();
 
-  for (const tx of txs) {
-    if (!tx.txHash) {
-      out.push(tx);
-      continue;
+// The menu selects categories; individual receipts retain their action types.
+function filterActivityRows(tab: TabKey, games: Tx[], weekly: Tx[], tokens: Tx[]): Tx[] {
+  if (tab === "all") return mergeUniqueTxs([...games, ...weekly, ...tokens]);
+  if (tab === "weekly") return weekly.filter(row => row.game === "weekly").slice().sort((a,b)=>(b.timestampMs??0)-(a.timestampMs??0));
+  if (tab === "dripz") return mergeUniqueTxs(tokens.filter(row => isTokenReward(row.game)));
+  return games.filter(row => row.game === tab);
+}
+
+type RoundRow={ publicKey:PublicKey; account:any };
+function rowsFromRounds(rows:readonly RoundRow[],accountId:string):Tx[]{
+  const result:Tx[]=[];
+  for(const {publicKey:key,account:r} of rows){
+    const e=r.entries.find((entry:any)=>entry.wallet.toBase58()===accountId);
+    if(!e)continue;
+    const id=key.toBase58(),game=gameForKind(r.kind);
+    const prize=asBig(r.prize),wager=asBig(e.amount);
+    if(prize<0n||wager<0n)throw Error("Invalid round amount");
+    const won=r.state===2&&r.winner.toBase58()===accountId&&prize>0n;
+    const status:TxStatus=r.state===3?(r.kind===2?"cancelled":e.claimed?"refunded":"pending"):r.state===2?(won?(e.claimed?"win":"pending"):"loss"):"pending";
+    const ts=asBig(r.settledAt)>0n?asBig(r.settledAt):asBig(r.created);
+    result.push({hash:id,game,status,amountLamports:(status==="win"?prize:status==="refunded"&&r.kind!==2?wager:0n).toString(),timestampMs:Number(ts)*1000,coinflipGameId:r.kind===0?id:undefined,jackpotRoundId:r.kind===1?id:undefined,spinId:r.kind===2?id:undefined,spinSeq:r.kind===2?r.caseSequence.toString():undefined,spinTier:r.kind===2&&r.state===2?String(r.outcome):undefined});
+  }
+  return result;
+}
+async function readGameHistory(connection:Connection,accountId:string,active:ActiveRead,previous?:GameHistory):Promise<GameHistory>{
+  let archiveUnavailable=false;
+  const groups=await Promise.allSettled([0,1,2].map(async kind=>{
+    try{return rowsFromRounds(await activeRead(active,()=>cachedRounds(connection,kind)),accountId);}
+    catch(error){
+      if(error instanceof HistoryReadStopped||!active())throw new HistoryReadStopped();
+      if(kind!==1)throw error;
+      const retained=await activeRead(active,()=>cachedRetainedJackpots(connection));
+      archiveUnavailable=true;
+      return rowsFromRounds(retained,accountId);
     }
-
-    if (cacheRef?.current?.has(tx.txHash)) {
-      out.push(tx);
-      continue;
+  }));
+  assertHistoryActive(active);
+  const result=groups.flatMap(group=>group.status==="fulfilled"?group.value:[]);
+  const failedKinds=groups.flatMap((group,index)=>group.status==="rejected"?[gameForKind(index)]:[]);
+  if(previous){
+    const present=new Set(result.map(row=>row.hash));
+    result.push(...previous.rows.filter(row=>!present.has(row.hash)&&(failedKinds.includes(row.game as GameKey)||(archiveUnavailable&&row.game==="jackpot"))));
+  }
+  return {rows:mergeUniqueTxs(result),warning:failedKinds.length?`Unable to refresh ${failedKinds.map(kind=>GAME_NAMES[kind]).join(", ")} history.`:archiveUnavailable?"Older Jackpot history is temporarily unavailable.":""
+  };
+}
+// Refunds require retained, live accounts only. Never scan an archive to find
+// an outstanding claim or treat an unavailable game kind as having no refunds.
+async function readRefundHistory(connection:Connection,accountId:string,active:ActiveRead):Promise<RefundHistory>{
+  const groups=await Promise.allSettled([0,1,2].map(async kind=>{
+    const rounds=await activeRead(active,()=>kind===1?cachedRetainedJackpots(connection):cachedRounds(connection,kind));
+    const claims:RefundableItem[]=[];
+    for(const {publicKey,account:r} of rounds){
+      if(r.kind!==kind||!roundKey(kind,r.creator,r.nonce).equals(publicKey))throw Error("Invalid live round");
+      const item=eligibleAction(r,publicKey.toBase58(),accountId);
+      if(item)claims.push(item);
     }
-
-    const attempts = rpcAttemptCount.get(tx.txHash) ?? 0;
-    const last = rpcLastAttemptMs.get(tx.txHash) ?? 0;
-    if (attempts >= MAX_RPC_ATTEMPTS) {
-      out.push(tx);
-      continue;
-    }
-    if (now - last < RETRY_COOLDOWN_MS) {
-      out.push(tx);
-      continue;
-    }
-    rpcAttemptCount.set(tx.txHash, attempts + 1);
-    rpcLastAttemptMs.set(tx.txHash, now);
-
-    await sleep(110);
-
-    try {
-      const result = await rpcPost("EXPERIMENTAL_tx_status", [tx.txHash, accountIdForTxStatus]);
-
-      const json = { result };
-
-      const logs: string[] = [];
-      const outcomes = [
-        json?.result?.transaction_outcome,
-        ...(json?.result?.receipts_outcome || []),
-      ];
-
-      for (const o of outcomes) {
-        const l = o?.outcome?.logs;
-        if (Array.isArray(l)) logs.push(...l);
+    return {claims,rows:rowsFromRounds(rounds,accountId)};
+  }));
+  assertHistoryActive(active);
+  const failed=groups.flatMap((group,index)=>group.status==="rejected"?[gameForKind(index)]:[]);
+  if(failed.length)return {rows:[],claims:[],checkedAt:0,warning:`Unable to verify ${failed.map(kind=>GAME_NAMES[kind]).join(", ")} eligible actions. Refresh to try again.`};
+  const results=groups.flatMap(group=>group.status==="fulfilled"?[group.value]:[]);
+  const claims=results.flatMap(group=>group.claims);
+  if(new Set(claims.map(item=>item.id)).size!==claims.length)throw Error("Duplicate live round");
+  return {rows:mergeUniqueTxs(results.flatMap(group=>group.rows)),claims,checkedAt:Date.now(),warning:""};
+}
+let transactionScopeId=0;
+type TransactionScope={connection:Connection;accountId:string;network:unknown;adapter:unknown;route:boolean;id:number};
+export default function TransactionsPanel(){
+  const {connection}=useConnection();
+  const {publicKey,connected,sendTransaction,wallet}=useWallet();
+  const {network}=useDripzNetwork();
+  const {pathname}=useLocation();
+  const route=isTransactionsRoute(pathname);
+  const accountId=connected?publicKey?.toBase58()||"":"";
+  const scopeRef=useRef<TransactionScope|null>(null);
+  const prior=scopeRef.current;
+  if(!prior||prior.connection!==connection||prior.accountId!==accountId||prior.network!==network||prior.adapter!==wallet?.adapter||prior.route!==route)
+    scopeRef.current={connection,accountId,network,adapter:wallet?.adapter,route,id:++transactionScopeId};
+  const scope=scopeRef.current!;
+  const isCurrent=useCallback(()=>scopeRef.current===scope&&scope.route,[scope]);
+  if(!route)return null;
+  return <TransactionCenter key={scope.id} connection={connection} accountId={accountId} publicKey={connected?publicKey:null} sendTransaction={sendTransaction} isCurrent={isCurrent}/>;
+}
+type CenterProps={connection:Connection;accountId:string;publicKey:PublicKey|null;sendTransaction:ReturnType<typeof useWallet>["sendTransaction"];isCurrent:()=>boolean};
+function TransactionCenter({connection,accountId,publicKey,sendTransaction,isCurrent}:CenterProps){
+  const [activeTab,setActiveTab] = useState<TabKey>("all");
+  const [filterOpen,setFilterOpen] = useState(false);
+  const [refundModalOpen,setRefundModalOpen] = useState(false);
+  const filterMenuRef = useRef<HTMLDivElement>(null);
+  const filterButtonRef = useRef<HTMLButtonElement>(null);
+  const refundDialogRef=useRef<HTMLElement>(null);
+  const cache = useMemo(() => historyCache(connection, accountId), [connection, accountId]);
+  const mounted=useRef(false);
+  useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const active=useCallback(()=>mounted.current&&isCurrent()&&!!accountId,[isCurrent,accountId]);
+  const pendingFeedback = useRef<{ sound: TransactionFeedback; at: number }[]>([]);
+  const feedback = useCallback((sound: TransactionFeedback, message: string) => {
+    if (!active()) return;
+    if (sound === "uiSuccess") notify.success(message);
+    else notify.error(message);
+    if (document.hidden) pendingFeedback.current.push({ sound, at: Date.now() });
+    else playSound(sound);
+  }, [active]);
+  useEffect(() => {
+    const flush = () => {
+      if (document.hidden || !active()) return;
+      const queued = pendingFeedback.current.splice(0);
+      for (const item of queued) if (Date.now() - item.at < 30_000) playSound(item.sound);
+    };
+    document.addEventListener("visibilitychange", flush);
+    return () => {
+      document.removeEventListener("visibilitychange", flush);
+      pendingFeedback.current = [];
+    };
+  }, [active]);
+  const [gameHistory,setGameHistory] = useState<GameHistory | undefined>(() => cache.games.value);
+  const [refundHistory,setRefundHistory]=useState<RefundHistory|undefined>(()=>cache.refunds.value);
+  const [refundLoading,setRefundLoading]=useState(false);
+  const [refundReadError,setRefundReadError]=useState("");
+  const [weeklyRows,setWeeklyRows] = useState<Tx[]>(() => cache.weekly.value ?? []);
+  const [tokenHistory,setTokenHistory] = useState<TokenHistory | undefined>(() => cache.tokens.value);
+  const [weeklyError,setWeeklyError] = useState("");
+  const [tokenError,setTokenError] = useState("");
+  const [weeklyLoading,setWeeklyLoading] = useState(false);
+  const [tokenLoading,setTokenLoading] = useState(false);
+  const [page,setPage] = useState(0);
+  const [loading,setLoading] = useState(false);
+  const [error,setError] = useState(() => cache.games.value?.warning ?? "");
+  const [actionError,setActionError] = useState("");
+  const [refundingKey,setRefundingKey] = useState<string|null>(null);
+  const actionLock = useRef(false);
+  const [,setSubmissionRevision]=useState(0);
+  const [checkingSubmission,setCheckingSubmission]=useState(false);
+  useEffect(()=>{
+    const change=()=>setSubmissionRevision(v=>v+1);
+    window.addEventListener(SUBMISSION_EVENT,change);window.addEventListener("storage",change);
+    return()=>{window.removeEventListener(SUBMISSION_EVENT,change);window.removeEventListener("storage",change);};
+  },[]);
+  const pending=accountId?pendingSubmission(accountId):null;
+  const reviewingPending=!!pending&&!submissionInFlight(accountId);
+  const selectedFilterLabel=FILTER_OPTIONS.flatMap(g=>g.items).find(i=>i.value===activeTab)?.label||"All Transactions";
+  const refresh=useCallback(async(manual=false)=>{
+    if(!active()||actionLock.current)return;
+    setLoading(true);setError("");
+    try{
+      const snapshot=await readSlot(cache.games,cache.games.value?.warning?FAILURE_COOLDOWN_MS:manual?15_000:GAME_CACHE_MS,active,
+        ()=>readGameHistory(connection,accountId,active,cache.games.value));
+      if(active()){setGameHistory(snapshot);setError(snapshot.warning);}
+    }catch(e){if(active()&&!(e instanceof HistoryReadStopped))setError("Unable to load Solana history. Retry to refresh.");}
+    finally{if(active())setLoading(false);}
+  },[connection,accountId,cache,active]);
+  const refreshRefunds=useCallback(async(afterAction=false,kind?:GameKey)=>{
+    if(!active()||(!afterAction&&actionLock.current))return;
+    setRefundLoading(true);setRefundReadError("");
+    try{
+      if(afterAction){
+        // Ensure an older in-flight read cannot overwrite a confirmed update.
+        await Promise.allSettled([cache.games.pending,cache.refunds.pending].filter(Boolean));
+        assertHistoryActive(active);
+        cache.refunds.at=0;cache.refunds.failedAt=undefined;cache.games.at=0;
+        invalidateRounds(connection,kind===undefined?undefined:kind==="coinflip"?0:kind==="jackpot"?1:2);
       }
-
-      let status: TxStatus = "pending";
-      let amountYocto: string | undefined;
-
-      const gidFromLogs = parseCoinflipGameIdFromLogs(logs);
-
-      for (const line of logs) {
-        if (line.includes("PVP_PAYOUT") && line.includes("winner=")) {
-          const winner = line.match(/winner=([^\s]+)/)?.[1];
-          const payout = line.match(/payout=([0-9]+)/)?.[1];
-          if (winner && winner === signedAccountId) {
-            status = "win";
-            if (payout) amountYocto = payout;
-          } else {
-            status = "loss";
-          }
-        }
-
-        if (line.includes("PVP_REFUND_STALE") && line.includes("amount_each=")) {
-          status = "refunded";
-          const amt = line.match(/amount_each=([0-9]+)/)?.[1];
-          if (amt) amountYocto = amt;
-        }
-
-        if (line.includes("PVP_CANCEL_PENDING") && line.includes("refund=")) {
-          status = "refunded";
-          const amt = line.match(/refund=([0-9]+)/)?.[1];
-          if (amt) amountYocto = amt;
-        }
-
-        if (line.includes("WIN payout=")) {
-          status = "win";
-          amountYocto = line.match(/payout=([0-9]+)/)?.[1];
-        } else if (line.includes("LOSE outcome=")) {
-          status = "loss";
-        } else if (line.includes("REFUND game=")) {
-          status = "refunded";
-          amountYocto = line.match(/amount=([0-9]+)/)?.[1];
-        } else if (line.includes("REFUND amount=")) {
-          status = "refunded";
-          amountYocto = line.match(/amount=([0-9]+)/)?.[1];
-        }
+      const snapshot=await readSlot(cache.refunds,afterAction?0:cache.refunds.value?.warning?FAILURE_COOLDOWN_MS:15_000,active,
+        ()=>readRefundHistory(connection,accountId,active));
+      if(!active())return;
+      setRefundHistory(snapshot);
+      setRefundReadError(snapshot.warning);
+      if(!snapshot.warning&&afterAction&&cache.games.value){
+        // Reconcile the live receipts without throwing away earlier archived history.
+        const old=cache.games.value;
+        const updated={...old,rows:mergeUniqueTxs([...old.rows,...snapshot.rows])};
+        cache.games.value=updated;
+        setGameHistory(updated);
       }
+    }catch(e){if(active()&&!(e instanceof HistoryReadStopped))setRefundReadError("Unable to check eligible actions. Refresh to try again.");}
+    finally{if(active())setRefundLoading(false);}
+  },[connection,accountId,cache,active]);
+  async function reviewSubmission(){
+    if(!active()||actionLock.current||submissionInFlight(accountId))return;
+    actionLock.current=true;setCheckingSubmission(true);
+    try{
+      const status=await activeRead(active,()=>checkPendingSubmission(connection,accountId));
+      if(status==="confirmed"){feedback("uiSuccess","Transaction confirmed.");await refreshRefunds(true);}
+      else if(status==="failed"){feedback("uiError","Transaction failed on-chain.");await refreshRefunds(true);}
+      else if(status==="pending")feedback("uiError","Confirmation is still unavailable. Check wallet history.");
+      else feedback("uiSuccess","No pending transaction to review.");
+    }catch(e){if(active()&&!(e instanceof HistoryReadStopped))feedback("uiError","Unable to check transaction status.");}
+    finally{actionLock.current=false;if(active())setCheckingSubmission(false);}
+  }
+  function dismissSubmission(){
+    if(!active()||actionLock.current)return;
+    const previous=pendingSubmission(accountId);
+    if(!localMarkerCanBeCleared(previous,previous,submissionInFlight(accountId)))return;
+    if(!window.confirm("Only clear this local marker after checking wallet history and confirming no transaction was submitted. This cannot cancel an on-chain transaction."))return;
+    if(!active()||!localMarkerCanBeCleared(previous,pendingSubmission(accountId),submissionInFlight(accountId)))return;
+    try{acknowledgePendingSubmission(accountId);void refreshRefunds(true);}catch{feedback("uiError","Transaction is still in progress.");}
+  }
+  const refreshWeekly=useCallback(async(manual=false)=>{
+    if(!active())return;
+    setWeeklyLoading(true);setWeeklyError("");
+    try{
+      const snapshot=await readSlot(cache.weekly,manual?30_000:WEEK_CACHE_MS,active,()=>readWeeklyRewardHistory(connection,new PublicKey(accountId),active));
+      if(active())setWeeklyRows(snapshot);
+    }catch(e){if(active()&&!(e instanceof HistoryReadStopped))setWeeklyError(`Weekly reward history: ${xpRpcFailure(e).message}. Retry to refresh.`);}
+    finally{if(active())setWeeklyLoading(false);}
+  },[connection,accountId,cache,active]);
+  const tokenLock=useRef(false);
+  const refreshTokens=useCallback(async(manual=false,olderBefore?:string)=>{
+    if(!active()||tokenLock.current)return;
+    tokenLock.current=true;setTokenLoading(true);setTokenError("");
+    try{
+      const previous=cache.tokens.value,ttl=manual?15_000:TOKEN_CACHE_MS,now=Date.now();
+      const useCached=previous&&!cache.tokens.pending&&(
+        (previous.scanFailed&&isFresh(cache.tokens.at,now,FAILURE_COOLDOWN_MS))||
+        (!olderBefore&&!previous.scanFailed&&isFresh(previous.headAt,now,ttl)));
+      const snapshot=useCached?previous:await readSlot(cache.tokens,0,active,
+        ()=>readXpRewardHistory(connection,new PublicKey(accountId),cache,active,olderBefore));
+      if(active())setTokenHistory(snapshot);
+    }catch(e){if(active()&&!(e instanceof HistoryReadStopped))setTokenError(`DRIPZ token history: ${xpRpcFailure(e).message}. Retry to refresh.`);}
+    finally{tokenLock.current=false;if(active())setTokenLoading(false);}
+  },[connection,accountId,cache,active]);
 
-      if (status !== "pending") {
-        if (cacheRef?.current) cacheRef.current.add(tx.txHash);
+  // No intervals, websocket subscriptions, visibility refreshes or focus polling.
+  // A source loads once per route/wallet scope, then only on requested actions.
+  const openedSources=useRef({games:false,weekly:false,tokens:false});
+  useEffect(()=>{
+    if(!active())return;
+    if((activeTab==="all"||activeTab==="coinflip"||activeTab==="jackpot"||activeTab==="spin")&&!openedSources.current.games){
+      openedSources.current.games=true;void refresh();
+    }
+    if((activeTab==="all"||activeTab==="weekly")&&!openedSources.current.weekly){
+      openedSources.current.weekly=true;void refreshWeekly();
+    }
+    if((activeTab==="all"||activeTab==="dripz")&&!openedSources.current.tokens){
+      // Delay only the initial token scan; cleanup cancels an unstarted scan.
+      const timer=window.setTimeout(()=>{
+        if(!active()||openedSources.current.tokens)return;
+        openedSources.current.tokens=true;void refreshTokens();
+      },activeTab==="all"?350:0);
+      return()=>window.clearTimeout(timer);
+    }
+  },[activeTab,active,refresh,refreshWeekly,refreshTokens]);
+  const rows=gameHistory?.rows??EMPTY_TXS;
+  const refundableItems=refundHistory?.claims??EMPTY_CLAIMS;
+  const xpRows=tokenHistory?.rows??EMPTY_TXS;
+  const xpBefore=tokenHistory?.before;
+  const rewardIssues={weekly:weeklyError,xp:tokenError||tokenHistory?.warning||""};
+  const rewardLoading=tokenLoading;
+  const refundError=refundReadError||refundHistory?.warning||(!refundHistory&&!refundLoading?"Refresh to check eligible actions.":"");
+  useEffect(()=>{
+    if(!filterOpen)return;
+    const pointer=(event:PointerEvent)=>{if(!filterMenuRef.current?.contains(event.target as Node))setFilterOpen(false);};
+    const key=(event:KeyboardEvent)=>{if(event.key==="Escape"){playTransactionClick();setFilterOpen(false);filterButtonRef.current?.focus();}};
+    document.addEventListener("pointerdown",pointer);document.addEventListener("keydown",key);
+    return()=>{document.removeEventListener("pointerdown",pointer);document.removeEventListener("keydown",key);};
+  },[filterOpen]);
+  useEffect(()=>{
+    if(!refundModalOpen)return;
+    const root=refundDialogRef.current;
+    const oldOverflow=document.body.style.overflow;document.body.style.overflow="hidden";
+    root?.querySelector<HTMLButtonElement>(".txRefundClose")?.focus();
+    const key=(event:KeyboardEvent)=>{
+      if(event.key==="Escape"){event.preventDefault();playTransactionClick();setRefundModalOpen(false);}
+      else if(event.key==="Tab"){
+        const items=Array.from(root?.querySelectorAll<HTMLElement>('button:not([disabled]),a[href],[tabindex="0"]')??[]);
+        const first=items[0],last=items[items.length-1];
+        if(first&&last&&(event.shiftKey?(document.activeElement===first||!root?.contains(document.activeElement)):(document.activeElement===last||!root?.contains(document.activeElement)))){event.preventDefault();(event.shiftKey?last:first).focus();}
       }
-
-      out.push({
-        ...tx,
-        status,
-        amountYocto,
-        coinflipGameId: tx.coinflipGameId || gidFromLogs,
+    };
+    window.addEventListener("keydown",key);return()=>{window.removeEventListener("keydown",key);if(document.body.style.overflow==="hidden")document.body.style.overflow=oldOverflow;filterButtonRef.current?.focus();};
+  },[refundModalOpen]);
+  const claim=useCallback(async(item:RefundableItem)=>{
+    if(!active()||!publicKey||actionLock.current||refundLoading||refundError||pendingSubmission(accountId)||submissionInFlight(accountId))return;
+    actionLock.current=true;setRefundingKey(item.id);setActionError("");
+    try{
+      const key=new PublicKey(item.id);
+      // Use the program-owned live account only, never archive fallback, and
+      // compare exact eligible action, wallet, amount and round PDA before building.
+      const r=await activeRead(active,()=>account(connection,"games","round",key,true));
+      if(!r||r.__archived||!roundKey(r.kind,r.creator,r.nonce).equals(key))throw Error("Round no longer available.");
+      const latest=eligibleAction(r,key.toBase58(),accountId);
+      if(!sameAction(latest,item))throw Error("Eligible action changed. Refresh refunds.");
+      const transaction=await activeRead(active,()=>item.status==="CANCEL"?buildCancelFlip(connection,publicKey,key):r.kind===2?buildCaseClaim(connection,publicKey,key):buildClaim(connection,publicKey,key));
+      assertHistoryActive(active);
+      await sendChecked(connection,publicKey,transaction,(tx,c,opts)=>{
+        if(!active()||c!==connection)throw new WalletContextChangedError("Wallet changed. Try again.");
+        return sendTransaction(tx,c,opts);
       });
-    } catch {
-      out.push(tx);
-    }
-  }
-
-  return out;
-}
-
-function mergeEnrichedTxs(base: Tx[], enriched: Tx[]): Tx[] {
-  if (!enriched || enriched.length === 0) return base;
-  const map = new Map<string, Tx>();
-  for (const e of enriched) {
-    const k = e.txHash || e.hash;
-    if (k) map.set(k, e);
-  }
-  return base.map((b) => {
-    const k = b.txHash || b.hash;
-    const e = k ? map.get(k) : undefined;
-    return e ? { ...b, ...e } : b;
-  });
-}
-
-/* ---------------- UI ---------------- */
-
-type ActivityItem =
-  | { kind: "wallet"; key: string; time: number; value: SwapTransactionRow }
-  | { kind: "game"; key: string; time: number; value: Tx };
-
-function AllActivitySection({ walletTxs, gameTxs, page, pageSize, loading, onPrev, onNext, onRefresh, onCopied, hasMore, loadMore }: {
-  walletTxs: SwapTransactionRow[];
-  gameTxs: Tx[];
-  page: number;
-  pageSize: number;
-  loading: boolean;
-  onPrev: () => void;
-  onNext: () => void;
-  onRefresh: () => void;
-  onCopied: (id: string) => void;
-  hasMore: boolean;
-  loadMore: () => void;
-}) {
-  const items = useMemo<ActivityItem[]>(() => {
-    const wallet: ActivityItem[] = walletTxs.map((r) => ({ kind: "wallet", key: `wallet-${r.id}`, time: Date.parse(r.created_at || "") || 0, value: r }));
-    const games: ActivityItem[] = gameTxs.map((r) => {
-      let time = 0;
-      try { time = Number(BigInt(r.blockTimestampNs || "0") / 1000000n); } catch { /* unknown timestamp */ }
-      return { kind: "game", key: `game-${r.game}-${txKey(r)}`, time, value: r };
-    });
-    return [...wallet, ...games].sort((a, b) => b.time - a.time);
-  }, [walletTxs, gameTxs]);
-  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
-  const visiblePage = Math.min(page, totalPages - 1);
-  const visible = items.slice(visiblePage * pageSize, (visiblePage + 1) * pageSize);
+      if(active()){
+        feedback("uiSuccess",item.status==="CANCEL"?"Game cancelled successfully.":item.status==="PAYOUT"?"Payout claimed successfully.":"Refund claimed successfully.");
+        await refreshRefunds(true,item.kind);
+      }
+    }catch(e:any){if(active()){
+      const raw=String(e?.message??"");
+      const message=e instanceof SubmissionUncertainError||pendingSubmission(accountId)?"Transaction status is uncertain. Check status before retrying.":
+        ["Round no longer available.","Eligible action changed. Refresh refunds."].includes(raw)?raw:
+        /user (?:rejected|declined)|cancelled by user|canceled by user|4001/i.test(raw)?"Transaction approval cancelled or rejected.":"Unable to confirm transaction. Check your wallet and refresh before retrying.";
+      if(raw==="Round no longer available."||raw==="Eligible action changed. Refresh refunds."){
+        cache.refunds.at=0;cache.refunds.failedAt=undefined;
+        invalidateRounds(connection,item.kind==="coinflip"?0:item.kind==="jackpot"?1:2);
+        setRefundReadError("Eligible action changed. Refresh refunds.");
+      }
+      setActionError(message);feedback("uiError",message);
+    }}finally{actionLock.current=false;if(active())setRefundingKey(null);}
+  },[active,connection,accountId,publicKey,sendTransaction,refreshRefunds,refundLoading,refundError,feedback,cache]);
+  const refundableTotalLamports=useMemo(()=>refundableItems.reduce((sum,item)=>sum+safeBigInt(item.wagerLamports),0n).toString(),[refundableItems]);
+  const activeTxs=useMemo(()=>filterActivityRows(activeTab, rows, weeklyRows, xpRows),[activeTab,rows,weeklyRows,xpRows]);
+  const showWeekly = activeTab === "all" || activeTab === "weekly";
+  const showXp = activeTab === "all" || activeTab === "dripz";
+  const showGameHistory = activeTab === "all" || activeTab === "coinflip" || activeTab === "jackpot" || activeTab === "spin";
+  // One silent notification per continuous failure, per history source.
+  // Ignore temporary clearing of error state while a retry is in progress.
+  const historyFailures = useRef({ games: false, weekly: false, tokens: false });
+  useEffect(() => {
+    if (!active()||document.hidden) return;
+    const report = (source: keyof typeof historyFailures.current, busy: boolean, issue: string, relevant: boolean) => {
+      if (busy) return;
+      if (!issue) { historyFailures.current[source] = false; return; }
+      if (!relevant || historyFailures.current[source]) return;
+      historyFailures.current[source] = true;
+      notify.error(issue);
+    };
+    report("games", loading, error, showGameHistory || refundModalOpen);
+    report("weekly", weeklyLoading, rewardIssues.weekly, showWeekly);
+    report("tokens", tokenLoading, rewardIssues.xp, showXp);
+  }, [active, loading, error, showGameHistory, refundModalOpen, weeklyLoading, rewardIssues.weekly, showWeekly, tokenLoading, rewardIssues.xp, showXp]);
+  const historyLoading = (showGameHistory && loading) || (showWeekly && weeklyLoading) || (showXp && tokenLoading);
+  const refreshHistory = () => { if (showGameHistory) void refresh(true); if (showWeekly) void refreshWeekly(true); if (showXp) void refreshTokens(true); };
+  useEffect(()=>{setPage(p=>Math.min(p,Math.max(0,Math.ceil(activeTxs.length/PAGE_SIZE)-1)));},[activeTxs.length]);
+  const title=activeTab==="all"?"Transactions":activeTab==="jackpot"?"Jackpot Games":activeTab==="coinflip"?"Coinflip Games":activeTab==="weekly"?"Leaderboard Rewards":activeTab==="dripz"?"$DRIPZ":"Daily Cases";
+  if(!accountId)return <div className="txOuter" data-dripz-weather-region="page" style={{"--transactions-bg":`url(${BG_SRC})`} as any}><style>{PULSE_CSS+TX_JP_THEME_CSS}</style><SeasonalBackdrop /><div className="txInner" data-dripz-weather-content><div data-dripz-weather-surface="transaction-header" className="txTopBar"><div className="txTopLeft"><div className="txTitle">Activity history</div><div className="txSub">Connect your wallet to view history.</div></div><div className="txTopRight"><div className="txPill" style={{opacity:.75}}><span className="txPillDot" style={{opacity:.55}}/>Disconnected</div></div></div><div data-dripz-weather-surface="transaction-empty" className="txCard"><div className="txCardInner"><div style={{color:"#a2a2a2",fontWeight:900,fontSize:12}}>Connect wallet to see transactions.</div></div></div></div></div>;
   return (
-    <div className="txSection">
-      <div className="txSectionHeader">
-        <div><div className="txSectionTitle">Transactions</div><div className="txSectionHint" style={{ marginTop: 6 }}></div></div>
-        <button type="button" className="txCopyBtn" onClick={onRefresh} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button>
-      </div>
-      <div className="txListCard"><div className="txListInner">
-        {visible.length === 0 ? <div className="txEmpty" style={{ padding: 20 }}>{loading ? "Loading recent activity…" : "No transaction history available yet."}</div> : visible.map((item) => {
-          if (item.kind === "wallet") {
-            const r = item.value;
-            const withdrawal = String(r.direction || "").toUpperCase() === "FROM_NEAR";
-            const meta = swapStatusMeta(r.status);
-            const id = txHashForSwap(r);
-            return <div key={item.key} className="txItemRow">
-              <div className="txItemLeft"><span className={meta.dot}/><span className={meta.badge}>{meta.label}</span>
-                <div className="txItemMain">
-                  <div className="txLabelPlain">{withdrawal ? "Withdrawal" : "Deposit"} · {String(r.asset || "NEAR").toUpperCase()}</div>
-                  <div className="txTs">{formatIsoTimestamp(r.created_at) || "Date unavailable"}</div>
-                  {id ? <div className="txVerifyRow"><span className="txVerifyValue">{shortTxId(id)}</span><button type="button" className="txCopyBtn" onClick={async () => { if (await copyTextToClipboard(id)) onCopied(id); }}>Copy</button></div> : null}
-                </div>
-              </div><div className="txItemRight"><div className="txAmount">{displaySwapAmount(r)}</div><span className="txActivityGame">{withdrawal ? "Withdrawals" : "Deposits"}</span></div>
-            </div>;
-          }
-          const r = item.value;
-          const meta = statusMeta(r.status);
-          const v = getVerifyCopyPayload(r);
-          return <div key={item.key} className="txItemRow">
-            <div className="txItemLeft"><span className={meta.dot}/><span className={meta.badge}>{meta.label}</span>
-              <div className="txItemMain"><div className="txLabelPlain">{displayIdForTx(r)}</div><div className="txTs">{formatBlockTimestamp(r.blockTimestampNs) || "Date unavailable"}</div>
-                {v ? <div className="txVerifyRow"><span className="txVerifyValue">{shortTxId(v.value)}</span><button type="button" className="txCopyBtn" onClick={async () => { if (await copyTextToClipboard(v.value)) onCopied(v.value); }}>Copy</button></div> : null}
-              </div>
-            </div><div className="txItemRight"><div className="txAmount"><NearInlineYocto yocto={r.amountYocto || "0"} sign={r.status === "win" || r.status === "refunded" ? "+" : null}/></div><span className="txActivityGame">{r.game === "spin" ? "Daily Case" : r.game}</span></div>
-          </div>;
-        })}
-        {(items.length > pageSize || hasMore) && <div className="txPager">
-          <button className="txPagerBtn" onClick={onPrev} disabled={page === 0}>◀</button>
-          <div className="txPagerText">Page {visiblePage + 1}{hasMore ? " · More history available" : ` of ${totalPages}`}</div>
-          <button className="txPagerBtn" onClick={() => { if (hasMore && page >= totalPages - 2) loadMore(); onNext(); }} disabled={page >= totalPages - 1 && !hasMore}>▶</button>
+    <div className="txOuter" data-dripz-weather-region="page" onClickCapture={transactionClickCapture} style={{"--transactions-bg":`url(${BG_SRC})`} as any}>
+      <style>{PULSE_CSS+TX_JP_THEME_CSS}</style><SeasonalBackdrop />
+      <div className="txInner" data-dripz-weather-content>
+        <div data-dripz-weather-surface="transaction-filters" className="txFilterBar">
+          <div className="txFilterControls" ref={filterMenuRef}>
+            <label className="txFilterLabel" id="dripz-history-label"></label>
+            <button ref={filterButtonRef} type="button" className={`txFilterTrigger${filterOpen?" txFilterTriggerOpen":""}`} aria-expanded={filterOpen} aria-labelledby="dripz-history-label dripz-history-value" onClick={()=>setFilterOpen(v=>!v)}>
+              <span className="txFilterTriggerIcon" aria-hidden="true">▦</span><span id="dripz-history-value" className="txFilterTriggerText">{selectedFilterLabel}</span><svg className="txFilterChevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            {filterOpen&&<div className="txFilterMenu" aria-label="Transaction category">
+              {FILTER_OPTIONS.map(group=><div className="txFilterMenuGroup" key={group.group}><div className="txFilterGroupLabel">{group.group}</div>{group.items.map(item=><button type="button" key={item.value} className={`txFilterOption${activeTab===item.value?" txFilterOptionActive":""}`} aria-pressed={item.value!=="refunds"?activeTab===item.value:undefined} onClick={()=>{setFilterOpen(false);if(item.value==="refunds"){setActionError("");setRefundModalOpen(true);void refreshRefunds();return;}setActiveTab(item.value);setPage(0);filterButtonRef.current?.focus();}}><span className="txFilterOptionContent"><strong>{item.label}</strong>{item.detail&&<small>{item.detail}</small>}</span>{activeTab===item.value&&<span className="txFilterCheck" aria-hidden="true">✓</span>}</button>)}</div>)}
+            </div>}
+          </div>
+        </div>
+        {showGameHistory&&error&&<div className="txSectionHint" role="status">Game history unavailable or incomplete. <button className="txCopyBtn" disabled={loading} onClick={()=>void refresh(true)}>Retry</button></div>}
+        {showWeekly&&rewardIssues.weekly&&<div className="txSectionHint" role="status">Weekly reward history unavailable. <button type="button" className="txCopyBtn" disabled={weeklyLoading} onClick={()=>void refreshWeekly(true)}>Retry</button></div>}
+        {showXp&&rewardIssues.xp&&<div className="txSectionHint" role="status">DRIPZ token history unavailable or incomplete. <button type="button" className="txCopyBtn" disabled={rewardLoading} onClick={()=>void refreshTokens(true,tokenHistory?.retryOlder)}>Retry</button></div>}
+        {<HistorySection title={title} txs={activeTxs} page={page} loading={historyLoading} hint={activeTab==="weekly"?"Finalized weekly rewards · dates show the week end, not the claim date":activeTab==="dripz"?"Finalized DRIPZ activity · up to 10 wallet transactions per scan":activeTab==="all"?"Available on-chain game and reward history · refresh on demand":"Retained on-chain game history"} onPrev={()=>setPage(p=>Math.max(0,p-1))} onNext={()=>setPage(p=>Math.min(Math.max(0,Math.ceil(activeTxs.length/PAGE_SIZE)-1),p+1))} onRefresh={refreshHistory} onFeedback={feedback}/> }
+        {activeTab==="all"&&<div className="txSectionHint"><a className="txCopyBtn" href="/airdrop">Claim earlier airdrop rewards</a></div>}
+        {showXp&&xpBefore&&<div className="txSectionHint"><button type="button" className="txCopyBtn" disabled={rewardLoading} onClick={()=>void refreshTokens(true,xpBefore)}>{rewardLoading?"Scanning…":"Scan older token activity"}</button></div>}
+        {refundModalOpen&&<div className="txRefundOverlay" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget){playTransactionClick();setRefundModalOpen(false);}}}>
+          <section ref={refundDialogRef} data-dripz-weather-region="panel" data-dripz-weather-position="relative" className="txRefundModal" role="dialog" aria-modal="true" aria-labelledby="txRefundHeading">
+            <SeasonalBackdrop mode="panel" /><div data-dripz-weather-surface="refund-header" className="txRefundTop"><div className="txRefundHeadingWrap"><span className="txRefundIcon" aria-hidden="true">↺</span><div><h2 id="txRefundHeading">Refunds</h2><p>Claim available payouts and refunds.</p></div></div><button autoFocus className="txRefundClose" type="button" onClick={()=>setRefundModalOpen(false)} aria-label="Close refunds">✕</button></div>
+            <div className="txRefundStats"><div data-dripz-weather-surface="refund-stat" className="txRefundStat"><span>Eligible games</span><strong>{refundLoading?"…":refundError?"—":refundableItems.length}</strong></div><div data-dripz-weather-surface="refund-stat" className="txRefundStat"><span>Available amount</span><strong>{refundLoading?"…":refundError?"—":<SolInlineLamports lamports={refundableTotalLamports} sign={null}/>}</strong></div><div className="txRefundStat txRefundBlock"><span>Last checked</span><strong>{!refundError&&refundHistory?.checkedAt ? new Date(refundHistory.checkedAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "—"}</strong></div></div>
+            <div className="txRefundListHead"><span>ELIGIBLE CLAIMS &amp; REFUNDS</span><button type="button" className="txRefundRefresh" disabled={refundLoading||!!refundingKey||checkingSubmission} onClick={()=>{setActionError("");void refreshRefunds();}}>{refundLoading?"Checking…":"↻ Refresh"}</button></div>
+            {reviewingPending&&<div className="txSectionHint" role="status" style={{padding:"0 25px 10px"}}>
+              Previous transaction needs review. {pending?.signature&&<a href={`https://explorer.solana.com/tx/${pending.signature}`} target="_blank" rel="noopener noreferrer">View transaction</a>}
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}><button type="button" className="txRefundRefresh" onClick={()=>void reviewSubmission()} disabled={checkingSubmission}>Check status</button>{pending?.signature===null&&<><a href={`https://explorer.solana.com/address/${accountId}`} target="_blank" rel="noopener noreferrer">Review wallet history</a><button type="button" className="txRefundRefresh" onClick={dismissSubmission} disabled={checkingSubmission}>Clear local marker</button></>}</div>
+            </div>}
+            {actionError&&!reviewingPending&&<div className="txSectionHint" role="status" style={{padding:"0 25px 10px"}}>{actionError}</div>}
+            <div className="txRefundList">{refundLoading?<div className="txRefundEmpty">Checking your eligible games…</div>:refundError?<div className="txRefundEmpty">Unable to verify eligible actions. Refresh to try again.</div>:refundableItems.length===0?<div className="txRefundEmpty"><span className="txRefundEmptyIcon">✓</span><strong>All caught up</strong><span>No eligible claims or refunds are available at this time.</span></div>:refundableItems.map(item=><div key={item.id} className="txRefundGame"><div className="txRefundGameInfo"><div className="txRefundGameTitle">{GAME_NAMES[item.kind]} <span title={item.id}>Game {item.id.slice(0,8)}…</span></div><div className="txRefundGameReason">{item.reason} · {item.status}</div><div className="txRefundGameAmount"><SolInlineLamports lamports={item.wagerLamports} sign={null}/></div></div><button type="button" className="txRefundAction" disabled={!!refundingKey||!!pending||checkingSubmission||submissionInFlight(accountId)} onClick={()=>void claim(item)}>{refundingKey===item.id?"Processing…":item.status==="CANCEL"?"Cancel game":item.status==="PAYOUT"?"Claim payout":"Claim refund"}</button></div>)}</div>
+          </section>
         </div>}
-      </div></div>
-    </div>
-  );
-}
-
-function WalletSwapSection({
-  title,
-  txs,
-  loading,
-  error,
-  page,
-  pageSize,
-  onPrev,
-  onNext,
-  onRefresh,
-  onCopied,
-}: {
-  title: string;
-  txs: SwapTransactionRow[];
-  loading: boolean;
-  error: string;
-  page: number;
-  pageSize: number;
-  onPrev: () => void;
-  onNext: () => void;
-  onRefresh: () => void;
-  onCopied: (s: string) => void;
-}) {
-  const totalPages = Math.max(1, Math.ceil(txs.length / pageSize));
-  const safePage = Math.min(page, totalPages - 1);
-  const visible = txs.slice(safePage * pageSize, safePage * pageSize + pageSize);
-  const showPager = txs.length > pageSize || page > 0;
-
-  return (
-    <div className="txSection">
-      <div className="txSectionHeader">
-        <div>
-          <div className="txSectionTitle">{title}</div>
-          
-        </div>
-
-        <button className="txCopyBtn" type="button" onClick={onRefresh} disabled={loading}>
-          {loading ? "Loading…" : "Refresh"}
-        </button>
-      </div>
-
-      {error ? <div className="txError">{error}</div> : null}
-
-      <div className="txListCard">
-        <div className="txListInner">
-          {loading && txs.length === 0 ? (
-            <div style={{ padding: 14, fontSize: 12, color: "#a2a2a2", fontWeight: 900 }}>
-              Loading deposits and withdraws…
-            </div>
-          ) : visible.length === 0 ? (
-            <div style={{ padding: 14, fontSize: 12, color: "#a2a2a2", fontWeight: 900 }}>
-              No deposits or withdraws yet. New swaps will appear here after they are created.
-            </div>
-          ) : (
-            visible.map((row) => {
-              const direction = String(row.direction || "").toUpperCase();
-              const isWithdraw = direction === "FROM_NEAR";
-              const label = isWithdraw
-                ? `Withdraw NEAR → ${String(row.asset || "").toUpperCase()}`
-                : `Deposit ${String(row.asset || "").toUpperCase()} → NEAR`;
-              const meta = swapStatusMeta(row.status);
-              const ts = formatIsoTimestamp(row.created_at);
-              const txId = txHashForSwap(row);
-              const output = displaySwapOutput(row);
-              const addressLine = isWithdraw
-                ? String(row.destination_address || "").trim()
-                : String(row.deposit_address || "").trim();
-
-              return (
-                <div key={row.id} className="txItemRow">
-                  <div className="txItemLeft">
-                    <span className={meta.dot} />
-                    <span className={meta.badge}>{meta.label}</span>
-
-                    <div className="txItemMain">
-                      <span className="txLabelPlain" title={label}>
-                        {label}
-                      </span>
-
-                      {ts ? <div className="txTs">{ts}</div> : null}
-
-                      <div className="txTs" style={{ opacity: 0.9 }}>
-                        {displaySwapAmount(row)}{output ? ` • ${output}` : ""}
-                      </div>
-
-                      {addressLine ? (
-                        <div className="txTs" style={{ opacity: 0.78 }} title={addressLine}>
-                          {isWithdraw ? "To" : "Deposit address"}: {shortTxId(addressLine)}
-                        </div>
-                      ) : null}
-
-                      {row.error ? (
-                        <div className="txTs" style={{ color: "#fecaca", opacity: 0.95 }}>
-                          {row.error}
-                        </div>
-                      ) : null}
-
-                      {txId ? (
-                        <div className="txVerifyRow" title={txId}>
-                          <span className="txVerifyLabel">
-                            {row.destination_tx_hash ? "Dest TX" : row.near_tx_hash ? "NEAR TX" : row.deposit_address ? "Address" : "Record"}
-                          </span>
-                          <span className="txVerifyValue">{shortTxId(txId)}</span>
-                          <button
-                            type="button"
-                            className="txCopyBtn"
-                            onClick={async () => {
-                              const ok = await copyTextToClipboard(txId);
-                              if (ok) onCopied(shortTxId(txId));
-                            }}
-                            title="Copy transaction id / address"
-                          >
-                            Copy
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  <div className="txItemRight">
-                    <div className="txAmount">{displaySwapAmount(row)}</div>
-                    <div className="txGameTag">{isWithdraw ? "Withdraw" : "Deposit"}</div>
-                  </div>
-                </div>
-              );
-            })
-          )}
-
-          {showPager ? (
-            <div className="txPager">
-              <button className="txPagerBtn" onClick={onPrev} disabled={safePage <= 0}>
-                ◀
-              </button>
-              <div className="txPagerText">Page {safePage + 1} of {totalPages}</div>
-              <button className="txPagerBtn" onClick={onNext} disabled={safePage >= totalPages - 1}>
-                ▶
-              </button>
-            </div>
-          ) : null}
-        </div>
       </div>
     </div>
   );
 }
 
-function Section({
-  title,
-  contractId,
-  txs,
-  page,
-  pageSize,
-  hasMoreRaw,
-  loadingMore,
-  onPrev,
-  onNext,
-  onCopied,
-}: {
-  title: string;
-  contractId: string;
-  txs: Tx[];
-  page: number;
-  pageSize: number;
-  hasMoreRaw: boolean;
-  loadingMore: boolean;
-  onPrev: () => void;
-  onNext: () => void;
-  onCopied: (s: string) => void;
-}) {
-  void contractId;
-
-  const displayTxs = txs.filter(isDisplayReceipt);
-
-  const totalDisplayPages = Math.max(1, Math.ceil(displayTxs.length / pageSize));
-  const rawPages = Math.max(1, Math.ceil(txs.length / pageSize));
-  const rawLastPage = rawPages - 1;
-
-  const safeDisplayPage = Math.min(page, totalDisplayPages - 1);
-
-  const disablePrev = page <= 0;
-
-  const disableNext =
-    !hasMoreRaw && page >= rawLastPage && safeDisplayPage >= totalDisplayPages - 1;
-
-  const showPager = txs.length > pageSize || page > 0 || hasMoreRaw;
-
-  const pageLabel =
-    loadingMore || (hasMoreRaw && page >= rawLastPage)
-      ? `Page ${safeDisplayPage + 1} of ${totalDisplayPages} (loading more…)`
-      : `Page ${safeDisplayPage + 1} of ${totalDisplayPages}`;
-
-  return (
-    <div className="txSection">
-      <div className="txSectionHeader">
-        <div className="txSectionTitle">{title}</div>
-        <div className="txSectionHint">Showing last {pageSize} results</div>
-      </div>
-
-      <div className="txListCard">
-        <div className="txListInner">
-          {displayTxs.length === 0 ? (
-            <div style={{ padding: 14, fontSize: 12, color: "#a2a2a2", fontWeight: 900 }}>
-              {txs.length === 0 ? "No transactions yet" : "Waiting for results…"}
-            </div>
-          ) : (
-            displayTxs
-              .slice(safeDisplayPage * pageSize, safeDisplayPage * pageSize + pageSize)
-              .map((tx) => {
-                const ts = formatBlockTimestamp(tx.blockTimestampNs);
-                const meta = statusMeta(tx.status);
-
-                const label = displayIdForTx(tx);
-                const verify = getVerifyCopyPayload(tx);
-
-                const amountNode: ReactNode =
-                  tx.status === "win" ? (
-                    <NearInlineYocto yocto={tx.amountYocto || "0"} sign="+" />
-                  ) : tx.status === "refunded" ? (
-                    <NearInlineYocto yocto={tx.amountYocto || "0"} sign="+" />
-                  ) : tx.status === "loss" ? (
-                    <span style={{ opacity: 0.85 }}>—</span>
-                  ) : (
-                    <span style={{ opacity: 0.75 }}>…</span>
-                  );
-
-                const subLine = tx.game === "spin"
-                  ? `Tier ${tx.spinTier || "—"}${tx.blockHeight ? ` • BH ${tx.blockHeight}` : ""}`
-                  : "";
-
-                const verifyHint =
-                  verify?.mode === "spin"
-                    ? "Paste this full wheel_id into Verify → Daily Case"
-                    : verify?.mode === "jackpot"
-                    ? "Paste this round id into Verify → Jackpot"
-                    : verify?.mode === "coinflip"
-                    ? "Paste this game id into Verify → CoinFlip"
-                    : "";
-
-                return (
-                  <div key={txKey(tx)} className="txItemRow">
-                    <div className="txItemLeft">
-                      <span className={meta.dot} />
-                      <span className={meta.badge}>{meta.label}</span>
-
-                      <div className="txItemMain">
-                        <span className="txLabelPlain" title={tx.hash}>
-                          {label}
-                        </span>
-
-                        {ts ? <div className="txTs">{ts}</div> : null}
-                        {subLine ? (
-                          <div className="txTs" style={{ opacity: 0.85 }}>
-                            {subLine}
-                          </div>
-                        ) : null}
-
-                        {verify ? (
-                          <div className="txVerifyRow" title={verifyHint}>
-                            <span className="txVerifyLabel">Verify</span>
-                            <span className="txVerifyValue">{verify.value}</span>
-                            <button
-                              type="button"
-                              className="txCopyBtn"
-                              onClick={async () => {
-                                const ok = await copyTextToClipboard(verify.value);
-                                if (ok) onCopied(verify.value);
-                              }}
-                              title="Copy verify id"
-                            >
-                              Copy
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="txTs" style={{ opacity: 0.75 }}>
-                            {tx.game === "spin"
-                              ? "Verify id unavailable (missing wheel_id)"
-                              : tx.game === "coinflip"
-                              ? "Verify id unavailable (missing game id — waiting for logs)"
-                              : ""}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="txItemRight">
-                      <div className="txAmount">{amountNode}</div>
-                      <div className="txGameTag">
-                        {tx.game === "coinflip"
-                          ? "Coinflip"
-                          : tx.game === "jackpot"
-                          ? "Jackpot"
-                          : "Case"}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-          )}
-
-          {showPager ? (
-            <div className="txPager">
-              <button className="txPagerBtn" onClick={onPrev} disabled={disablePrev}>
-                ◀
-              </button>
-              <div className="txPagerText">{pageLabel}</div>
-              <button className="txPagerBtn" onClick={onNext} disabled={disableNext}>
-                ▶
-              </button>
-            </div>
-          ) : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ---------------- Near2 inline component ---------------- */
-
-function NearInlineYocto({ yocto, sign }: { yocto: string; sign: "+" | "-" | null }) {
-  const v = yoctoToNear4(String(yocto || "0"));
-  return (
-    <span className="txNearInline">
-      <img
-        src={NEAR2_SRC}
-        className="txNearIcon"
-        alt="NEAR"
-        draggable={false}
-        onError={(e) => {
-          (e.currentTarget as HTMLImageElement).style.display = "none";
-        }}
-      />
-      <span className="txNearAmt">{sign ? `${sign}${v}` : v}</span>
-    </span>
-  );
+function HistorySection({title,txs,page,loading,hint,onPrev,onNext,onRefresh,onFeedback}:{title:string;txs:Tx[];page:number;loading:boolean;hint:string;onPrev:()=>void;onNext:()=>void;onRefresh:()=>void;onFeedback:(sound:TransactionFeedback,message:string)=>void}) {
+  const displayTxs=useMemo(()=>txs.filter(isDisplayReceipt),[txs]);
+  const totalPages=Math.max(1,Math.ceil(displayTxs.length/PAGE_SIZE));
+  const safePage=Math.min(page,totalPages-1);
+  const visible=displayTxs.slice(safePage*PAGE_SIZE,(safePage+1)*PAGE_SIZE);
+  return <div data-dripz-weather-surface="transaction-section" className="txSection"><div className="txSectionHeader"><div><div className="txSectionTitle">{title}</div><div className="txSectionHint" style={{marginTop:6}}>{hint}</div></div><button type="button" className="txCopyBtn" onClick={onRefresh} disabled={loading}>{loading?"Refreshing…":"Refresh"}</button></div>
+  <div data-dripz-weather-surface="transaction-list" className="txListCard"><div className="txListInner">{visible.length===0?<div className="txEmpty" style={{padding:20}}>{loading?"Loading recent activity…":"No transaction history available yet."}</div>:visible.map(tx=>{
+    const meta=statusMeta(tx.status);const verify=getVerifyValue(tx);const ts=formatTimestamp(tx.timestampMs);
+    const amountNode:ReactNode=isTokenReward(tx.game)?<span className="txSolInline"><img src={DRIPZ_SRC} className="txSolIcon" alt="DRIPZ" draggable={false}/><span className="txSolAmt">{tx.game==="stake"||tx.game==="burn"?"-":"+"}{amount(BigInt(tx.tokenUnits ?? "0"),6)}</span></span>:tx.status==="win"||tx.status==="refunded"||tx.status==="paid"||tx.status==="claimable"?<SolInlineLamports lamports={tx.amountLamports} sign={tx.status==="claimable"?null:"+"}/>:(tx.status==="loss"||tx.status==="cancelled")?<span style={{opacity:.85}}>—</span>:<span style={{opacity:.75}}>…</span>;
+    return <div key={txKey(tx)} data-dripz-weather-surface="transaction-row" className="txItemRow"><div className="txItemLeft"><span className={meta.dot}/><span className={meta.badge}>{meta.label}</span><div className="txItemMain"><div className="txLabelPlain" title={tx.hash}>{displayIdForTx(tx)}</div><div className="txTs">{tx.game==="weekly"?"Week ended: ":""}{ts||"Date unavailable"}</div>{tx.game==="xp"&&tx.xpLimitMicros&&<div className="txTs">Requested maximum: {amount(BigInt(tx.xpLimitMicros),6)} XP</div>}{tx.game==="spin"&&tx.spinTier!==undefined&&<div className="txTs">Tier {tx.spinTier}</div>}
+    <div className="txVerifyRow"><span className="txVerifyLabel">Verify</span><span className="txVerifyValue" title={verify}>{verify}</span><button type="button" className="txCopyBtn" onClick={async()=>{if(await copyTextToClipboard(verify)){onFeedback("uiSuccess", "Transaction ID copied.");}else onFeedback("uiError", "Unable to copy transaction ID.");}}>Copy</button>{tx.game!=="weekly"&&!isTokenReward(tx.game)&&<button type="button" className="txCopyBtn" onClick={()=>window.dispatchEvent(new CustomEvent("dripz-open-verify",{detail:{mode:tx.game,input:verify}}))}>Verify</button>}{tx.game==="weekly"&&tx.status==="claimable"&&<a className="txCopyBtn" href={`/weekly-claims?week=${encodeURIComponent(tx.weekId||"")}`} style={{textDecoration:"none",display:"inline-flex",alignItems:"center"}}>Claim rewards</a>}<a className="txCopyBtn" href={`https://solscan.io/${isTokenReward(tx.game)?"tx":"account"}/${encodeURIComponent(verify)}`} target="_blank" rel="noreferrer" style={{textDecoration:"none",display:"inline-flex",alignItems:"center"}}>Solscan</a></div></div></div><div className="txItemRight"><div className="txAmount">{amountNode}</div><span className="txActivityGame">{GAME_NAMES[tx.game]}</span></div></div>;
+  })}{totalPages>1&&<div className="txPager"><button className="txPagerBtn" type="button" onClick={onPrev} disabled={safePage===0}>◀</button><div className="txPagerText">Page {safePage+1} of {totalPages}</div><button className="txPagerBtn" type="button" onClick={onNext} disabled={safePage>=totalPages-1}>▶</button></div>}</div></div></div>;
 }

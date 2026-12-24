@@ -1,0 +1,167 @@
+/* Welcome slide only; preserve the rest of the guide's artwork styling. */
+.dripz-guide-art[data-guide-card="welcome"] img {
+  --welcome-bounce-duration: 2.4s;
+  --welcome-bounce-height: -9px;
+  padding: 19px;
+  transform-origin: 50% 78%;
+  animation: dripz-welcome-bounce var(--welcome-bounce-duration) infinite;
+}
+
+@keyframes dripz-welcome-bounce {
+  0%, 100% {
+    transform: translateY(0) scale(.98, 1.02);
+    animation-timing-function: cubic-bezier(.25, .8, .35, 1);
+  }
+  37% {
+    transform: translateY(var(--welcome-bounce-height)) scale(1.015, 1.015);
+    animation-timing-function: cubic-bezier(.5, 0, .75, .35);
+  }
+  70% {
+    transform: translateY(0) scale(1.035, .965);
+    animation-timing-function: ease-out;
+  }
+  82% {
+    transform: translateY(-3px) scale(.99, 1.01);
+    animation-timing-function: ease-in-out;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dripz-guide-art[data-guide-card="welcome"] img {
+    animation: none;
+    transform: none;
+  }
+}
+
+/* Autoplay progress: one smooth fill per four-second slide. */
+.dripz-guide-progress span.current {
+  position: relative;
+  background: #383344;
+  overflow: hidden;
+  box-shadow: 0 0 9px color-mix(in srgb,var(--guide-card-color) 32%,transparent);
+}
+.dripz-guide-progress span.current::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg,var(--guide-card-color),#f5edff);
+  transform-origin: left center;
+  animation: dripz-guide-autofill var(--guide-phase-duration,4000ms) linear both;
+}
+@keyframes dripz-guide-autofill {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
+/* The final scene replaces the whole slide and its header. A gentle light
+   bloom and camera push resolve into a single soft pop, not a strobe. */
+.dripz-guide-overlay.dripz-guide-outro {
+  animation: dripz-guide-curtain var(--guide-phase-duration,4000ms) linear both;
+}
+.dripz-guide-outro .dripz-guide-dialog {
+  overflow: hidden;
+  transform-origin: center;
+  animation: dripz-guide-camera var(--guide-phase-duration,4000ms) linear both;
+}
+.dripz-guide-finale {
+  position: relative;
+  isolation: isolate;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 13px;
+  padding: clamp(24px,7vw,42px) 20px;
+  overflow: hidden;
+}
+.dripz-guide-finale-halo {
+  position: absolute;
+  z-index: -1;
+  inset: 4% 2% 10%;
+  background: radial-gradient(ellipse,#ba9bff56 0%,#7f5cef18 45%,transparent 70%);
+  animation: dripz-guide-halo var(--guide-phase-duration,4000ms) linear both;
+  pointer-events: none;
+}
+.dripz-guide-finale-logo {
+  display: grid;
+  place-items: center;
+  width: min(116px,32vw,23dvh);
+  aspect-ratio: 1;
+  color: #bbacff;
+  font-size: 64px;
+  filter: drop-shadow(0 0 16px #bca1ff6b);
+}
+.dripz-guide-finale-logo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.dripz-guide-finale h2 {
+  margin: 0;
+  color: #faf8ff;
+  font-size: clamp(23px,6vw,32px);
+  line-height: 1.1;
+  font-weight: 850;
+  letter-spacing: -.045em;
+  text-shadow: 0 0 20px #b7a5ff55;
+}
+.dripz-guide-finale p {
+  margin: 0;
+  color: #e5dcff;
+  font-size: clamp(13px,3.5vw,15px);
+  line-height: 1.4;
+  font-weight: 650;
+}
+.dripz-guide-finale-flare {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse,#f0e9ff54,transparent 68%);
+  pointer-events: none;
+  animation: dripz-guide-flare var(--guide-phase-duration,4000ms) linear both;
+}
+@keyframes dripz-guide-camera {
+  0% { transform: scale(.97); opacity: 0; filter: brightness(.95); }
+  7% { transform: scale(1); opacity: 1; filter: brightness(1); }
+  66% { transform: scale(1.025); opacity: 1; filter: brightness(1.04); }
+  88% { transform: scale(1.09); opacity: 1; filter: brightness(1.18); }
+  94% { transform: scale(1.15); opacity: .9; filter: brightness(1.24); }
+  100% { transform: scale(1.21); opacity: 0; filter: brightness(1.1); }
+}
+@keyframes dripz-guide-curtain {
+  0%, 88% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes dripz-guide-halo {
+  0% { opacity: .3; transform: scale(.92); }
+  83% { opacity: 1; transform: scale(1.1); }
+  100% { opacity: 0; transform: scale(1.2); }
+}
+@keyframes dripz-guide-flare {
+  0%, 62% { opacity: 0; }
+  88% { opacity: .65; }
+  100% { opacity: 0; }
+}
+
+.dripz-guide-overlay[data-guide-paused="true"],
+.dripz-guide-overlay[data-guide-paused="true"] .dripz-guide-dialog,
+.dripz-guide-overlay[data-guide-paused="true"] .dripz-guide-progress span.current::after,
+.dripz-guide-overlay[data-guide-paused="true"] .dripz-guide-finale-halo,
+.dripz-guide-overlay[data-guide-paused="true"] .dripz-guide-finale-flare,
+.dripz-guide-overlay[data-guide-paused="true"] .dripz-guide-art[data-guide-card="welcome"] img {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dripz-guide-outro .dripz-guide-dialog,
+  .dripz-guide-finale-halo,
+  .dripz-guide-finale-flare {
+    animation: none;
+    transform: none;
+    filter: none;
+  }
+  .dripz-guide-finale-flare { opacity: 0; }
+}

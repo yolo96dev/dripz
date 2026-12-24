@@ -1,0 +1,18 @@
+/* Everything stays behind the content; no foreground canvas, deposits or surface styles. */
+.dripz-holiday-layer {
+  position:absolute; inset:0; z-index:0; overflow:hidden;
+  pointer-events:none!important; user-select:none; contain:paint;
+}
+.dripz-holiday-canvas {
+  position:absolute; top:0; left:0; width:100%; height:100%; display:block;
+  pointer-events:none!important; user-select:none;
+}
+/* Retain the existing page layering only while a holiday layer is mounted. */
+[data-dripz-weather-position="relative"]:has(> .dripz-holiday-layer) {position:relative;}
+[data-dripz-weather-region="page"]:has(> .dripz-holiday-layer) > [data-dripz-weather-content],
+.dailyCasePage:has(> .dripz-holiday-layer) > .dailyCaseContent {
+  position:relative; z-index:1;
+}
+@media (prefers-reduced-motion:reduce) {
+  .dripz-holiday-layer {display:none!important;}
+}

@@ -1,21 +1,120 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
+import { playSound, unlockAudio } from "@/audio";
+import { notify } from "../notifications/index";
+import type { MouseEvent as ReactMouseEvent } from "react";
+import { RPC, buildProfile } from "@/solana/client";
+import { profile as readNewProfile, xp as readPlayerXp, sendChecked } from "@/solana/actions";
+import PlayerProfilePopup from "@/components/PlayerProfilePopup";
+import GettingStartedGuide from "@/components/GettingStartedGuide";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { createPortal } from "react-dom";
+import {
+  ConnectionProvider,
+  useConnection,
+  useWallet,
+  WalletProvider,
+} from "@solana/wallet-adapter-react";
+import { WalletModalProvider, useWalletModal } from "@solana/wallet-adapter-react-ui";
+import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
+import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
+import { WalletReadyState, WalletAdapterNetwork } from "@solana/wallet-adapter-base";
+import type { Connection } from "@solana/web3.js";
+import { safeProfileImage } from "@/lib/jackpotSafety";
+import { pendingSubmission, submissionInFlight, checkPendingSubmission, acknowledgePendingSubmission, SUBMISSION_EVENT, WalletContextChangedError, SubmissionUncertainError } from "@/solana/submissionRecovery";
+import { scopeFor, profileComplete, menuPosition, createLevelCache, withReadTimeout, type NavScope, type MenuPos } from "@/lib/navigationSafety";
 import DripzLogo from "@/assets/dripz.png";
-import VerifyImg from "@/assets/verify.png";
-import { supabase } from "@/lib/supabase";
 import WeeklyLbBannerImg from "@/assets/weeklylb.png";
-import styles from "@/styles/app.module.css";
+import { useNotifications, NOTIFICATION_PAGE_SIZE } from "@/lib/notifications";
+import { DripzAuthProvider, useDripzAuth } from "@/lib/DripzAuthProvider";
+import { uploadProfileImage, ImageUploadError } from "@/lib/imageUpload";
 import "@/styles/DripzWalletModal.css";
-import { HelloNearContract } from "@/config";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
+import styles from "@/styles/app.module.css";
 import { GameNav } from "@/components/GameNav";
 import { SocialLinks } from "@/components/SocialLinks";
-import Swap from "@/components/swap";
+import "@solana/wallet-adapter-react-ui/styles.css";
 
-// Automatically uses matching images already placed in src/assets.
-// Supported examples: near2.png, solana.png, ethereum.png, meteor.png,
-// hot.png, meteor-wallet-app.png. No additional package is needed.
+export type SolanaNetwork = "mainnet-beta";
+
+type NetworkContextValue = {
+  network: SolanaNetwork;
+  setNetwork: (network: SolanaNetwork) => void;
+};
+
+const NetworkContext = createContext<NetworkContextValue | null>(null);
+const NAV_CONNECTION_CONFIG = { commitment: "confirmed" as const };
+const NAV_NETWORK: NetworkContextValue = { network: "mainnet-beta", setNetwork: () => {} };
+
+export function useDripzNetwork() {
+  const value = useContext(NetworkContext);
+  if (!value) {
+    throw new Error("useDripzNetwork must be used inside SolanaWalletProvider");
+  }
+  return value;
+}
+
+export function SolanaWalletProvider({ children }: { children: ReactNode }) {
+  const endpoint = RPC;
+  const adapterNetwork = WalletAdapterNetwork.Mainnet;
+
+  const wallets = useMemo(
+    () => [
+      new PhantomWalletAdapter(),
+      new SolflareWalletAdapter({ network: adapterNetwork }),
+    ],
+    [adapterNetwork],
+  );
+
+  return (
+    <NetworkContext.Provider value={NAV_NETWORK}>
+      <ConnectionProvider endpoint={endpoint} config={NAV_CONNECTION_CONFIG}>
+        <WalletProvider wallets={wallets} autoConnect localStorageKey="dripz-mainnet-wallet-v2" onError={(error) => window.dispatchEvent(new CustomEvent("dripz-wallet-error", { detail: error.message }))}>
+          <WalletModalProvider><DripzAuthProvider>{children}</DripzAuthProvider></WalletModalProvider>
+        </WalletProvider>
+      </ConnectionProvider>
+    </NetworkContext.Provider>
+  );
+}
+
+const FALLBACK_AVATAR = DripzLogo;
+const WEEKLY_LB_BANNER_SRC = WeeklyLbBannerImg;
+const getProfileDirect = (connection: Connection, wallet: string) => withReadTimeout(readNewProfile(connection, wallet));
+const getLevel = createLevelCache<Connection>((connection, wallet) => withReadTimeout(readPlayerXp(connection, wallet)));
+
+function useDialogFocus(open: boolean, ref: { current: HTMLElement | null }) {
+  useLayoutEffect(() => {
+    if (!open || !ref.current) return;
+    const node = ref.current;
+    const prior = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusable = () => Array.from(node.querySelectorAll<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled):not([hidden]),[tabindex="0"]'))
+      .filter(el => el.getClientRects().length > 0 && el.getAttribute('aria-disabled') !== 'true');
+    node.focus({ preventScroll: true });
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = focusable();
+      const at = items.indexOf(document.activeElement as HTMLElement);
+      if (!items.length) { event.preventDefault(); node.focus(); return; }
+      if (at < 0 || (event.shiftKey && at === 0) || (!event.shiftKey && at === items.length-1)) {
+        event.preventDefault(); items[event.shiftKey ? items.length-1 : 0].focus();
+      }
+    };
+    node.addEventListener("keydown", key);
+    return () => {
+      node.removeEventListener("keydown", key);
+      if (prior?.isConnected && (node.contains(document.activeElement) || document.activeElement === document.body)) prior.focus({preventScroll:true});
+    };
+  }, [open, ref]);
+}
+
 const walletArtworkFiles = import.meta.glob(
   "/src/assets/*.{png,jpg,jpeg,webp,svg,avif}",
   { eager: true, query: "?url", import: "default" }
@@ -39,1331 +138,422 @@ function WalletArt({ names, fallback }: { names: string[]; fallback: string }) {
   return img ? <img className="dripz-wallet-art-img" src={img} alt="" /> : <span aria-hidden="true">{fallback}</span>;
 }
 
-interface WalletSelectorHook {
-  signedAccountId: string | null;
-  signIn: () => void;
-  signOut: () => void | Promise<void>;
+// Navigation artwork uses the existing local Vite asset manifest. Moderation
+// notices and missing PNG assets retain the original inline vector artwork.
+type DripzNavIconName =
+  | "profile" | "tx" | "lb" | "dripz" | "daily" | "bell" | "verify"
+  | "warning" | "ban" | "mute" | "reversed";
 
-  viewFunction?: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-  }) => Promise<any>;
+const DRIPZ_NAV_ICON_FILES: Partial<Record<DripzNavIconName, string>> = {
+  profile: "/src/assets/online.png",
+  tx: "/src/assets/transactions.png",
+  lb: "/src/assets/leaderboard.png",
+  dripz: "/src/assets/dripztoken.png",
+  daily: "/src/assets/wheel.png",
+  bell: "/src/assets/notifications.png",
+  verify: "/src/assets/verify.png",
+};
 
-  // ✅ needed so we can enforce “set username + pfp” on first login
-  callFunction?: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-    deposit?: string;
-    gas?: string;
-  }) => Promise<any>;
-}
-
-type NavNotification = { id: string; title: string; body: string; image_url?: string; read: boolean; created_at?: string };
-function defaultWelcomeNotification(accountId: string): NavNotification {
-  return { id: "welcome-v1", title: "Welcome to Dripz!", body: "Welcome to Dripz! Explore our games, earn XP and discover your rewards. Good luck and have fun!", image_url: "", read: false, created_at: "" };
-}
-
-type MenuPos = { top: number; left: number; maxHeight: number };
-
-const METEOR_APP_MANUAL_LOGOUT_KEY = "dripz_meteor_app_manual_logout_v1";
-
-function isMeteorAppManualLogoutBlocked() {
-  if (typeof window === "undefined") return false;
-  try {
+function DripzNavIcon({ name, size = 24, color = "#c0adff" }: {
+  name: DripzNavIconName;
+  size?: number;
+  color?: string;
+}) {
+  const assetPath = DRIPZ_NAV_ICON_FILES[name];
+  const assetSrc = assetPath ? walletArtworkFiles[assetPath] : undefined;
+  if (assetSrc) {
     return (
-      window.localStorage.getItem(METEOR_APP_MANUAL_LOGOUT_KEY) === "1" ||
-      window.sessionStorage.getItem(METEOR_APP_MANUAL_LOGOUT_KEY) === "1"
+      <img
+        className="dripz-nav-icon-img"
+        src={assetSrc}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        width={size}
+        height={size}
+        style={{ width: size, height: size, objectFit: "contain", display: "block", flexShrink: 0, pointerEvents: "none" }}
+      />
     );
-  } catch {
-    return false;
   }
-}
 
-function setMeteorAppManualLogoutBlocked() {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(METEOR_APP_MANUAL_LOGOUT_KEY, "1");
-    window.sessionStorage.setItem(METEOR_APP_MANUAL_LOGOUT_KEY, "1");
-  } catch {}
-}
-
-function clearMeteorAppManualLogoutBlocked() {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.removeItem(METEOR_APP_MANUAL_LOGOUT_KEY);
-    window.sessionStorage.removeItem(METEOR_APP_MANUAL_LOGOUT_KEY);
-  } catch {}
-}
-
-
-const PROFILE_CONTRACT = "dripzpf.near";
-
-// ✅ Your CoinFlip contract
-const COINFLIP_CONTRACT =
-  (import.meta as any).env?.VITE_COINFLIP_CONTRACT ||
-  (import.meta as any).env?.NEXT_PUBLIC_COINFLIP_CONTRACT ||
-  "dripzcf.near";
-
-const DEFAULT_RPC =
-  import.meta.env.VITE_NEAR_RPC ||
-  "https://rpc.mainnet.near.org";
-const COINFLIP_RPC = DEFAULT_RPC;
-
-// ✅ Jackpot contract
-const JACKPOT_CONTRACT =
-  (import.meta as any).env?.VITE_JACKPOT_CONTRACT ||
-  (import.meta as any).env?.NEXT_PUBLIC_JACKPOT_CONTRACT ||
-  "dripzjp.near";
-
-const JACKPOT_RPC = DEFAULT_RPC;
-
-// ✅ Spin contract (Daily Wheel)
-const SPIN_CONTRACT =
-  (import.meta as any).env?.VITE_SPIN_CONTRACT ||
-  (import.meta as any).env?.NEXT_PUBLIC_SPIN_CONTRACT ||
-  "dripzrewards.near";
-
-const SPIN_RPC = DEFAULT_RPC;
-
-// ✅ fallback RPCs (helps “Failed to fetch” / transient RPC issues)
-const RPC_FALLBACKS = Array.from(
-  new Set([DEFAULT_RPC, "https://cold-alpha-rain.near-mainnet.quiknode.pro/c57012bc9ae0a204230f232ef6e8a3e8c3745e74/"])
-);
-
-// --- onboarding / upload helpers ---
-// ✅ fallback image is dripz.png
-const FALLBACK_AVATAR = (DripzLogo as any)?.src ?? (DripzLogo as any);
-
-// ✅ verify icon (verify.png)
-const VERIFY_ICON_SRC = (VerifyImg as any)?.src ?? (VerifyImg as any);
-const WEEKLY_LB_BANNER_SRC = (WeeklyLbBannerImg as any)?.src ?? (WeeklyLbBannerImg as any);
-
-/* -------------------- ImgBB helpers -------------------- */
-
-function getImgBBKey(): string {
-  // Vite inlines import.meta.env.* at build-time
+  const glyphs: Record<DripzNavIconName, ReactNode> = {
+    profile: <>
+      <circle cx="12" cy="7.5" r="3.5" />
+      <path d="M4.5 20v-1.5a7.5 7.5 0 0 1 15 0V20" />
+      <path d="M7 20h10" />
+    </>,
+    tx: <>
+      <path d="M3.5 7.5h16.8m-4-4 4 4-4 4" />
+      <path d="M20.5 16.5H3.7m4-4-4 4 4 4" />
+    </>,
+    lb: <>
+      <path d="M8 3h8v6a4 4 0 0 1-8 0zM8 5H4v2a4 4 0 0 0 4.1 4M16 5h4v2a4 4 0 0 1-4.1 4M12 13v5m-4 3h8m-6-3h4l1 3H9z" />
+    </>,
+    dripz: <>
+      <circle cx="12" cy="12" r="9.3" />
+      <path d="M12 5.6c-1.4 2.4-4.5 5.1-4.5 7.8a4.5 4.5 0 0 0 9 0c0-2.7-3.1-5.4-4.5-7.8z" fill="currentColor" fillOpacity=".12" />
+      <path d="M10 13.8c0 1.1.9 2 2 2" />
+      <path d="M5 5.8l.6-.6m12.6 13 .6-.6" strokeWidth="1.4" opacity=".65" />
+    </>,
+    daily: <>
+      <rect x="3" y="8" width="18" height="4" rx="1.5" />
+      <path d="M5 12v8h14v-8M12 8v12M12 8c-4.4 0-7-2.4-5.2-4.2C8.5 2 11.6 5.7 12 8Zm0 0c4.4 0 7-2.4 5.2-4.2C15.5 2 12.4 5.7 12 8Z" />
+    </>,
+    bell: <>
+      <path d="M18 8.8a6 6 0 0 0-12 0c0 5.4-2.2 6.6-3 8.2h18c-.8-1.6-3-2.8-3-8.2z" />
+      <path d="M10 20a2 2 0 0 0 4 0M12 2.8V2" />
+    </>,
+    verify: <>
+      <path d="M12 2.7 20 6v5.5c0 4.9-3.4 8.2-8 10.1-4.6-1.9-8-5.2-8-10.1V6z" fill="currentColor" fillOpacity=".09" />
+      <path d="m8.2 12.1 2.5 2.5 5.2-5.2" strokeWidth="2" />
+    </>,
+    warning: <>
+      <circle cx="12" cy="12" r="9.3" fill="currentColor" fillOpacity=".12" />
+      <path d="M12 6.7v6.6" strokeWidth="2.2" />
+      <circle cx="12" cy="17.1" r="1.15" fill="currentColor" stroke="none" />
+    </>,
+    ban: <>
+      <circle cx="12" cy="12" r="9.3" fill="currentColor" fillOpacity=".1" />
+      <path d="m5.45 5.45 13.1 13.1" strokeWidth="2.2" />
+    </>,
+    mute: <>
+      <circle cx="12" cy="12" r="9.3" fill="currentColor" fillOpacity=".1" />
+      <path d="M6.1 10h2.7l3.5-2.7v9.4L8.8 14H6.1z" strokeWidth="1.5" />
+      <path d="m15 10 3.3 4m0-4L15 14" strokeWidth="1.8" />
+    </>,
+    reversed: <>
+      <circle cx="12" cy="12" r="9.3" fill="currentColor" fillOpacity=".1" />
+      <path d="m7.7 12.2 2.8 2.8 5.8-6" strokeWidth="2.1" />
+    </>,
+  };
   return (
-    (import.meta as any).env?.VITE_IMGBB_API_KEY ||
-    (import.meta as any).env?.NEXT_PUBLIC_IMGBB_API_KEY ||
-    (import.meta as any).env?.REACT_APP_IMGBB_API_KEY ||
-    ""
+    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"
+      width={size} height={size} fill="none" stroke="currentColor"
+      strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"
+      style={{ color, display: "block", flexShrink: 0 }}>
+      {glyphs[name]}
+    </svg>
   );
 }
 
-async function uploadToImgBB(file: File, apiKey: string): Promise<string> {
-  const form = new FormData();
-  form.append("image", file);
-
-  const res = await fetch(`https://api.imgbb.com/1/upload?key=${apiKey}`, {
-    method: "POST",
-    body: form,
-  });
-
-  const json = await res.json().catch(() => null);
-  if (!res.ok) {
-    const msg = json?.error?.message || json?.error || `Upload failed (${res.status})`;
-    throw new Error(String(msg));
-  }
-
-  const directUrl = json?.data?.image?.url || json?.data?.url || json?.data?.display_url;
-
-  if (!directUrl || typeof directUrl !== "string") {
-    throw new Error("ImgBB upload succeeded but did not return a direct URL");
-  }
-
-  return directUrl;
-}
-
-/* -------------------- Verify helpers (shared) -------------------- */
-
-function strip0x(hex: string) {
-  const s = String(hex || "").trim();
-  return s.startsWith("0x") ? s.slice(2) : s;
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  const h = strip0x(hex);
-  if (!h || h.length % 2 !== 0) throw new Error("Invalid hex");
-  const out = new Uint8Array(h.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    const v = parseInt(h.slice(i * 2, i * 2 + 2), 16);
-    if (!Number.isFinite(v)) throw new Error("Invalid hex");
-    out[i] = v;
-  }
-  return out;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-function utf8Bytes(str: string): Uint8Array {
-  return new TextEncoder().encode(String(str ?? ""));
-}
-
-function concatBytes(...parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
-}
-
-function bi(s: any): bigint {
-  try {
-    return BigInt(String(s ?? "0"));
-  } catch {
-    return 0n;
+// Match server-issued moderation notification titles exactly. This is only
+// their artwork; notification contents, wallet authorization and read/delete
+// behavior still come from the existing authenticated inbox.
+function moderationNoticeArtwork(title: string): {
+  name: DripzNavIconName; color: string; background: string;
+} | null {
+  switch (title.trim().toLowerCase()) {
+    case "chat warning":
+      return { name: "warning", color: "#f7ce55", background: "rgba(247,206,85,.10)" };
+    case "temporary chat ban":
+    case "permanent chat ban":
+      return { name: "ban", color: "#ff6474", background: "rgba(255,100,116,.10)" };
+    case "temporary chat mute":
+      return { name: "mute", color: "#f7ce55", background: "rgba(247,206,85,.10)" };
+    case "chat warning withdrawn":
+    case "chat mute reversed":
+    case "chat ban reversed":
+      return { name: "reversed", color: "#53e0ae", background: "rgba(83,224,174,.10)" };
+    default:
+      return null;
   }
 }
 
-function safeGameIdFromInput(input: string): string | null {
-  const raw = String(input || "").trim();
-  if (!raw) return null;
-
-  // allow "#123", "game 123", etc.
-  const m = raw.match(/(\d+)/);
-  if (!m) return null;
-
-  const id = m[1];
-  if (!id) return null;
-
-  const clean = id.replace(/^0+(?=\d)/, "");
-  if (!clean) return null;
-
-  return clean;
-}
-
-/**
- * ✅ Spin IDs are `account.testnet:nonce_ms` (copied from Transactions).
- * We also accept just digits and treat them as nonce_ms for the currently logged-in account.
- */
-function safeSpinIdFromInput(input: string, fallbackAccount?: string | null): string | null {
-  const raw = String(input || "").trim();
-  if (!raw) return null;
-
-  // accept "account:nonce"
-  const m1 = raw.match(/([a-z0-9_.-]+\.testnet)\s*:\s*(\d+)/i);
-  if (m1?.[1] && m1?.[2]) return `${m1[1].trim()}:${m1[2].trim()}`;
-
-  // accept just digits => treat as nonce for current user
-  const m2 = raw.match(/(\d{6,})/);
-  if (m2?.[1] && fallbackAccount) return `${fallbackAccount}:${m2[1].trim()}`;
-
-  return null;
-}
-
-function splitSpinId(spinId: string): { player: string; nonce_ms: string } | null {
-  const s = String(spinId || "").trim();
-  const i = s.indexOf(":");
-  if (i <= 0) return null;
-  const player = s.slice(0, i).trim();
-  const nonce_ms = s.slice(i + 1).trim();
-  if (!player || !nonce_ms) return null;
-  return { player, nonce_ms };
-}
-
-function jsonArgsToBase64(args: any): string {
-  const json = JSON.stringify(args ?? {});
-  const bytes = new TextEncoder().encode(json);
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
-}
-
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function fetchJsonWithTimeout(url: string, init: RequestInit, ms: number) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms);
-  try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal });
-    const j = await res.json().catch(() => null);
-    return { res, j };
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function rpcViewCallSingle(
-  rpcUrl: string,
-  contractId: string,
-  method: string,
-  args: any,
-  finality: "optimistic" | "final" = "optimistic"
-): Promise<any> {
-  const body = JSON.stringify({
-    jsonrpc: "2.0",
-    id: "v",
-    method: "query",
-    params: {
-      request_type: "call_function",
-      finality,
-      account_id: contractId,
-      method_name: method,
-      args_base64: jsonArgsToBase64(args),
-    },
-  });
-
-  // retry twice for transient “Failed to fetch”
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const { j } = await fetchJsonWithTimeout(
-        rpcUrl,
-        { method: "POST", headers: { "Content-Type": "application/json" }, body },
-        15000
-      );
-
-      if (!j || j.error) {
-        const msg = j?.error?.message || "RPC view call failed";
-        throw new Error(String(msg));
-      }
-
-      const bytesArr: number[] | null = Array.isArray(j?.result?.result) ? (j.result.result as number[]) : null;
-      if (!bytesArr) return null;
-
-      const bytes = Uint8Array.from(bytesArr);
-      const txt = new TextDecoder().decode(bytes);
-      try {
-        return JSON.parse(txt);
-      } catch {
-        return txt;
-      }
-    } catch (e: any) {
-      const msg = String(e?.message || e || "");
-      if (attempt === 0 && /aborted|failed to fetch|network|timeout/i.test(msg)) {
-        await sleep(350);
-        continue;
-      }
-      throw e;
-    }
-  }
-
-  return null;
-}
-
-async function rpcViewCall(
-  rpcUrl: string,
-  contractId: string,
-  method: string,
-  args: any,
-  finality: "optimistic" | "final" = "optimistic"
-): Promise<any> {
-  return await rpcViewCallSingle(rpcUrl, contractId, method, args, finality);
-}
-
-/**
- * ✅ For normal app views: use wallet-selector if available, else RPC fallback.
- */
-async function safeView(
-  viewFunction: WalletSelectorHook["viewFunction"] | undefined,
-  rpcUrl: string,
-  contractId: string,
-  method: string,
-  args?: Record<string, unknown>
-) {
-  if (viewFunction) return await viewFunction({ contractId, method, args });
-  return await rpcViewCall(rpcUrl, contractId, method, args || {});
-}
-
-/**
- * ✅ For verification: ALWAYS use RPC (bypass viewFunction),
- * and use fallback RPC endpoints if one fails.
- */
-async function rpcOnlyView(
-  rpcUrlPrimary: string,
-  contractId: string,
-  method: string,
-  args?: Record<string, unknown>,
-  finality: "optimistic" | "final" = "final"
-) {
-  const urls = [rpcUrlPrimary, ...RPC_FALLBACKS].filter(Boolean);
-  let lastErr: any = null;
-
-  for (const u of urls) {
-    try {
-      return await rpcViewCall(u, contractId, method, args || {}, finality);
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-
-  const msg = String(lastErr?.message || lastErr || "RPC failed");
-  throw new Error(msg);
-}
-
-type VerifyResult = {
-  ok: boolean;
+function NotificationArtwork({ title, imageUrl }: {
   title: string;
-  subtitle?: string;
-  checks: { label: string; value: string; ok?: boolean }[];
-};
-
-/* -------------------- Verify helpers (CoinFlip) -------------------- */
-
-type Side = "Heads" | "Tails";
-
-type GameStatus = "PENDING" | "JOINED" | "LOCKED" | "FINALIZED" | "PAID" | "CANCELLED" | "REFUNDED";
-
-type CoinflipGame = {
-  id: string;
-  creator: string;
-  joiner?: string;
-
-  wager: string;
-  pot?: string;
-
-  creator_side?: Side;
-  joiner_side?: Side;
-
-  creator_seed_hex: string;
-  joiner_seed_hex?: string;
-
-  created_height: string;
-  joined_height?: string;
-
-  lock_min_height?: string;
-
-  lock_height?: string;
-  rand1_hex?: string;
-
-  finalized_height?: string;
-  rand2_hex?: string;
-
-  outcome?: Side;
-  winner?: string;
-
-  fee?: string;
-  payout?: string;
-
-  status: GameStatus;
-};
-
-function oppositeSide(s: Side): Side {
-  return s === "Heads" ? "Tails" : "Heads";
+  imageUrl?: string | null;
+}) {
+  const art = moderationNoticeArtwork(title);
+  return (
+    <span aria-hidden="true" style={{
+      width: 44, height: 44, borderRadius: 12, display: "grid", placeItems: "center",
+      background: art?.background ?? "rgba(105,76,233,.16)", overflow: "hidden",
+    }}>
+      {art ? (
+        <DripzNavIcon name={art.name} size={32} color={art.color} />
+      ) : (
+        <img src={safeProfileImage(imageUrl || "") || FALLBACK_AVATAR} alt=""
+          style={{ width: 35, height: 35, objectFit: "contain" }} referrerPolicy="no-referrer"
+          onError={(e) => { if (e.currentTarget.getAttribute("src") !== FALLBACK_AVATAR) e.currentTarget.src = FALLBACK_AVATAR; }} />
+      )}
+    </span>
+  );
 }
 
-function normalizeSide(s: any): Side {
-  return String(s) === "Tails" ? "Tails" : "Heads";
+// Navigation-only feedback. Never attach a document-wide click listener.
+function playNavigationClick() {
+  const started = performance.now();
+  void unlockAudio().then(() => {
+    if (performance.now() - started < 150) playSound("uiClick");
+  });
 }
 
-// ✅ must match contract u128ToBytes (little-endian, 16 bytes)
-function u128ToBytesLE(x: bigint): Uint8Array {
-  if (x < 0n) throw new Error("negative u128");
-  const out = new Uint8Array(16);
-  let v = x;
-  for (let i = 0; i < 16; i++) {
-    out[i] = Number(v & 255n);
-    v >>= 8n;
-  }
-  return out;
+function navigationClickCapture(event: ReactMouseEvent<HTMLElement>) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const control = target.closest('button, a[href], [role="button"], [role="menuitem"], input[type="file"]');
+  if (!control || !event.currentTarget.contains(control)) return;
+  if (control.closest(':disabled, [aria-disabled="true"]')) return;
+  playNavigationClick();
 }
 
-async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
-  const ab: ArrayBuffer = bytes.slice().buffer;
-  const hash = await crypto.subtle.digest("SHA-256", ab);
-  return new Uint8Array(hash);
-}
-
-async function verifyCoinflipGame(
-  viewFunction: WalletSelectorHook["viewFunction"] | undefined,
-  gameId: string
-): Promise<VerifyResult> {
-  const checks: VerifyResult["checks"] = [];
-
-  const game = (await safeView(viewFunction, COINFLIP_RPC, COINFLIP_CONTRACT, "get_game", {
-    game_id: gameId,
-  })) as CoinflipGame | null;
-
-  if (!game || !game.id) {
-    return {
-      ok: false,
-      title: "Game not found",
-      subtitle: `No game returned for ID ${gameId}`,
-      checks: [{ label: "Game ID", value: gameId, ok: false }],
-    };
-  }
-
-  const isFinalLike = game.status === "FINALIZED" || game.status === "PAID";
-  const isEndedLike = isFinalLike || game.status === "CANCELLED" || game.status === "REFUNDED";
-
-  checks.push({ label: "Game ID", value: String(game.id), ok: true });
-  checks.push({ label: "Status", value: String(game.status || "—"), ok: true });
-  checks.push({ label: "Creator", value: String(game.creator || "—"), ok: !!game.creator });
-  checks.push({
-    label: "Joiner",
-    value: String(game.joiner || "—"),
-    ok: !!game.joiner || game.status === "PENDING" || game.status === "CANCELLED",
-  });
-
-  const creatorSide = normalizeSide(game.creator_side);
-  const joinerSideExpected = oppositeSide(creatorSide);
-  const joinerSideOnchain = game.joiner_side ? normalizeSide(game.joiner_side) : joinerSideExpected;
-
-  checks.push({ label: "Creator side", value: creatorSide, ok: true });
-  checks.push({ label: "Joiner side", value: joinerSideOnchain, ok: joinerSideOnchain === joinerSideExpected });
-
-  const wager = bi(game.wager);
-  const pot = bi(game.pot) > 0n ? bi(game.pot) : game.joiner ? wager * 2n : 0n;
-
-  checks.push({ label: "Wager (yocto)", value: wager.toString(), ok: wager > 0n });
-  if (pot > 0n) checks.push({ label: "Pot (yocto)", value: pot.toString(), ok: true });
-
-  const hasCreatorSeed = !!(game.creator_seed_hex && String(game.creator_seed_hex).trim().length > 0);
-  const hasJoinerSeed = !!(game.joiner_seed_hex && String(game.joiner_seed_hex).trim().length > 0);
-  const hasRand1 = !!(game.rand1_hex && String(game.rand1_hex).trim().length > 0);
-  const hasRand2 = !!(game.rand2_hex && String(game.rand2_hex).trim().length > 0);
-
-  checks.push({ label: "creator_seed_hex", value: hasCreatorSeed ? "present" : "missing", ok: hasCreatorSeed });
-  checks.push({
-    label: "joiner_seed_hex",
-    value: hasJoinerSeed ? "present" : "missing",
-    ok: game.joiner ? hasJoinerSeed : true,
-  });
-  checks.push({
-    label: "rand1_hex",
-    value: hasRand1 ? "present" : "missing",
-    ok: game.status === "LOCKED" || isFinalLike ? hasRand1 : true,
-  });
-  checks.push({
-    label: "rand2_hex",
-    value: hasRand2 ? "present" : "missing",
-    ok: isFinalLike ? hasRand2 : true,
-  });
-
-  const reveal = isEndedLike;
-  checks.push({ label: "Reveal", value: reveal ? "seeds + randomness" : "Hidden until game ends", ok: true });
-
-  checks.push({
-    label: "creator_seed_hex",
-    value: reveal && hasCreatorSeed ? strip0x(game.creator_seed_hex) : "hidden",
-    ok: reveal ? hasCreatorSeed : true,
-  });
-  checks.push({
-    label: "joiner_seed_hex",
-    value: reveal && hasJoinerSeed ? strip0x(game.joiner_seed_hex as string) : "hidden",
-    ok: reveal ? (game.joiner ? hasJoinerSeed : true) : true,
-  });
-  checks.push({
-    label: "rand1_hex",
-    value: reveal && hasRand1 ? strip0x(game.rand1_hex as string) : "hidden",
-    ok: reveal ? (game.status === "LOCKED" || isFinalLike ? hasRand1 : true) : true,
-  });
-  checks.push({
-    label: "rand2_hex",
-    value: reveal && hasRand2 ? strip0x(game.rand2_hex as string) : "hidden",
-    ok: reveal ? (isFinalLike ? hasRand2 : true) : true,
-  });
-
-  let computedOutcome: Side | null = null;
-  let computedWinner: string | null = null;
-
-  if (game.joiner && hasJoinerSeed && hasRand1 && hasRand2 && pot > 0n) {
-    const data = concatBytes(
-      hexToBytes(game.creator_seed_hex),
-      hexToBytes(game.joiner_seed_hex as string),
-      utf8Bytes(game.id),
-      u128ToBytesLE(pot),
-      hexToBytes(game.rand1_hex as string),
-      hexToBytes(game.rand2_hex as string)
-    );
-
-    const h = await sha256(data);
-    const hashHex = bytesToHex(h);
-    const bit = h[0] % 2;
-    computedOutcome = bit === 0 ? "Heads" : "Tails";
-    computedWinner = computedOutcome === creatorSide ? game.creator : (game.joiner as string);
-
-    checks.push({ label: "sha256", value: reveal ? hashHex : "hidden", ok: true });
-    checks.push({ label: "sha256[0]", value: reveal ? String(h[0]) : "hidden", ok: true });
-    checks.push({ label: "Computed outcome", value: computedOutcome, ok: true });
-
-    if (game.outcome) {
-      const oc = normalizeSide(game.outcome);
-      checks.push({ label: "On-chain outcome", value: oc, ok: oc === computedOutcome });
-    } else {
-      checks.push({ label: "On-chain outcome", value: "missing", ok: false });
-    }
-
-    if (game.winner) {
-      checks.push({
-        label: "On-chain winner",
-        value: String(game.winner),
-        ok: String(game.winner) === computedWinner,
-      });
-    } else {
-      checks.push({ label: "On-chain winner", value: "missing", ok: false });
-    }
-  } else {
-    checks.push({
-      label: "Compute proof",
-      value: "Not enough data yet (needs joiner_seed_hex + rand1_hex + rand2_hex + pot)",
-      ok: !isFinalLike,
-    });
-  }
-
-  const ok = checks.every((c) => c.ok !== false);
-  const subtitle = computedOutcome && computedWinner ? `Computed: ${computedOutcome} • Winner: ${computedWinner}` : `Status: ${game.status}`;
-
-  return { ok, title: ok ? "Verified ✅" : "Verification issues ⚠️", subtitle, checks };
-}
-
-/* -------------------- Verify helpers (Jackpot) -------------------- */
-
-type JackpotRoundStatus = "OPEN" | "PAID" | "CANCELLED";
-
-type JackpotRound = {
-  id: string;
-  status: JackpotRoundStatus;
-
-  started_at_ns: string;
-  ends_at_ns: string;
-  paid_at_ns?: string;
-  cancelled_at_ns?: string;
-
-  min_entry_yocto: string;
-  fee_bps: string;
-  fee_account: string;
-
-  total_pot_yocto: string;
-  entries_count: string;
-  distinct_players_count: string;
-
-  entropy_hash_hex: string;
-
-  // one-step pre-commit model (seed1 is hidden in get_round until PAID)
-  draw_commit_hash_hex?: string;
-  draw_commit_seed_hex?: string;
-
-  // final proof (revealed after PAID)
-  draw_final_hash_hex?: string;
-  draw_rnd_yocto?: string;
-
-  winner?: string;
-  prize_yocto?: string;
-  fee_yocto?: string;
-};
-
-type JackpotRoundVerify = {
-  round_id: string;
-  status: JackpotRoundStatus;
-  winner: string;
-
-  total_pot_yocto: string;
-  fee_yocto: string;
-  prize_yocto: string;
-  entries_count: string;
-  entropy_hash_hex: string;
-
-  // commit + reveal (this contract is now 1-commit pre-anchor; no seed2)
-  draw_commit_hash_hex: string; // keccak256(seed1)
-  draw_commit_seed_hex: string; // 32-byte hex
-  draw_final_hash_hex: string; // keccak256(seed1 || round_id || entropy_hash)
-  draw_rnd_yocto: string;
-
-  // cumulative jackpot proof (if enabled)
-  cum_jp1_payout_yocto?: string;
-  cum_jp2_payout_yocto?: string;
-  winner_total_payout_yocto?: string;
-};
-
-type JackpotEntry = {
-  round_id: string;
-  index: string;
-  player: string;
-  amount_yocto: string;
-  entropy_hex?: string;
-};
-
-function bytesToBigIntLE(bytes: Uint8Array, take: number): bigint {
-  const n = Math.min(take, bytes.length);
-  let x = 0n;
-  for (let i = 0; i < n; i++) x += BigInt(bytes[i]) << BigInt(8 * i);
-  return x;
-}
-
-function computeRndFromFinalHash(finalHashHex: string, pot: bigint): bigint {
-  const h = hexToBytes(finalHashHex);
-  const rnd = bytesToBigIntLE(h, 16) % pot;
-  return rnd;
-}
-
-async function listAllJackpotEntriesRpc(roundId: string, expectedCount: number): Promise<JackpotEntry[]> {
-  const out: JackpotEntry[] = [];
-  const lim = 200;
-  let from = 0;
-
-  while (from < expectedCount) {
-    const chunk = (await rpcOnlyView(JACKPOT_RPC, JACKPOT_CONTRACT, "list_entries", {
-      round_id: roundId,
-      from_index: from,
-      limit: lim,
-    })) as JackpotEntry[] | null;
-
-    const arr = Array.isArray(chunk) ? chunk : [];
-    for (const e of arr) out.push(e);
-
-    if (arr.length < 1) break;
-    from += arr.length;
-
-    if (out.length > expectedCount + 10) break;
-  }
-
-  out.sort((a, b) => Number(a.index) - Number(b.index));
-  return out;
-}
-
-async function verifyJackpotRound(
-  _viewFunction: WalletSelectorHook["viewFunction"] | undefined,
-  roundId: string
-): Promise<VerifyResult> {
-  const checks: VerifyResult["checks"] = [];
-
-  const r = (await rpcOnlyView(JACKPOT_RPC, JACKPOT_CONTRACT, "get_round", { round_id: roundId })) as JackpotRound | null;
-
-  if (!r || !r.id) {
-    return {
-      ok: false,
-      title: "Round not found",
-      subtitle: `No round returned for ID ${roundId}`,
-      checks: [{ label: "Round ID", value: roundId, ok: false }],
-    };
-  }
-
-  checks.push({ label: "Round ID", value: String(r.id), ok: true });
-  checks.push({ label: "Status", value: String(r.status || "—"), ok: true });
-  checks.push({ label: "Pot (yocto)", value: String(r.total_pot_yocto || "0"), ok: bi(r.total_pot_yocto) >= 0n });
-  checks.push({ label: "Entries", value: String(r.entries_count || "0"), ok: bi(r.entries_count) >= 0n });
-
-  const reveal = r.status === "PAID";
-  checks.push({ label: "Reveal", value: reveal ? "seeds + proof" : "Hidden until round is PAID", ok: true });
-
-  if (!reveal) {
-    checks.push({ label: "Proof", value: "Round not settled yet (must be PAID to verify)", ok: true });
-    return { ok: true, title: "Not settled yet", subtitle: `Status: ${r.status} (verify after PAID)`, checks };
-  }
-
-  let v: JackpotRoundVerify | null = null;
-  try {
-    v = (await rpcOnlyView(JACKPOT_RPC, JACKPOT_CONTRACT, "get_round_verify", { round_id: roundId })) as JackpotRoundVerify | null;
-  } catch {
-    v = null;
-  }
-
-  const pot = bi(v?.total_pot_yocto ?? r.total_pot_yocto);
-  const entriesCount = Number(v?.entries_count ?? r.entries_count ?? "0");
-
-  const seed1Hex = String(v?.draw_commit_seed_hex ?? r.draw_commit_seed_hex ?? "");
-  const commitHashHex = String(v?.draw_commit_hash_hex ?? r.draw_commit_hash_hex ?? "");
-  const hasSeed1 = strip0x(seed1Hex).length === 64;
-  const hasCommitHash = strip0x(commitHashHex).length === 64;
-  const winnerOnchain = String(v?.winner ?? r.winner ?? "");
-
-  checks.push({ label: "Winner", value: winnerOnchain || "—", ok: !!winnerOnchain });
-  checks.push({ label: "commit_hash (keccak256(seed1))", value: hasCommitHash ? strip0x(commitHashHex) : "missing", ok: hasCommitHash });
-  checks.push({ label: "seed1 (revealed)", value: hasSeed1 ? strip0x(seed1Hex) : "missing", ok: hasSeed1 });
-  checks.push({
-    label: "entropy_hash_hex",
-    value: String(v?.entropy_hash_hex ?? r.entropy_hash_hex ?? "—"),
-    ok: !!(v?.entropy_hash_hex ?? r.entropy_hash_hex),
-  });
-
-  checks.push({
-    label: "How to verify seed1 → commit_hash",
-    value: "Compute keccak256(seed1) in any keccak tool and compare to commit_hash",
-    ok: true,
-  });
-
-if (v) {
-    const mainPrize = bi((v as any).prize_yocto ?? "0");
-    const jp1 = bi((v as any).cum_jp1_payout_yocto ?? "0");
-    const jp2 = bi((v as any).cum_jp2_payout_yocto ?? "0");
-    const total = bi((v as any).winner_total_payout_yocto ?? "0");
-
-    // These fields exist on your current jackpot contract (cum jackpots),
-    // but we keep this block tolerant so Verify still works if you ship a slimmer proof struct.
-    const hasAnyCum =
-      String((v as any).winner_total_payout_yocto ?? "").trim().length > 0 ||
-      String((v as any).cum_jp1_payout_yocto ?? "").trim().length > 0 ||
-      String((v as any).cum_jp2_payout_yocto ?? "").trim().length > 0;
-
-    checks.push({ label: "Main prize (yocto)", value: String((v as any).prize_yocto ?? "0"), ok: mainPrize >= 0n });
-
-    if (hasAnyCum) {
-      checks.push({ label: "Mini JP1 payout (yocto)", value: String((v as any).cum_jp1_payout_yocto ?? "0"), ok: jp1 >= 0n });
-      checks.push({ label: "Mini JP2 payout (yocto)", value: String((v as any).cum_jp2_payout_yocto ?? "0"), ok: jp2 >= 0n });
-      checks.push({ label: "Winner total payout (yocto)", value: String((v as any).winner_total_payout_yocto ?? "0"), ok: total >= 0n });
-
-      const expectedTotal = mainPrize + jp1 + jp2;
-      checks.push({
-        label: "Total payout check",
-        value: expectedTotal === total ? "matches" : "mismatch",
-        ok: expectedTotal === total,
-      });
-    }
-  }
-
-  const onchainFinalHash = strip0x(String(v?.draw_final_hash_hex ?? r.draw_final_hash_hex ?? ""));
-  const onchainRndStr = String(v?.draw_rnd_yocto ?? r.draw_rnd_yocto ?? "");
-  const hasFinalHash = onchainFinalHash.length === 64;
-  const hasRnd = onchainRndStr.trim().length > 0;
-
-  if (!hasFinalHash) {
-    checks.push({ label: "final_hash", value: "missing — update contract to store draw_final_hash_hex", ok: false });
-  } else {
-    checks.push({ label: "final_hash", value: onchainFinalHash, ok: true });
-
-    try {
-      if (pot <= 0n) throw new Error("Pot is zero");
-      const rndFromHash = computeRndFromFinalHash(onchainFinalHash, pot);
-
-      checks.push({ label: "rnd_from_hash", value: rndFromHash.toString(), ok: true });
-
-      if (hasRnd) {
-        const onchainRnd = bi(onchainRndStr);
-        checks.push({ label: "rnd_yocto check", value: onchainRnd === rndFromHash ? "matches" : "mismatch", ok: onchainRnd === rndFromHash });
-      } else {
-        checks.push({ label: "rnd_yocto", value: "missing", ok: false });
-      }
-    } catch (e: any) {
-      checks.push({ label: "rnd_from_hash compute", value: e?.message || "failed", ok: false });
-    }
-  }
-
-  let computedWinner = "";
-  try {
-    if (entriesCount <= 0) throw new Error("entries_count is 0");
-    if (pot <= 0n) throw new Error("Pot is zero");
-    if (!hasFinalHash) throw new Error("Missing final_hash (cannot verify)");
-
-    const onchainRnd = hasRnd ? bi(onchainRndStr) : computeRndFromFinalHash(onchainFinalHash, pot);
-    const entries = await listAllJackpotEntriesRpc(String(roundId), entriesCount);
-
-    checks.push({ label: "entries_loaded", value: `${entries.length}/${entriesCount}`, ok: entries.length === entriesCount || entries.length > 0 });
-    if (entries.length < 1) throw new Error("No entries returned");
-
-    let acc = 0n;
-    for (const e of entries) {
-      const amt = bi(e.amount_yocto);
-      acc += amt;
-      if (acc > onchainRnd) {
-        computedWinner = String(e.player || "");
-        break;
-      }
-    }
-
-    checks.push({ label: "Computed winner", value: computedWinner || "not found", ok: !!computedWinner });
-
-    if (winnerOnchain) {
-      checks.push({ label: "Winner check", value: computedWinner === winnerOnchain ? "matches" : "mismatch", ok: computedWinner === winnerOnchain });
-    } else {
-      checks.push({ label: "Winner", value: "missing", ok: false });
-    }
-  } catch (e: any) {
-    checks.push({ label: "Winner compute", value: e?.message || "Failed to fetch", ok: false });
-  }
-
-  checks.push({ label: "Seed→hash proof", value: "Using on-chain draw_final_hash_hex as canonical proof", ok: true });
-
-  const ok = checks.every((c) => c.ok !== false);
-  return { ok, title: ok ? "Verified ✅" : "Verification issues ⚠️", subtitle: computedWinner ? `Computed winner: ${computedWinner}` : `Status: ${r.status}`, checks };
-}
-
-/* -------------------- Verify helpers (Spin / Daily Wheel) -------------------- */
-
-type SpinConfigView = {
-  owner: string;
-  xp_contract: string;
-  cooldown_ms: string;
-  tiers_bps: string[];
-  base_weights: number[];
-  boost_per_level: number[];
-  max_weights: number[];
-  min_payout_yocto: string;
-  max_payout_yocto: string;
-  player_history_max?: number;
-  global_history_max?: number;
-};
-
-type SpinProofOnchain = {
-  proof_v?: string;
-  seed_hex?: string;
-  hash_hex?: string;
-  rand_u32?: string;
-  pick_mod?: string;
-  sum_weights?: string;
-  weights_used?: number[];
-  tiers_bps_snapshot?: string[];
-};
-
-type SpinResultOnchain = {
-  account_id: string;
-  ts_ms: string;
-  level: string;
-  tier: string;
-  payout_yocto: string;
-  balance_before_yocto: string;
-  balance_after_yocto: string;
-  note?: string;
-
-  // ✅ expected on your new contract
-  spin_id?: string; // account:nonce_ms
-  nonce_ms?: string;
-  seq?: string;
-  block_height?: string;
-  payout_calc_yocto?: string;
-  payout_final_yocto?: string;
-  proof?: SpinProofOnchain;
-};
-
-function clampNum(n: number, lo: number, hi: number) {
-  if (!Number.isFinite(n)) return lo;
-  return Math.max(lo, Math.min(hi, Math.floor(n)));
-}
-
-// must match contract u32FromHash (big-endian from first 4 bytes)
-function u32FromHashBE(bytes: Uint8Array): number {
-  const b0 = bytes[0] ?? 0;
-  const b1 = bytes[1] ?? 0;
-  const b2 = bytes[2] ?? 0;
-  const b3 = bytes[3] ?? 0;
-  return (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0) >>> 0;
-}
-
-function computePayoutCalcFromSnapshot(balanceBefore: bigint, tierBps: bigint): bigint {
-  if (tierBps <= 0n) return 0n;
-  const denom = 10000n;
-
-  let payout = (balanceBefore * tierBps) / denom;
-
-  // never pay >= balance - 1 yocto (safety)
-  if (payout >= balanceBefore) payout = balanceBefore > 1n ? balanceBefore - 1n : 0n;
-
-  return payout;
-}
-
-function applyPayoutGuards(
-  balanceBefore: bigint,
-  payoutCalc: bigint,
-  cfg: SpinConfigView,
-  note: string
-): { expectedFinal: bigint; reason: string } {
-  if (payoutCalc <= 0n) return { expectedFinal: 0n, reason: "no_reward" };
-
-  let payoutFinal = payoutCalc;
-
-  // maxDrain 90%
-  const maxDrain = (balanceBefore * 9000n) / 10000n;
-  if (payoutFinal > maxDrain) payoutFinal = maxDrain;
-
-  // caps
-  const maxCap = bi(cfg.max_payout_yocto || "0");
-  if (maxCap > 0n && payoutFinal > maxCap) payoutFinal = maxCap;
-
-  const minCap = bi(cfg.min_payout_yocto || "0");
-  if (minCap > 0n && payoutFinal > 0n && payoutFinal < minCap) {
-    // contract zeros payout if below min
-    const okByNote = /below_min_cap/i.test(note || "");
-    return { expectedFinal: 0n, reason: okByNote ? "below_min_cap" : "below_min_cap_missing_note" };
-  }
-
-  return { expectedFinal: payoutFinal, reason: "ok" };
-}
-
-async function verifySpin(
-  _viewFunction: WalletSelectorHook["viewFunction"] | undefined,
-  spinIdInput: string
-): Promise<VerifyResult> {
-  const checks: VerifyResult["checks"] = [];
-
-  const canonicalSpinId = safeSpinIdFromInput(spinIdInput, null);
-  if (!canonicalSpinId) {
-    return {
-      ok: false,
-      title: "Invalid Spin ID",
-      subtitle: "Spin ID must be: account.testnet:nonce_ms",
-      checks: [{ label: "Spin ID", value: String(spinIdInput), ok: false }],
-    };
-  }
-
-  const parts = splitSpinId(canonicalSpinId);
-  if (!parts) {
-    return {
-      ok: false,
-      title: "Invalid Spin ID",
-      subtitle: "Spin ID must be: account.testnet:nonce_ms",
-      checks: [{ label: "Spin ID", value: canonicalSpinId, ok: false }],
-    };
-  }
-
-  const { player, nonce_ms } = parts;
-
-  // ✅ pull player history and find the exact entry
-  const rows = (await rpcOnlyView(SPIN_RPC, SPIN_CONTRACT, "get_player_spins", {
-    player,
-    from_offset: 0,
-    limit: 50,
-  })) as SpinResultOnchain[] | null;
-
-  const arr = Array.isArray(rows) ? rows : [];
-  const found =
-    arr.find((r) => String(r?.spin_id || "").trim() === canonicalSpinId) ||
-    arr.find((r) => String(r?.nonce_ms || "").trim() === nonce_ms) ||
-    null;
-
-  if (!found) {
-    return {
-      ok: false,
-      title: "Spin not found",
-      subtitle: `Could not find Spin ID ${canonicalSpinId}. `,
-      checks: [
-        { label: "Spin ID", value: canonicalSpinId, ok: false },
-        { label: "Contract", value: SPIN_CONTRACT, ok: true },
-        { label: "Player", value: player, ok: true },
-      ],
-    };
-  }
-
-  // ✅ config (for caps)
-  const cfg = (await rpcOnlyView(SPIN_RPC, SPIN_CONTRACT, "get_config", {})) as SpinConfigView | null;
-
-  checks.push({ label: "Spin ID", value: String(found.spin_id || canonicalSpinId), ok: true });
-  checks.push({ label: "Contract", value: SPIN_CONTRACT, ok: true });
-  checks.push({ label: "Player", value: String(found.account_id || player), ok: true });
-  checks.push({ label: "nonce_ms", value: String(found.nonce_ms || nonce_ms), ok: true });
-  checks.push({ label: "seq", value: String(found.seq || "—"), ok: true });
-  checks.push({ label: "block_height", value: String(found.block_height || "—"), ok: true });
-
-  checks.push({ label: "ts_ms", value: String(found.ts_ms || "—"), ok: !!found.ts_ms });
-  checks.push({ label: "Level", value: String(found.level || "1"), ok: true });
-  checks.push({ label: "Tier", value: String(found.tier || "0"), ok: true });
-  checks.push({ label: "Payout (yocto)", value: String(found.payout_yocto || "0"), ok: true });
-  checks.push({ label: "Note", value: String(found.note || "—"), ok: true });
-
-  const proof = (found.proof || {}) as SpinProofOnchain;
-  const seedHex = String(proof.seed_hex || "").trim();
-  const hashHexOnchain = strip0x(String(proof.hash_hex || "")).toLowerCase();
-  const weightsUsed = Array.isArray(proof.weights_used) ? proof.weights_used.map((n) => Number(n)) : [];
-
-  const seedOk = seedHex.length >= 2;
-  const weightsOk = weightsUsed.length === 5 && weightsUsed.every((n) => Number.isFinite(n) && n >= 0);
-
-  checks.push({ label: "seed_hex", value: seedOk ? "present" : "missing", ok: seedOk });
-  checks.push({
-    label: "weights_used",
-    value: weightsOk ? `[${weightsUsed.join(", ")}]` : "missing/invalid",
-    ok: weightsOk,
-  });
-
-  if (!seedOk || !weightsOk) {
-    checks.push({
-      label: "Proof",
-      value: "Missing seed_hex or weights_used in stored proof (cannot verify deterministically).",
-      ok: false,
-    });
-    const ok = checks.every((c) => c.ok !== false);
-    return { ok, title: "Verification issues ⚠️", subtitle: "Spin record found, but proof fields are missing.", checks };
-  }
-
-  const sumWeights = weightsUsed.reduce((a, b) => a + Math.max(0, b), 0);
-  checks.push({ label: "sum_weights", value: String(sumWeights), ok: sumWeights > 0 });
-
-  let computedHashHex = "";
-  let randU32 = 0;
-  let pickMod = 0;
-  let computedTier = 0;
-
-  try {
-    const seedBytes = hexToBytes(seedHex);
-    const data = concatBytes(seedBytes, utf8Bytes(player), utf8Bytes(nonce_ms));
-    const h = await sha256(data);
-    computedHashHex = bytesToHex(h).toLowerCase();
-    randU32 = u32FromHashBE(h);
-    pickMod = sumWeights > 0 ? randU32 % sumWeights : 0;
-
-    let acc = 0;
-    for (let i = 0; i < 5; i++) {
-      acc += Math.max(0, weightsUsed[i] || 0);
-      if (pickMod < acc) {
-        computedTier = i;
-        break;
-      }
-    }
-  } catch (e: any) {
-    checks.push({ label: "Compute sha256(seed+player+nonce)", value: e?.message || "failed", ok: false });
-    const ok = checks.every((c) => c.ok !== false);
-    return { ok, title: "Verification issues ⚠️", subtitle: "Failed computing proof hash.", checks };
-  }
-
-  const onchainRand = String(proof.rand_u32 || "");
-  const onchainPick = String(proof.pick_mod || "");
-  const onchainSum = String(proof.sum_weights || "");
-
-  checks.push({ label: "sha256", value: computedHashHex, ok: true });
-  checks.push({
-    label: "hash_hex check",
-    value: computedHashHex === hashHexOnchain ? "matches" : "mismatch",
-    ok: computedHashHex === hashHexOnchain,
-  });
-
-  checks.push({ label: "rand_u32", value: String(randU32 >>> 0), ok: true });
-  checks.push({
-    label: "rand_u32 check",
-    value: onchainRand ? (String(randU32 >>> 0) === String(onchainRand) ? "matches" : "mismatch") : "missing_onchain",
-    ok: onchainRand ? String(randU32 >>> 0) === String(onchainRand) : true,
-  });
-
-  checks.push({ label: "pick_mod", value: String(pickMod), ok: true });
-  checks.push({
-    label: "pick_mod check",
-    value: onchainPick ? (String(pickMod) === String(onchainPick) ? "matches" : "mismatch") : "missing_onchain",
-    ok: onchainPick ? String(pickMod) === String(onchainPick) : true,
-  });
-
-  if (onchainSum) {
-    checks.push({
-      label: "sum_weights check",
-      value: String(sumWeights) === String(onchainSum) ? "matches" : "mismatch",
-      ok: String(sumWeights) === String(onchainSum),
-    });
-  }
-
-  const onchainTier = clampNum(Number(found.tier || "0"), 0, 4);
-  checks.push({ label: "Tier", value: String(computedTier), ok: true });
-  checks.push({
-    label: "Tier check",
-    value: computedTier === onchainTier ? "matches" : "mismatch",
-    ok: computedTier === onchainTier,
-  });
-
-  // ✅ payout sanity using tiers_bps_snapshot + balance_before + caps (if cfg is available)
-  try {
-    const balBefore = bi(found.balance_before_yocto || "0");
-    const note = String(found.note || "");
-
-    const tiersSnap = Array.isArray(proof.tiers_bps_snapshot) ? proof.tiers_bps_snapshot : [];
-    const tierBps = bi(tiersSnap[computedTier] ?? "0");
-
-    const payoutCalc = computePayoutCalcFromSnapshot(balBefore, tierBps);
-    const payoutCalcOnchain = bi(found.payout_calc_yocto ?? "0");
-    const payoutFinalOnchain = bi(found.payout_final_yocto ?? found.payout_yocto ?? "0");
-    const payoutYoctoOnchain = bi(found.payout_yocto ?? "0");
-
-    checks.push({ label: "tiers_bps_snapshot", value: String(tierBps), ok: true });
-    checks.push({ label: "payout_calc", value: payoutCalc.toString(), ok: true });
-    checks.push({
-      label: "payout_calc check",
-      value: payoutCalcOnchain > 0n || payoutCalc === 0n ? (payoutCalcOnchain === payoutCalc ? "matches" : "mismatch") : "missing_onchain",
-      ok: payoutCalcOnchain === 0n ? true : payoutCalcOnchain === payoutCalc,
-    });
-
-    // cfg might be null if get_config fails, still verify basic fields
-    if (cfg) {
-      const { expectedFinal, reason } = applyPayoutGuards(balBefore, payoutCalc, cfg, note);
-      checks.push({ label: "payout_final", value: `${expectedFinal.toString()} (${reason})`, ok: true });
-
-      const okFinal =
-        payoutFinalOnchain === expectedFinal ||
-        // if contract didn’t store payout_final_yocto consistently, accept payout_yocto
-        payoutYoctoOnchain === expectedFinal;
-
-      checks.push({
-        label: "payout_final check",
-        value: okFinal ? "matches" : "mismatch",
-        ok: okFinal,
-      });
-    }
-
-    checks.push({
-      label: "payout_final == payout_yocto",
-      value: payoutFinalOnchain === payoutYoctoOnchain ? "matches" : "mismatch",
-      ok: payoutFinalOnchain === payoutYoctoOnchain,
-    });
-  } catch (e: any) {
-    checks.push({ label: "Payout verify", value: e?.message || "failed", ok: false });
-  }
-
-  const ok = checks.every((c) => c.ok !== false);
-  return {
-    ok,
-    title: ok ? "Verified ✅" : "Verification issues ⚠️",
-    subtitle: ok ? `Spin verified: tier ${computedTier} ( ${canonicalSpinId})` : `Spin ${canonicalSpinId} has verification warnings`,
-    checks,
-  };
-}
-
-/* --------------------------------------------------------------------- */
-
-type DirectNearSelector = {
-  wallet: (walletId: string) => Promise<{
-    signIn: (params: { contractId: string }) => Promise<Array<{ accountId: string }>>;
-  }>;
-};
-
-export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSelector | null }) => {
-  const { signedAccountId, signIn, signOut, viewFunction, callFunction } = useWalletSelector() as WalletSelectorHook;
-  const [walletBusy, setWalletBusy] = useState<string | null>(null);
-  // An external wallet may keep signIn() pending after its popup is dismissed.
-  // Track attempts so an abandoned request cannot lock the wallet picker.
-  const walletAttemptRef = useRef(0);
-  const walletStartedRef = useRef(0);
-
+export const Navigation = () => {
+  const navigate = useNavigate();
+  const auth = useDripzAuth();
+  const { setVisible: showStandardWalletModal } = useWalletModal();
+  const { network, setNetwork } = useDripzNetwork();
+  const { connection } = useConnection();
+  const {
+    publicKey,
+    disconnect,
+    sendTransaction,
+    wallets,
+    wallet,
+    select,
+    connect,
+    connecting,
+    connected,
+  } = useWallet();
+
+  const signedAccountId = connected ? publicKey?.toBase58() || null : null;
+  const navScopeRef = useRef<NavScope<Connection> | null>(null);
+  const navScope = scopeFor(navScopeRef.current, signedAccountId, auth.verified, connection);
+  navScopeRef.current = navScope;
+  const aliveRef = useRef(false);
+  useLayoutEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+  const setupOperationRef = useRef<object | null>(null);
+  const loginRetryRef = useRef<object | null>(null);
+  const pickerAttemptRef = useRef<object | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [, refreshSubmission] = useState(0);
   useEffect(() => {
-    const onReturnToPage = () => {
-      // Returning from a separate HOT/Meteor window can leave its promise pending.
-      window.setTimeout(() => {
-        if (document.visibilityState === "visible" &&
-            Date.now() - walletStartedRef.current > 500) {
-          walletAttemptRef.current += 1;
-          setWalletBusy(null);
-        }
-      }, 350);
-    };
-    window.addEventListener("focus", onReturnToPage);
-    document.addEventListener("visibilitychange", onReturnToPage);
-    return () => {
-      window.removeEventListener("focus", onReturnToPage);
-      document.removeEventListener("visibilitychange", onReturnToPage);
-    };
+    const refresh = () => refreshSubmission(v => v+1);
+    window.addEventListener(SUBMISSION_EVENT, refresh);
+    window.addEventListener("storage", refresh);
+    return () => { window.removeEventListener(SUBMISSION_EVENT, refresh); window.removeEventListener("storage", refresh); };
   }, []);
-  const [walletError, setWalletError] = useState("");
-
-  // Wallet login errors are temporary: dismiss after three seconds.
+  const previousSubmission = signedAccountId ? pendingSubmission(signedAccountId) : null;
+  const submissionBusy = !!signedAccountId && submissionInFlight(signedAccountId);
+  const activeWalletRef = useRef(signedAccountId);
+  activeWalletRef.current = signedAccountId;
+  const setupTaskRef = useRef(0);
+  const [profileRetry, setProfileRetry] = useState(0);
+  const profileRetryPending = useRef(false);
+  useEffect(() => { profileRetryPending.current = false; loginRetryRef.current = null; }, [signedAccountId, connection]);
+  // One feedback outcome per explicit login attempt, including the first auto-sign.
+  type LoginAttempt = { account: string | null; initialError: string; sawBusy: boolean; retry: boolean; settled: boolean };
+  const loginFeedbackRef = useRef<LoginAttempt | null>(null);
+  const logoutInFlight = useRef(false);
+  const currentScope = (scope: NavScope<Connection>) => aliveRef.current && navScopeRef.current === scope && !logoutInFlight.current;
+  const [logoutCompleted, setLogoutCompleted] = useState(false);
+  const [feedbackRevision, setFeedbackRevision] = useState(0);
+  const queuedAuthSound = useRef<{ sound: "uiSuccess" | "uiError"; message: string; at: number; wallet: string | null } | null>(null);
+  function authSound(sound: "uiSuccess" | "uiError", message: string) {
+    // Wallet popups may hide this tab. The audio engine deliberately ignores hidden tabs.
+    if (document.hidden) { queuedAuthSound.current = { sound, message, at: Date.now(), wallet: activeWalletRef.current }; return; }
+    queuedAuthSound.current = null;
+    playSound(sound);
+    if (sound === "uiSuccess") notify.success(message); else notify.error(message);
+  }
   useEffect(() => {
-    if (!walletError) return;
-    const timeout = window.setTimeout(() => setWalletError(""), 3000);
-    return () => window.clearTimeout(timeout);
-  }, [walletError]);
-  const [loginStep, setLoginStep] = useState<"network" | "near" | "meteor-mobile">("network");
-
-  async function connectDirectWallet(walletId: "meteor-wallet" | "hot-wallet") {
-    // Allow switching wallets even if another provider never settled its promise.
-    const attempt = ++walletAttemptRef.current;
-    walletStartedRef.current = Date.now();
-    if (!walletSelector) {
-      setWalletError("Wallet connection is still starting. Please try again in a moment.");
+    const flush = () => {
+      if (document.hidden || !queuedAuthSound.current) return;
+      const pending = queuedAuthSound.current;
+      queuedAuthSound.current = null;
+      if (Date.now() - pending.at > 30000 || pending.wallet !== activeWalletRef.current || !aliveRef.current) return;
+      if (pending.sound === "uiSuccess") notify.success(pending.message); else notify.error(pending.message);
+      void unlockAudio().then(() => playSound(pending.sound));
+    };
+    document.addEventListener("visibilitychange", flush);
+    return () => document.removeEventListener("visibilitychange", flush);
+  }, []);
+  function beginLoginFeedback(retry = false) {
+    queuedAuthSound.current = null;
+    const attempt: LoginAttempt = { account: retry ? signedAccountId : null, initialError: String(auth.error || ""), sawBusy: false, retry, settled: false };
+    loginFeedbackRef.current = attempt;
+    return attempt;
+  }
+  function finishLoginFeedback(sound: "uiSuccess" | "uiError", message?: string) {
+    if (!loginFeedbackRef.current) return;
+    loginFeedbackRef.current = null;
+    authSound(sound, message ?? (sound === "uiSuccess" ? "Signed in successfully." : "Wallet sign-in failed or was cancelled. Please retry."));
+  }
+  useEffect(() => {
+    const attempt = loginFeedbackRef.current;
+    if (!attempt || logoutInFlight.current) return;
+    if (!signedAccountId) {
+      if (attempt.account) finishLoginFeedback("uiError");
       return;
     }
-    setWalletError("");
-    setWalletBusy(walletId);
-    try {
-      // Use the selector instance already created in App.tsx. Do not create
-      // a second selector or invoke the default wallet-picker modal.
-      const wallet = await walletSelector.wallet(walletId);
-      const accounts = await wallet.signIn({ contractId: HelloNearContract });
-      if (accounts?.length) {
-        if (walletAttemptRef.current !== attempt) return;
-        setLoginOpen(false);
-        // The React hook provider and the existing tip selector have separate
-        // lifecycle instances. Reload after a successful direct connection so
-        // the provider reliably restores the chosen account.
-        window.location.reload();
-      }
-    } catch (e: unknown) {
-      if (walletAttemptRef.current === attempt) {
-        setWalletError(e instanceof Error ? e.message : "Could not connect this wallet. Please try again.");
-      }
-    } finally {
-      if (walletAttemptRef.current === attempt) setWalletBusy(null);
+    if (attempt.account && attempt.account !== signedAccountId) {
+      loginFeedbackRef.current = null;
+      return;
     }
+    attempt.account = signedAccountId;
+    if (auth.busy) { attempt.sawBusy = true; return; }
+    if (auth.ready && auth.verified) { finishLoginFeedback("uiSuccess"); return; }
+    if (auth.error && (attempt.sawBusy || attempt.settled || String(auth.error) !== attempt.initialError)) {
+      finishLoginFeedback("uiError");
+    }
+  }, [signedAccountId, auth.ready, auth.busy, auth.verified, auth.error, feedbackRevision]);
+  function retryLogin() {
+    if (auth.busy || logoutInFlight.current || loginRetryRef.current) return;
+    const operation = {};
+    loginRetryRef.current = operation;
+    const attempt = beginLoginFeedback(true);
+    void (async () => {
+      try { await auth.login(); }
+      catch { if (aliveRef.current && loginFeedbackRef.current === attempt) finishLoginFeedback("uiError"); }
+      finally {
+        if (loginRetryRef.current === operation) loginRetryRef.current = null;
+        if (aliveRef.current && loginFeedbackRef.current === attempt) {
+          attempt.settled = true;
+          setFeedbackRevision(v => v + 1);
+        }
+      }
+    })();
   }
-
-  function connectMeteorApp() {
-    clearMeteorAppManualLogoutBlocked();
-    setLoginOpen(false);
-    // Meteor App is auto-detected by the configured provider on reinitialization.
-    window.location.reload();
-  }
-
+  useEffect(() => {
+    if (!logoutCompleted || signedAccountId || auth.verified) return;
+    setLogoutCompleted(false);
+    logoutInFlight.current = false;
+    authSound("uiSuccess", "Signed out successfully.");
+  }, [logoutCompleted, signedAccountId, auth.verified]);
+  useEffect(() => {
+    if (!logoutCompleted) return;
+    const timer = window.setTimeout(() => {
+      if (!logoutInFlight.current) return;
+      logoutInFlight.current = false; setLogoutCompleted(false); setProfileRetry(v=>v+1);
+      authSound("uiError", "Wallet did not disconnect. Please retry.");
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [logoutCompleted]);
+  const [profileCheckedScope, setProfileChecked] = useState<NavScope<Connection> | null>(null);
+  const profileChecked = profileCheckedScope === navScope && signedAccountId && auth.verified && !logoutInFlight.current ? signedAccountId : null;
+  const [storedProfileImage, setStoredProfileImage] = useState("");
+  const [profileLoadError, setProfileLoadError] = useState("");
 
   const [open, setOpen] = useState(false);
+  const [statsAccountId, setStatsAccountId] = useState<string | null>(null);
+  const [levelSnapshot, setLevelSnapshot] = useState<{ accountId: string; level: number } | null>(null);
+  const navLevel = !!profileChecked && auth.verified && levelSnapshot?.accountId === signedAccountId ? levelSnapshot?.level : undefined;
+  const levelColor = (navLevel ?? 1) >= 66 ? "#ef4444" : (navLevel ?? 1) >= 41 ? "#f59e0b" : (navLevel ?? 1) >= 26 ? "#3b82f6" : (navLevel ?? 1) >= 10 ? "#22c55e" : "#9ca3af";
+  const levelRgb = `${parseInt(levelColor.slice(1, 3), 16)},${parseInt(levelColor.slice(3, 5), 16)},${parseInt(levelColor.slice(5, 7), 16)}`;
+
+  // Clear wallet-specific UI when the connected account or session changes.
+  useEffect(() => {
+    setLevelSnapshot(null);
+    setStatsAccountId(null);
+    setOpen(false);
+  }, [signedAccountId, auth.verified, connection]);
+
+  // Read the same on-chain XP level as the shared profile, on dropdown open.
+  // No extra background polling; never display another wallet's level.
+  useEffect(() => {
+    if (!open || !signedAccountId || !auth.verified || profileChecked !== signedAccountId) return;
+    const accountId = signedAccountId;
+    let cancelled = false;
+    void getLevel(connection, accountId).then((level) => {
+      if (!cancelled && currentScope(navScope)) {
+        setLevelSnapshot({ accountId, level });
+      }
+    }).catch(() => { /* Keep last known level for this wallet; retry on next open. */ });
+    return () => { cancelled = true; };
+  }, [open, signedAccountId, auth.verified, profileChecked, connection]);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Login popup (center-screen)
-  const [loginOpen, setLoginOpen] = useState(false);
+  // Login -> Solana -> choose wallet -> connect.
+  const [walletPickerOpen, setWalletPickerOpen] = useState(false);
+  const [loginStep, setLoginStep] = useState<"network" | "solana">("network");
+  const [pendingWalletName, setPendingWalletName] = useState<string>("");
 
-  function openLogin() {
-    setOpen(false); // close any nav dropdown
-
-    // Open the wallet selection modal on both desktop and mobile.
-    // Reloading here prevents login from appearing on narrow browser windows.
-    clearMeteorAppManualLogoutBlocked();
-    walletAttemptRef.current += 1;
-    setWalletBusy(null);
-    setWalletError("");
+  function openWalletPicker() {
+    if (logoutInFlight.current) return;
+    setOpen(false);
+    setPendingWalletName("");
     setLoginStep("network");
-    setLoginOpen(true);
+    setWalletPickerOpen(true);
   }
+
+  function closeWalletPicker() {
+    if (!activeWalletRef.current) loginFeedbackRef.current = null;
+    pickerAttemptRef.current = null;
+    setWalletPickerOpen(false);
+    setLoginStep("network");
+    setPendingWalletName("");
+  }
+  function chooseWallet(walletName: string) {
+    if (connecting || logoutInFlight.current || pickerAttemptRef.current || activeWalletRef.current) return;
+    beginLoginFeedback();
+    const chosen = wallets.find(w => String(w.adapter.name) === walletName);
+    if (!chosen) { finishLoginFeedback("uiError", "Wallet is unavailable. Refresh after installing it."); return; }
+    if (chosen.readyState !== WalletReadyState.Installed && chosen.readyState !== WalletReadyState.Loadable) {
+      finishLoginFeedback("uiError", `Unlock or install ${walletName}, enable it for this site, then refresh.`);
+      return;
+    }
+    const attempt = {};
+    pickerAttemptRef.current = attempt;
+    setPendingWalletName(walletName);
+    if (wallet?.adapter.name === chosen.adapter.name) {
+      void connect().catch(() => { if (aliveRef.current && pickerAttemptRef.current === attempt && !activeWalletRef.current) finishLoginFeedback("uiError", "Wallet connection failed or was cancelled. Please retry."); }).finally(() => {
+        if (aliveRef.current && pickerAttemptRef.current === attempt) { pickerAttemptRef.current = null; setPendingWalletName(""); }
+      });
+    } else {
+      // WalletProvider's autoConnect path calls connect after selecting the adapter.
+      try { select(chosen.adapter.name); }
+      catch { pickerAttemptRef.current = null; setPendingWalletName(""); finishLoginFeedback("uiError", "Wallet selection failed. Please retry."); }
+    }
+  }
+  useEffect(() => {
+    const error = () => { pickerAttemptRef.current = null; setPendingWalletName(""); if (!activeWalletRef.current && !logoutInFlight.current) finishLoginFeedback("uiError", "Wallet connection failed or was cancelled. Please retry."); };
+    window.addEventListener("dripz-wallet-error", error);
+    return () => window.removeEventListener("dripz-wallet-error", error);
+  }, []);
+  useEffect(() => {
+    if (signedAccountId && walletPickerOpen) closeWalletPicker();
+  }, [signedAccountId, walletPickerOpen]);
+  useEffect(() => {
+    if (!walletPickerOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeWalletPicker(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [walletPickerOpen]);
+  useEffect(() => {
+    if (!pendingWalletName || connecting) return;
+    const attempt = pickerAttemptRef.current;
+    const timer = window.setTimeout(() => { if (pickerAttemptRef.current === attempt) { pickerAttemptRef.current = null; setPendingWalletName(""); } }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [pendingWalletName, connecting]);
 
   async function handleLogout() {
-    setOpen(false);
+    if (logoutInFlight.current) return;
+    logoutInFlight.current = true;
     setNotificationOpen(false);
-    setLoginOpen(false);
+    profileRetryPending.current = false;
+    loginFeedbackRef.current = null;
+    queuedAuthSound.current = null;
+    setStatsAccountId(null);
+    setLevelSnapshot(null);
+    setOpen(false);
+    setWalletPickerOpen(false);
+    setPendingWalletName("");
     setSetupOpen(false);
-    setVerifyOpen(false);
-    setSwapOpen(false);
-
-    // Must be set BEFORE reload. Meteor mobile in-app wallet can immediately
-    // re-provide the account after signOut(), so App.tsx reads this flag and
-    // temporarily leaves the Meteor App module out on the next page load.
-    setMeteorAppManualLogoutBlocked();
-
+    pickerAttemptRef.current = null;
+    setupTaskRef.current++;
+    setupOperationRef.current = null;
+    setProfileChecked(null);
     try {
-      await signOut();
-    } catch (e) {
-      console.error("Wallet sign out failed:", e);
+      await auth.logout();
+      await disconnect();
+      // Wait for the rendered session and wallet state to actually clear.
+      if (aliveRef.current) setLogoutCompleted(true);
+    } catch {
+      logoutInFlight.current = false;
+      if (aliveRef.current) { authSound("uiError", "Unable to sign out completely. Please retry."); setProfileRetry(v=>v+1); }
+      if (import.meta.env.DEV) console.warn("Dripz logout or wallet disconnect failed");
     }
-
-    // Meteor Wallet App mobile can restore from Wallet Selector/Meteor storage
-    // after route changes. Clear only wallet-session keys so logout actually sticks.
-    try {
-      const clearWalletStorage = (storage: Storage) => {
-        const remove: string[] = [];
-        for (let i = 0; i < storage.length; i += 1) {
-          const key = storage.key(i) || "";
-          const k = key.toLowerCase();
-          if (key === METEOR_APP_MANUAL_LOGOUT_KEY) continue;
-
-          if (
-            k.includes("near-wallet-selector") ||
-            k.includes("wallet-selector") ||
-            k.includes("meteor-wallet") ||
-            k.includes("meteorwallet") ||
-            k === "near_app_wallet_auth_key"
-          ) {
-            remove.push(key);
-          }
-        }
-        remove.forEach((key) => storage.removeItem(key));
-      };
-
-      clearWalletStorage(window.localStorage);
-      clearWalletStorage(window.sessionStorage);
-      setMeteorAppManualLogoutBlocked();
-    } catch (e) {
-      console.warn("Failed to clear wallet session storage:", e);
-    }
-
-    // Force the WalletSelectorProvider + Meteor in-app context to remount cleanly.
-    window.setTimeout(() => {
-      window.location.reload();
-    }, 50);
   }
-
-  const [hoverKey, setHoverKey] = useState<string>("");
 
   // portal mount (avoid SSR issues)
   const [mounted, setMounted] = useState(false);
@@ -1382,463 +572,307 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
   }, []);
 
   // ✅ Profile image (PFP)
-  const [pfpUrl, setPfpUrl] = useState<string>("");
-  const [navUsername, setNavUsername] = useState("");
-  const [notificationOpen, setNotificationOpen] = useState(false);
-  const [notifications, setNotifications] = useState<NavNotification[]>([]);
-  const [notificationBusy, setNotificationBusy] = useState<string | null>(null);
-  const unreadCount = notifications.filter((item) => !item.read).length;
+  const [pfpRaw, setPfpUrl] = useState<string>("");
+  const pfpUrl = profileChecked ? pfpRaw : "";
 
-  // Public announcements are read from the SAME Supabase client as chat.
-  // Wallet-scoped read flags remain local until the app uses verified NEAR authentication.
+  const [usernameRaw, setNavUsername] = useState("");
+  const navUsername = profileChecked ? usernameRaw : "";
+  const [notificationOpenState, setNotificationOpen] = useState(false);
+  const notificationOpen = !!profileChecked && notificationOpenState;
+  const inbox = useNotifications(signedAccountId, auth.verified && !logoutInFlight.current, notificationOpen);
+  const notifications = inbox.items;
+  const unreadCount = inbox.unreadCount;
+  const notificationBusy = inbox.busy;
+
   useEffect(() => {
-    let cancelled = false;
     setNotificationOpen(false);
-    if (!signedAccountId) { setNotifications([]); return; }
-    const localKey = `dripz_notifications_read_v1:${signedAccountId}`;
-    const readIds = (): string[] => {
+  }, [signedAccountId, auth.verified, connection]);
+
+  function markNotificationRead(id: string) { void inbox.update(id, "read"); }
+  function deleteNotification(id: string) { void inbox.update(id, "delete"); }
+
+  // Profile events are invalidations only; never trust an event as account data.
+  const [setupOpenState, setSetupOpen] = useState(false);
+  const setupOpen = !!profileChecked && setupOpenState;
+  useEffect(() => {
+    if (!profileChecked || setupOpen) return;
+    let disposed = false, busy = false, again = false;
+    let timer: number | undefined;
+    let lastRead = 0;
+    const refresh = async () => {
+      if (disposed || !currentScope(navScope)) return;
+      if (busy) { again = true; return; }
+      busy = true; lastRead = Date.now();
       try {
-        const data = JSON.parse(window.localStorage.getItem(localKey) || "[]");
-        return Array.isArray(data) ? data.filter((v): v is string => typeof v === "string") : [];
-      } catch { return []; }
+        const prof = await getProfileDirect(connection, profileChecked);
+        if (disposed || !currentScope(navScope)) return;
+        const username = String(prof?.username || ""), image = String(prof?.pfp_url || "");
+        if (!profileComplete(username, image)) { setProfileChecked(null); setProfileRetry(v=>v+1); return; }
+        setNavUsername(username); setStoredProfileImage(image); setPfpUrl(safeProfileImage(image));
+      } catch { /* Keep last verified profile; a failed read is not a missing profile. */ }
+      finally { busy = false; if (again && !disposed) { again = false; schedule(); } }
     };
-    const welcome = defaultWelcomeNotification(signedAccountId);
-    const load = async () => {
-      const seen = new Set(readIds());
-      if (!supabase) {
-        if (!cancelled) setNotifications([{ ...welcome, read: seen.has(welcome.id) }]);
-        return;
-      }
-      const { data, error } = await supabase
-        .from("dripz_notifications")
-        .select("id,title,body,image_url,created_at,is_pinned")
-        .eq("is_active", true)
-        .is("recipient_account_id", null)
-        .order("is_pinned", { ascending: false })
-        .order("created_at", { ascending: false });
-      if (cancelled) return;
-      if (error) {
-        console.warn("Could not load Dripz notifications from Supabase:", error.message);
-        setNotifications([{ ...welcome, read: seen.has(welcome.id) }]);
-        return;
-      }
-      const rows: NavNotification[] = (data || []).map((item: any) => ({
-        id: String(item.id),
-        title: String(item.title || "Notification"),
-        body: String(item.body || ""),
-        image_url: typeof item.image_url === "string" ? item.image_url : "",
-        created_at: String(item.created_at || ""),
-        read: seen.has(String(item.id)),
-      }));
-      if (!rows.some((item) => item.id === welcome.id))
-        rows.unshift({ ...welcome, read: seen.has(welcome.id) });
-      else {
-        const index = rows.findIndex((item) => item.id === welcome.id);
-        if (index > 0) rows.unshift(rows.splice(index, 1)[0]);
-      }
-      setNotifications(rows);
+    const schedule = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => { timer = undefined; void refresh(); }, Math.max(250, 2000-(Date.now()-lastRead)));
     };
-    void load();
-    const interval = window.setInterval(() => void load(), 30_000);
-    return () => { cancelled = true; window.clearInterval(interval); };
-  }, [signedAccountId]);
-
-  function markNotificationRead(id: string) {
-    if (!signedAccountId || notificationBusy) return;
-    const localKey = `dripz_notifications_read_v1:${signedAccountId}`;
-    try {
-      const previous = JSON.parse(window.localStorage.getItem(localKey) || "[]");
-      const ids = Array.isArray(previous) ? previous.filter((v) => typeof v === "string") : [];
-      window.localStorage.setItem(localKey, JSON.stringify([...new Set([...ids, id])]));
-    } catch {}
-    setNotifications((prev) => prev.map((item) => item.id === id ? { ...item, read: true } : item));
-  }
-
-  // ✅ First-login profile setup modal state
-  const [setupOpen, setSetupOpen] = useState(false);
+    const onProfile = (event: Event) => {
+      if ((event as CustomEvent).detail?.accountId === profileChecked) schedule();
+    };
+    window.addEventListener("dripz-profile-updated", onProfile);
+    return () => { disposed=true; if(timer!==undefined)window.clearTimeout(timer); window.removeEventListener("dripz-profile-updated", onProfile); };
+  }, [profileChecked, setupOpen, navScope]);
   const [setupLoading, setSetupLoading] = useState(false);
   const [setupUsername, setSetupUsername] = useState<string>("");
   const [setupPfpPreview, setSetupPfpPreview] = useState<string>("");
   const [setupPfpUrl, setSetupPfpUrl] = useState<string>("");
   const [setupUploading, setSetupUploading] = useState(false);
   const [setupSaving, setSetupSaving] = useState(false);
-  const [setupError, setSetupError] = useState<string>("");
 
-  // ✅ Verify modal state
-  const [verifyOpen, setVerifyOpen] = useState(false);
-  const [verifyMode, setVerifyMode] = useState<"coinflip" | "jackpot" | "spin">("coinflip");
-  const [verifyInput, setVerifyInput] = useState<string>("");
-  const [verifyBusy, setVerifyBusy] = useState(false);
-  const [verifyError, setVerifyError] = useState<string>("");
-  const [verifyResult, setVerifyResult] = useState<VerifyResult | null>(null);
-  const [swapOpen, setSwapOpen] = useState(false);
-
-  const verifyInputLabel = useMemo(() => {
-    if (verifyMode === "coinflip") return "Enter Game ID";
-    if (verifyMode === "jackpot") return "Enter Round ID";
-    if (verifyMode === "spin") return "Enter Case ID";
-    return "Enter Case ID";
-  }, [verifyMode]);
-
-  const verifyInputPlaceholder = useMemo(() => {
-    if (verifyMode === "coinflip") return "e.g. 12";
-    if (verifyMode === "jackpot") return "e.g. 45";
-    if (verifyMode === "spin") return "e.g. account.testnet:1769033992282";
-    return "e.g. account.testnet:1769033992282";
-  }, [verifyMode]);
-
-  // Remember which account we already validated in this session
-  const lastCheckedAccountRef = useRef<string>("");
-
-  // Fetch profile + decide whether to enforce setup
+  useEffect(() => {
+    const open = (event: Event) => {
+      const d = (event as CustomEvent).detail;
+      if (!d || !["coinflip", "jackpot", "spin", "case"].includes(d.mode)) return;
+      const params = new URLSearchParams({ tab: "verify", game: d.mode === "spin" ? "case" : d.mode });
+      const input = String(d.input ?? "").trim();
+      if (input) params.set("round", input);
+      setOpen(false);
+      navigate(`/fairness?${params.toString()}`);
+    };
+    window.addEventListener("dripz-open-verify", open);
+    return () => window.removeEventListener("dripz-open-verify", open);
+  }, [navigate]);
+  // Resolve the on-chain profile only after the shared login succeeds.
+  // A transport/decode error is not evidence that a profile is missing.
   useEffect(() => {
     let cancelled = false;
-
-    (async () => {
-      if (!signedAccountId || !viewFunction) {
-        if (!cancelled) {
-          setPfpUrl("");
-          setNavUsername("");
-          setSetupOpen(false);
-          setSetupUsername("");
-          setSetupPfpPreview("");
-          setSetupPfpUrl("");
-          setSetupError("");
-
-          setVerifyOpen(false);
-          setVerifyInput("");
-          setVerifyError("");
-          setVerifyResult(null);
-        }
-        lastCheckedAccountRef.current = "";
-        return;
-      }
-
-      if (lastCheckedAccountRef.current === signedAccountId) return;
-      lastCheckedAccountRef.current = signedAccountId;
-
-      setSetupLoading(true);
-      setSetupError("");
-
+    setupTaskRef.current++;
+    setupOperationRef.current = null;
+    setRecoveryBusy(false);
+    setProfileChecked(null);
+    setProfileLoadError("");
+    setSetupOpen(false);
+    setSetupLoading(false);
+    setSetupSaving(false);
+    setSetupUploading(false);
+    setPfpUrl("");
+    setStoredProfileImage("");
+    setNavUsername("");
+    setSetupUsername("");
+    setSetupPfpPreview("");
+    setSetupPfpUrl("");
+    if (!signedAccountId || !auth.verified || logoutInFlight.current) return;
+    const expected = signedAccountId;
+    const retrying = profileRetryPending.current;
+    setSetupLoading(true);
+    void (async () => {
       try {
-        const prof = await viewFunction({
-          contractId: PROFILE_CONTRACT,
-          method: "get_profile",
-          args: { account_id: signedAccountId },
-        });
-
-        if (cancelled) return;
-
+        const prof = await getProfileDirect(connection, expected);
+        if (cancelled || !currentScope(navScope)) return;
         const url = String(prof?.pfp_url || "");
         const uname = String(prof?.username || "");
-
-        setPfpUrl(url);
-        setNavUsername(uname.trim());
-
-        const missingName = !uname || uname.trim().length < 2;
-        const missingPfp = !url || url.trim().length < 6;
-
-        if (missingName || missingPfp) {
+        setStoredProfileImage(url);
+        setPfpUrl(safeProfileImage(url));
+        setNavUsername(uname);
+        setProfileChecked(navScope);
+        if (retrying) { profileRetryPending.current = false; notify.success("Profile data loaded successfully."); playSound("uiSuccess"); }
+        if (!profileComplete(uname, url)) {
+          setSetupUsername(uname.slice(0, 24));
+          setSetupPfpPreview(safeProfileImage(url));
+          setSetupPfpUrl(safeProfileImage(url));
           setSetupOpen(true);
-          setSetupUsername((uname || signedAccountId || "").slice(0, 32));
-          setSetupPfpPreview(url || "");
-          setSetupPfpUrl(url || "");
-        } else {
-          setSetupOpen(false);
         }
-      } catch {
-        if (cancelled) return;
-
-        setPfpUrl("");
-        setNavUsername("");
-        setSetupOpen(true);
-        setSetupUsername((signedAccountId || "").slice(0, 32));
-        setSetupPfpPreview("");
-        setSetupPfpUrl("");
-        setSetupError("Could not load your profile. Please set username + PFP.");
+      } catch (e: unknown) {
+        if (!cancelled && currentScope(navScope)) {
+          setProfileLoadError("Could not load your profile. Try again.");
+          if (retrying) { profileRetryPending.current = false; notify.error("Could not load your profile. Please retry."); playSound("uiError"); }
+        }
       } finally {
-        if (!cancelled) setSetupLoading(false);
+        if (!cancelled && currentScope(navScope)) setSetupLoading(false);
       }
     })();
+    return () => { cancelled = true; };
+  }, [signedAccountId, auth.verified, network, connection, profileRetry]);
 
+  useEffect(() => {
+    if (setupOpen) setOpen(false);
+    if (setupOpen || notificationOpen) setStatsAccountId(null);
+  }, [setupOpen, notificationOpen]);
+
+  // Restore only the scroll styles owned by this modal, including on unmount.
+  useEffect(() => {
+    if (!setupOpen) return;
+    const body = document.body, html = document.documentElement;
+    const y = window.scrollY;
+    const values = { overflow:"hidden", position:"fixed", top:`-${y}px`, width:"100%", left:"0", right:"0" } as const;
+    type Key = keyof typeof values;
+    const keys = Object.keys(values) as Key[];
+    const before = keys.map(key => [key,body.style[key]] as const);
+    const previousOverscroll = html.style.overscrollBehavior;
+    keys.forEach(key => {body.style[key]=values[key];});
+    html.style.overscrollBehavior = "none";
     return () => {
-      cancelled = true;
+      const ownsPosition = body.style.position === values.position && body.style.top === values.top;
+      before.forEach(([key,value]) => { if(body.style[key]===values[key])body.style[key]=value; });
+      if(html.style.overscrollBehavior==="none")html.style.overscrollBehavior=previousOverscroll;
+      if(ownsPosition)window.scrollTo(0,y);
     };
-  }, [signedAccountId, viewFunction]);
-
-  useEffect(() => {
-    if (setupOpen) {
-      setOpen(false);
-      setVerifyOpen(false);
-    }
   }, [setupOpen]);
 
-  useEffect(() => {
-    if (verifyOpen) setOpen(false);
-  }, [verifyOpen]);
+  function beginSetupOperation() {
+    if (!currentScope(navScope) || !setupOpen || setupOperationRef.current) return null;
+    const operation = {};
+    setupOperationRef.current = operation;
+    const task = setupTaskRef.current;
+    return {
+      current: () => currentScope(navScope) && setupTaskRef.current===task && setupOperationRef.current===operation,
+      release: () => { if(setupOperationRef.current===operation)setupOperationRef.current=null; }
+    };
+  }
 
-  useEffect(() => {
-    if (!verifyOpen) return;
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setVerifyOpen(false);
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [verifyOpen]);
-
-  useEffect(() => {
-    if (!swapOpen) return;
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setSwapOpen(false);
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [swapOpen]);
-
-  // ✅ Lock background scroll while setup modal is open (mobile + desktop)
-  const bodyScrollYRef = useRef<number>(0);
-  const bodyPrevStyleRef = useRef<Partial<CSSStyleDeclaration> | null>(null);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const body = document.body;
-    const html = document.documentElement;
-
-    if (setupOpen) {
-      bodyPrevStyleRef.current = {
-        overflow: body.style.overflow,
-        position: body.style.position,
-        top: body.style.top,
-        width: body.style.width,
-        left: body.style.left,
-        right: body.style.right,
-        touchAction: body.style.touchAction,
-      };
-
-      bodyScrollYRef.current = window.scrollY || window.pageYOffset || 0;
-
-      body.style.overflow = "hidden";
-      body.style.position = "fixed";
-      body.style.top = `-${bodyScrollYRef.current}px`;
-      body.style.left = "0";
-      body.style.right = "0";
-      body.style.width = "100%";
-      body.style.touchAction = "none";
-      html.style.overscrollBehavior = "none";
-    } else {
-      const prev = bodyPrevStyleRef.current;
-      if (prev) {
-        body.style.overflow = prev.overflow || "";
-        body.style.position = prev.position || "";
-        body.style.top = prev.top || "";
-        body.style.width = prev.width || "";
-        body.style.left = prev.left || "";
-        body.style.right = prev.right || "";
-        body.style.touchAction = prev.touchAction || "";
-      } else {
-        body.style.overflow = "";
-        body.style.position = "";
-        body.style.top = "";
-        body.style.width = "";
-        body.style.left = "";
-        body.style.right = "";
-        body.style.touchAction = "";
-      }
-      html.style.overscrollBehavior = "";
-
-      const y = bodyScrollYRef.current || 0;
-      if (y > 0) window.scrollTo(0, y);
-      bodyScrollYRef.current = 0;
-      bodyPrevStyleRef.current = null;
-    }
-  }, [setupOpen]);
-
-  // Handle avatar file selection -> upload to ImgBB
+  // Handle avatar file selection through authenticated R2 upload.
   async function onSetupPfpFile(file: File | null) {
-    if (!file) return;
+    if (!file || !auth.verified || !signedAccountId || setupUploading || setupSaving) return;
+    const expected = signedAccountId;
+    if (!file.type.startsWith("image/") || file.size > 5 * 1024 * 1024) { playSound("uiError"); notify.error("Choose an image up to 5 MB."); return; }
 
-    setSetupError("");
-
-    // local preview
-    try {
-      const local = URL.createObjectURL(file);
-      setSetupPfpPreview(local);
-      setTimeout(() => {
-        try {
-          URL.revokeObjectURL(local);
-        } catch {}
-      }, 2500);
-    } catch {}
-
-    const key = getImgBBKey();
-    if (!key) {
-      setSetupError("Missing ImgBB API key. Set VITE_IMGBB_API_KEY to enable profile picture uploads.");
-      return;
-    }
-
+    const operation = beginSetupOperation(); if (!operation) return;
+    const {current,release} = operation;
     setSetupUploading(true);
     try {
-      const url = await uploadToImgBB(file, key);
+      const url = safeProfileImage(await uploadProfileImage(file, "avatar", expected, current));
+      if (!current()) return;
+      if (!url || new TextEncoder().encode(url).length > 200) throw Error("Invalid image URL");
       setSetupPfpUrl(url);
       setSetupPfpPreview(url);
+      playSound("uiSuccess");
+      notify.success("Photo uploaded. Save your profile to apply it.");
     } catch (e: any) {
-      setSetupError(e?.message || "Failed to upload image.");
-      setSetupPfpUrl("");
+      if (current()) { playSound("uiError"); notify.error(e instanceof ImageUploadError ? e.message : "Failed to upload image. Please try again."); }
     } finally {
-      setSetupUploading(false);
+      if (current()) setSetupUploading(false);
+      release();
     }
   }
 
   async function saveSetupProfile() {
-    setSetupError("");
+    if (!auth.verified || setupSaving || setupUploading || !signedAccountId || !publicKey) return;
+    const expected = signedAccountId;
+    if (pendingSubmission(expected) || submissionInFlight(expected)) { notify.error("Check the previous transaction before saving."); return; }
 
     const u = (setupUsername || "").trim();
     if (u.length < 2) {
-      setSetupError("Username must be at least 2 characters.");
+      playSound("uiError");
+      notify.error("Username must be at least 2 characters.");
       return;
     }
-    if (u.length > 32) {
-      setSetupError("Username must be 32 characters or less.");
+    if (!/^[a-zA-Z0-9_-]{2,24}$/.test(u)) {
+      playSound("uiError");
+      notify.error("Use 2–24 letters, numbers, underscores or hyphens.");
       return;
     }
 
-    const p = (setupPfpUrl || "").trim();
-    if (!p || p.length < 6) {
-      setSetupError("Please upload a profile picture.");
+    const p = safeProfileImage(setupPfpUrl || "");
+    if (!p || new TextEncoder().encode(p).length > 200) {
+      playSound("uiError");
+      notify.error("Please upload a profile picture.");
       return;
     }
 
     if (!signedAccountId) {
-      setSetupError("Wallet not connected.");
+      playSound("uiError");
+      notify.error("Wallet not connected.");
       return;
     }
 
-    if (!callFunction) {
-      setSetupError("Wallet callFunction is not available in this view. Please go to /profile to set username + pfp.");
-      return;
-    }
-
+    const operation = beginSetupOperation(); if (!operation) return;
+    const {current,release} = operation;
     setSetupSaving(true);
     try {
-      await callFunction({
-        contractId: PROFILE_CONTRACT,
-        method: "set_profile",
-        args: { username: u, pfp_url: p },
-        deposit: "0",
+      if (!publicKey) {
+        throw new Error("Wallet not connected.");
+      }
+
+      const {tx} = await buildProfile(connection, publicKey, u, p);
+      if (!current()) throw new Error("Wallet changed. Sign in again.");
+      await sendChecked(connection, publicKey, tx, (transaction, rpc, options) => {
+        if (!current() || activeWalletRef.current !== expected || rpc !== connection) throw new WalletContextChangedError("Wallet changed. Sign in again.");
+        return sendTransaction(transaction, rpc, options);
       });
+      if (!current()) return;
 
       // reflect immediately in navbar
+      setStoredProfileImage(p);
       setPfpUrl(p);
       setNavUsername(u);
       setSetupOpen(false);
+      playSound("uiSuccess");
+      notify.success("On-chain profile saved successfully.");
 
       // ✅ Broadcast profile update so chat/other components can update instantly
       try {
         window.dispatchEvent(new CustomEvent("dripz-profile-updated", { detail: { accountId: signedAccountId, username: u, pfp_url: p } }));
       } catch {}
     } catch (e: any) {
-      setSetupError(e?.message || "Failed to save profile on-chain.");
+      if (current()) { playSound("uiError"); if (e instanceof SubmissionUncertainError || pendingSubmission(expected)) { notify.error("Transaction status is uncertain. Check its status before retrying."); } else notify.error(/username.*(?:taken|reserved|already)|UsernameTaken|UsernameReserved/i.test(String(e?.message || "")) ? "Username already taken or reserved. Choose another username." : /reject|cancel|denied/i.test(String(e?.message || "")) ? "Wallet approval cancelled or rejected." : "Unable to confirm profile save. Check your wallet before retrying."); }
     } finally {
-      setSetupSaving(false);
+      if (current()) setSetupSaving(false);
+      release();
     }
   }
 
-  async function runVerify() {
-    setVerifyError("");
-    setVerifyResult(null);
-
-    const mode = verifyMode;
-    const raw = (verifyInput || "").trim();
-
-    const spinId = mode === "spin" ? safeSpinIdFromInput(raw, signedAccountId) : null;
-    const gid = mode === "coinflip" || mode === "jackpot" ? safeGameIdFromInput(raw) : null;
-
-    if (mode === "spin") {
-      if (!spinId) {
-        setVerifyError("Enter a Case ID. (Transactions → Case → Copy).");
-        return;
-      }
-    } else {
-      if (!gid) {
-        setVerifyError(mode === "coinflip" ? "Enter a CoinFlip game ID. (Transactions → CoinFlip → Copy)." : "Enter a Jackpot round ID. (Transactions → Jackpot → Copy).");
-        return;
-      }
-    }
-
-    setVerifyBusy(true);
+  async function recoverSetup(manual = false) {
+    if (!signedAccountId || submissionInFlight(signedAccountId)) return;
+    const expected = signedAccountId;
+    const operation = beginSetupOperation(); if (!operation) return;
+    const {current,release} = operation;
+    setRecoveryBusy(true);
     try {
-      const res =
-        mode === "coinflip"
-          ? await verifyCoinflipGame(viewFunction, gid as string)
-          : mode === "jackpot"
-          ? await verifyJackpotRound(viewFunction, gid as string)
-          : await verifySpin(viewFunction, spinId as string);
-
-      setVerifyResult(res);
-    } catch (e: any) {
-      setVerifyError(e?.message || "Verify failed");
-    } finally {
-      setVerifyBusy(false);
-    }
+      const previous = pendingSubmission(expected);
+      const status = await checkPendingSubmission(connection, expected);
+      if (!current()) return;
+      if (status === "pending") {
+        if (!manual || !previous || previous.signature) { notify.error("Transaction status is still unknown. Review wallet history."); return; }
+        const latest = pendingSubmission(expected);
+        if (!latest || latest.at !== previous.at || latest.signature || submissionInFlight(expected)) return;
+        if (!window.confirm("Only continue if you have checked wallet history and confirmed no transaction was submitted. This cannot cancel an on-chain transaction. Clear this local review marker?")) return;
+        if (!current() || submissionInFlight(expected) || pendingSubmission(expected)?.at !== previous.at || pendingSubmission(expected)?.signature !== null) return;
+        acknowledgePendingSubmission(expected);
+      }
+      setProfileChecked(null);
+      setProfileRetry(v=>v+1);
+      notify.success(status === "confirmed" ? "Transaction confirmed. Checking your profile." : "Checking your current profile before retrying.");
+    } catch { if(current())notify.error("Could not check transaction status. Please retry."); }
+    finally { if(current())setRecoveryBusy(false); release(); }
   }
 
   // where to place the dropdown (fixed, relative to viewport)
-  const [menuPos, setMenuPos] = useState<MenuPos>({ top: 0, left: 0, maxHeight: 480 });
-
-  const DROPDOWN_MIN_WIDTH = 302;
-  const DROPDOWN_GAP = 10;
-
-  const computeMenuPos = () => {
-    const btn = btnRef.current;
-    if (!btn) return;
-
-    const r = btn.getBoundingClientRect();
-    const viewportW = window.innerWidth || 0;
-    const viewportH = window.innerHeight || 0;
-    const pad = 8;
-
-    const desiredWidth = Math.min(DROPDOWN_MIN_WIDTH, viewportW - pad * 2);
-
-    // right-align dropdown to button, but clamp to viewport
-    let left = Math.round(r.right - desiredWidth);
-    left = Math.max(pad, Math.min(left, viewportW - desiredWidth - pad));
-
-    // Anchor below the nav control whenever possible. On narrow phones,
-    // limit the menu to available viewport space rather than letting it
-    // extend below the screen (or flipping to an off-screen position).
-    const belowTop = Math.round(r.bottom + DROPDOWN_GAP);
-    const belowSpace = Math.max(0, viewportH - belowTop - pad);
-    const aboveSpace = Math.max(0, r.top - DROPDOWN_GAP - pad);
-    const placeAbove = belowSpace < 180 && aboveSpace > belowSpace;
-    const top = placeAbove ? pad : Math.max(pad, belowTop);
-    const maxHeight = Math.max(
-      80,
-      Math.floor(placeAbove ? aboveSpace : viewportH - top - pad)
-    );
-
-    setMenuPos({ top, left, maxHeight });
-  };
-
-  // compute position when opening + keep it synced on scroll/resize
+  const [menuPos, setMenuPos] = useState<MenuPos>({ top: 0, left: 0, maxHeight: 480, width: 302 });
+  const menuVisible = open && !!profileChecked && !setupOpen && !statsAccountId;
   useLayoutEffect(() => {
-    if (!open) return;
-
-    computeMenuPos();
-
-    const onScroll = () => computeMenuPos();
-    const onResize = () => computeMenuPos();
-
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    window.visualViewport?.addEventListener("resize", onResize);
-
-    return () => {
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-      window.visualViewport?.removeEventListener("resize", onResize);
+    if (!menuVisible) return;
+    let frame = 0;
+    const compute = () => {
+      const btn = btnRef.current;
+      if (!btn) return;
+      const v = window.visualViewport;
+      setMenuPos(menuPosition(btn.getBoundingClientRect(), {top:v?.offsetTop ?? 0,left:v?.offsetLeft ?? 0,width:v?.width ?? window.innerWidth,height:v?.height ?? window.innerHeight},menuRef.current?.scrollHeight || 500));
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, isMobile]);
+    const schedule = () => { if(!frame)frame=requestAnimationFrame(()=>{frame=0;compute();}); };
+    compute();
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({preventScroll:true});
+    window.addEventListener("scroll", schedule, true);
+    window.addEventListener("resize", schedule);
+    window.visualViewport?.addEventListener("resize", schedule);
+    window.visualViewport?.addEventListener("scroll", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("scroll", schedule);
+    };
+  }, [menuVisible]);
 
   // close dropdown on outside click / ESC
   useEffect(() => {
@@ -1854,7 +888,13 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
 
     const onKey = (e: KeyboardEvent) => {
       if (!open) return;
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") { setOpen(false); btnRef.current?.focus(); return; }
+      if (!menuRef.current?.contains(document.activeElement) || !["ArrowUp","ArrowDown","Home","End"].includes(e.key)) return;
+      const items = Array.from(menuRef.current.querySelectorAll<HTMLElement>('button:not(:disabled),a[href]'));
+      if (!items.length) return;
+      e.preventDefault();
+      const at = items.indexOf(document.activeElement as HTMLElement);
+      items[e.key==="Home"?0:e.key==="End"?items.length-1:e.key==="ArrowDown"?(at+1)%items.length:(at+items.length-1)%items.length].focus();
     };
 
     document.addEventListener("mousedown", onDown as any);
@@ -1913,7 +953,7 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
     position: "fixed",
     top: menuPos.top,
     left: menuPos.left,
-    width: DROPDOWN_MIN_WIDTH,
+    width: menuPos.width,
     maxWidth: "calc(100vw - 16px)",
     maxHeight: menuPos.maxHeight,
     overflowY: "auto",
@@ -1946,14 +986,7 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
     alignItems: "center",
     gap: 12,
     cursor: "pointer",
-    transition: "background 160ms ease, border-color 160ms ease, color 160ms ease, transform 160ms ease",
     textAlign: "left",
-  };
-
-  const dropdownItemHover: React.CSSProperties = {
-    background: "linear-gradient(90deg,rgba(107,79,236,.22),rgba(60,142,239,.09))",
-    border: "1px solid rgba(151,132,255,.25)",
-    color: "#ffffff",
   };
 
   const weeklyLbDropdownBannerStyle: React.CSSProperties = {
@@ -1981,13 +1014,6 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
     flex: "0 0 auto",
     textDecoration: "none",
     transition: "transform 120ms ease, box-shadow 120ms ease, filter 120ms ease",
-  };
-
-  const dividerStyle: React.CSSProperties = {
-    height: 1,
-    background: JP.border,
-    margin: "6px 6px",
-    opacity: 0.9,
   };
 
   const verifyMiniBtn: React.CSSProperties = {
@@ -2021,15 +1047,43 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
     </span>
   );
 
+  function openMyStats() {
+    if (!signedAccountId || !auth.verified || setupOpen || profileChecked !== signedAccountId) return;
+    setOpen(false);
+    setStatsAccountId(signedAccountId);
+  }
+
+  function closeMyStats() {
+    playNavigationClick();
+    setStatsAccountId(null);
+    btnRef.current?.focus();
+  }
+
+  const setupDialogRef = useRef<HTMLDivElement>(null);
+  const walletDialogRef = useRef<HTMLElement>(null);
+  const loginDialogRef = useRef<HTMLElement>(null);
+  const notificationDialogRef = useRef<HTMLElement>(null);
+  const loginGateOpen = !!signedAccountId && mounted && (!auth.verified || profileChecked !== signedAccountId) && !setupOpen;
+  useDialogFocus(setupOpen && mounted, setupDialogRef);
+  useDialogFocus(walletPickerOpen && mounted && !signedAccountId, walletDialogRef);
+  useDialogFocus(notificationOpen && mounted, notificationDialogRef);
+  useDialogFocus(loginGateOpen, loginDialogRef);
+
   const dropdownNode =
-    open && mounted && !setupOpen && !verifyOpen
+    menuVisible && mounted
       ? createPortal(
-          <div ref={menuRef} style={dropdownStyle} role="menu" aria-label="Account menu">
+          <div className="dripz-account-menu" data-dripz-weather-region="panel" onClickCapture={navigationClickCapture} ref={menuRef} style={dropdownStyle} role="menu" aria-label="Account menu">
+          <SeasonalBackdrop mode="panel" />
             <div style={{ padding: "13px 12px 15px", borderRadius: 15, background: "radial-gradient(ellipse at 0% 0%,rgba(112,84,247,.26),transparent 80%),linear-gradient(125deg,rgba(43,47,94,.66),rgba(28,33,67,.42))", border: "1px solid rgba(167,151,255,.15)", marginBottom: 12 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
-                <div style={{ width: 47, height: 47, borderRadius: 14, padding: 2, flexShrink: 0, background: "linear-gradient(135deg,#a98aff,#44d7ff)", boxShadow: "0 5px 20px rgba(105,92,239,.25)" }}>
-                  <img src={pfpUrl || FALLBACK_AVATAR} alt="Account avatar" draggable={false} style={{ width: "100%", height: "100%", borderRadius: 12, objectFit: "cover", background: "#151830" }} onError={(e) => { (e.currentTarget as HTMLImageElement).src = FALLBACK_AVATAR; }} />
-                </div>
+                <button type="button" data-dripz-weather-surface="account-header" className="dripz-account-glass dripz-account-glass--avatar" role="menuitem" aria-label="View my player statistics" aria-haspopup="dialog"
+                  onClick={openMyStats}
+                  style={{ position: "relative", width: 47, height: 47, boxSizing: "border-box", borderRadius: 14, padding: 2, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", overflow: "visible", border: "1px solid rgba(148,163,184,0.22)", background: "rgba(255,255,255,0.03)", boxShadow: `0 0 0 3px rgba(${levelRgb},0.22), 0 14px 26px rgba(0,0,0,0.35)`, cursor: "pointer" }}>
+                  {navLevel !== undefined && (
+                    <span style={{ position: "absolute", right: -7, top: -9, height: 16, padding: "0 5px", borderRadius: 999, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 9, fontWeight: 950, lineHeight: "16px", whiteSpace: "nowrap", zIndex: 10, pointerEvents: "none", boxShadow: "0 12px 22px rgba(0,0,0,0.22)", backdropFilter: "blur(8px)", WebkitBackdropFilter: "blur(8px)", color: levelColor, backgroundColor: `rgba(${levelRgb},0.14)`, border: `1px solid rgba(${levelRgb},0.32)` }}>Lvl {navLevel}</span>
+                  )}
+                  <img key={pfpUrl} src={pfpUrl || FALLBACK_AVATAR} alt="" draggable={false} referrerPolicy="no-referrer" style={{ width: "100%", height: "100%", display: "block", borderRadius: 12, objectFit: "cover", background: "rgba(0,0,0,0.22)" }} onError={(e) => { if (e.currentTarget.getAttribute("src") !== FALLBACK_AVATAR) e.currentTarget.src = FALLBACK_AVATAR; }} />
+                </button>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ color: "#fff", fontSize: 13, fontWeight: 850, letterSpacing: ".01em" }}>{navUsername || "My account"}</div>
                   <div title={signedAccountId || ""} style={{ color: "#a9b5d8", fontSize: 11, marginTop: 4, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{signedAccountId}</div>
@@ -2037,80 +1091,43 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                 <span title="Connected" style={{ width: 9, height: 9, borderRadius: "50%", background: "#54e4b1", boxShadow: "0 0 12px rgba(84,228,177,.6)" }} />
               </div>
               <div style={{ marginTop: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontSize: 10, color: "#8e9bc4", fontWeight: 750, letterSpacing: ".1em", textTransform: "uppercase" }}>NEAR Protocol</span>
+                <span style={{ fontSize: 10, color: "#8e9bc4", fontWeight: 750, letterSpacing: ".1em", textTransform: "uppercase" }}>{"Solana Mainnet"}</span>
                 <span style={{ fontSize: 10, color: "#91f0cc", border: "1px solid rgba(82,221,170,.19)", borderRadius: 99, background: "rgba(56,182,137,.10)", padding: "4px 8px", fontWeight: 750 }}>● Connected</span>
               </div>
             </div>
 
             <div style={{ padding: "1px 9px 7px", color: "#8994bc", fontSize: 10, fontWeight: 850, letterSpacing: ".14em", textTransform: "uppercase" }}></div>
             {([
-              { to: "/profile", key: "profile", label: "Profile", glyph: "◉", iconNames: ["explore-profile", "profile-icon"], desc: "" },
-              { to: "/transactions", key: "tx", label: "Transactions", glyph: "⇄", iconNames: ["explore-transactions", "transactions-icon"], desc: "" },
-              { to: "/leaderboard", key: "lb", label: "Leaderboard", glyph: "✦", iconNames: ["explore-leaderboard", "leaderboard-icon"], desc: "" },
-              { to: "/dripztkn", key: "dripz", label: "$DRIPZ", glyph: "◆", iconNames: ["explore-dripz", "dripz-token-icon"], desc: "" },
+              { to: "/profile", key: "profile", label: "Profile", desc: "" },
+              { to: "/transactions", key: "tx", label: "Transactions", desc: "" },
+              { to: "/leaderboard", key: "lb", label: "Leaderboard", desc: "" },
+              { to: "/dripztkn", key: "dripz", label: "$DRIPZ", desc: "" },
+              { to: "/dailycase", key: "daily", label: "Daily Case", desc: "" },
             ] as const).map((item) => (
-              <Link key={item.key} to={item.to} style={{ ...dropdownItemStyle, ...(hoverKey === item.key ? dropdownItemHover : {}) }} onMouseEnter={() => setHoverKey(item.key)} onMouseLeave={() => setHoverKey("")} onClick={() => setOpen(false)} role="menuitem">
-                <span aria-hidden="true" style={{ width: 36, height: 36, flexShrink: 0, borderRadius: 11, display: "grid", placeItems: "center", color: "#c0adff", fontSize: 18, background: "rgba(118,95,211,.12)", border: "1px solid rgba(133,110,218,.16)", overflow: "hidden" }}>
-                  {walletArtwork([...item.iconNames]) ? (
-                    <img src={walletArtwork([...item.iconNames])} alt="" draggable={false} style={{ width: 25, height: 25, objectFit: "contain", display: "block" }} />
-                  ) : item.glyph}
+              <Link key={item.key} to={item.to} className="dripz-account-glass dripz-account-glass--row" style={dropdownItemStyle} onClick={() => setOpen(false)} role="menuitem">
+                <span className="dripz-account-glass-icon" aria-hidden="true" style={{ width: 36, height: 36, flexShrink: 0, borderRadius: 11, display: "grid", placeItems: "center", color: "#c0adff", fontSize: 18, background: "rgba(118,95,211,.12)", border: "1px solid rgba(133,110,218,.16)", overflow: "hidden" }}>
+                  <DripzNavIcon name={item.key} size={30} />
                 </span>
                 <span style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}><span>{item.label}</span><span style={{ fontSize: 10, color: "#8e9cbe", fontWeight: 500 }}>{item.desc}</span></span>
-                <span aria-hidden="true" style={{ color: "#7786b5", fontSize: 17 }}>›</span>
+                <span className="dripz-account-glass-chevron" aria-hidden="true" style={{ color: "#7786b5", fontSize: 17 }}>›</span>
               </Link>
             ))}
 
-            <button
-              type="button"
-              role="menuitem"
-              style={{
-                ...dropdownItemStyle,
-                ...(hoverKey === "swap" ? dropdownItemHover : {}),
-              }}
-              onMouseEnter={() => setHoverKey("swap")}
-              onMouseLeave={() => setHoverKey("")}
-              onClick={() => {
-                setOpen(false);
-                setSwapOpen(true);
-              }}
-              aria-label="Open Swap"
-            >
-              <span
-                aria-hidden="true"
-                style={{
-                  width: 36,
-                  height: 36,
-                  flexShrink: 0,
-                  borderRadius: 11,
-                  display: "grid",
-                  placeItems: "center",
-                  color: "#9df4c3",
-                  fontSize: 19,
-                  background: "rgba(34,197,94,.11)",
-                  border: "1px solid rgba(52,211,153,.22)",
-                }}
-              >
-                ⇄
-              </span>
-              <span style={{ flex: 1, fontWeight: 750 }}>Swap</span>
-              <span aria-hidden="true" style={{ color: "#7786b5", fontSize: 17 }}>›</span>
-            </button>
-
             {isMobile ? (
-              <Link to="/weeklylb" style={{ ...weeklyLbDropdownBannerStyle, margin: "10px 0 5px" }} onClick={() => setOpen(false)} role="menuitem" aria-label="Open Weekly Leaderboard" title="Weekly Leaderboard">
+              <Link to="/weeklylb" data-dripz-weather-surface="weekly-link" className="dripz-account-glass dripz-account-glass--banner" style={{ ...weeklyLbDropdownBannerStyle, margin: "10px 0 5px" }} onClick={() => setOpen(false)} role="menuitem" aria-label="Open Weekly Leaderboard" title="Weekly Leaderboard">
                 <img src={WEEKLY_LB_BANNER_SRC} alt="Weekly Leaderboard" draggable={false} style={{ width: "100%", height: 58, objectFit: "cover", objectPosition: "center", display: "block" }} onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} />
               </Link>
             ) : null}
 
             <div style={{ height: 1, background: "linear-gradient(90deg,transparent,rgba(164,152,241,.19),transparent)", margin: "11px 5px" }} />
             <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-              <button type="button" style={{ ...dropdownItemStyle, flex: 1, color: "#ffabb3", background: hoverKey === "logout" ? "rgba(232,75,99,.12)" : "rgba(232,75,99,.045)", border: "1px solid rgba(242,110,129,.13)", justifyContent: "center", fontWeight: 750 }} onMouseEnter={() => setHoverKey("logout")} onMouseLeave={() => setHoverKey("")} onClick={handleLogout} role="menuitem"><span aria-hidden="true" style={{ fontSize: 18 }}>⎋</span> Disconnect</button>
-              <button type="button" style={{ ...verifyMiniBtn, width: 48, height: "auto", minHeight: 46, position: "relative", background: notificationOpen ? "rgba(115,92,237,.24)" : "rgba(103,65,255,.09)" }} onClick={() => { setOpen(false); setNotificationOpen(true); }} title="Notifications" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ""}`}>
-                <img src={walletArtwork(["notification", "notifications", "bell", "notify"]) || FALLBACK_AVATAR} alt="" aria-hidden="true" style={{ width: 23, height: 23, objectFit: "contain" }} />
+              <button type="button" className="dripz-account-glass dripz-account-glass--danger" style={{ ...dropdownItemStyle, flex: 1, color: "#ffabb3", background: "rgba(232,75,99,.045)", border: "1px solid rgba(242,110,129,.13)", justifyContent: "center", fontWeight: 750 }} onClick={handleLogout} role="menuitem"><span aria-hidden="true" style={{ fontSize: 18 }}>⎋</span> Disconnect</button>
+              <button type="button" className="dripz-account-glass dripz-account-glass--mini" style={{ ...verifyMiniBtn, width: 48, height: "auto", minHeight: 46, position: "relative", background: notificationOpen ? "rgba(115,92,237,.24)" : "rgba(103,65,255,.09)" }} onClick={() => { setOpen(false); inbox.setPage(0); setNotificationOpen(true); }} title="Notifications" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ""}`}>
+                <DripzNavIcon name="bell" size={30} />
                 {unreadCount > 0 && <span style={{ position: "absolute", top: -9, right: -7, minWidth: 19, height: 19, boxSizing: "border-box", padding: "0 5px", borderRadius: 999, display: "grid", placeItems: "center", fontSize: 11, fontWeight: 900, color: "#fff", background: "#e4344c", border: "2px solid #18172d", boxShadow: "0 3px 12px rgba(0,0,0,.4)" }}>{unreadCount > 99 ? "99+" : unreadCount}</span>}
               </button>
-              <button type="button" style={{ ...verifyMiniBtn, width: 48, height: "auto", minHeight: 46, background: hoverKey === "verify" ? "rgba(115,92,237,.22)" : "rgba(103,65,255,.09)" }} onMouseEnter={() => setHoverKey("verify")} onMouseLeave={() => setHoverKey("")} onClick={() => { setOpen(false); setVerifyError(""); setVerifyInput(""); setVerifyMode("coinflip"); setVerifyResult(null); setVerifyOpen(true); }} title="Verify games" aria-label="Verify games">
-                <img src={VERIFY_ICON_SRC || FALLBACK_AVATAR} alt="" draggable={false} style={{ width: 25, height: 25, borderRadius: 8, objectFit: "contain", display: "block" }} onError={(e) => { (e.currentTarget as HTMLImageElement).src = FALLBACK_AVATAR; }} />
+              <button type="button" className="dripz-account-glass dripz-account-glass--mini" style={{ ...verifyMiniBtn, width: 48, height: "auto", minHeight: 46, background: "rgba(103,65,255,.09)" }} onClick={() => { setOpen(false); navigate("/fairness?tab=verify"); }} title="Verify stored game outcome" aria-label="Verify stored game outcome">
+                <DripzNavIcon name="verify" size={30} />
               </button>
             </div>
           </div>,
@@ -2126,389 +1143,44 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
   }, [notificationOpen]);
 
   const notificationNode = notificationOpen && mounted ? createPortal(
-    <div onMouseDown={() => setNotificationOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 2147483000, background: "rgba(1,3,13,.73)", display: "flex", justifyContent: "center", alignItems: "center", padding: 14, boxSizing: "border-box" }}>
-      <section onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Notifications" style={{ width: "min(440px,100%)", maxHeight: "min(650px,88dvh)", overflow: "hidden", display: "flex", flexDirection: "column", borderRadius: 20, background: "#131321", border: "1px solid rgba(159,141,244,.30)", boxShadow: "0 24px 90px rgba(0,0,0,.75)", color: "#fff" }}>
+    <div onClickCapture={navigationClickCapture} onMouseDown={() => setNotificationOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 2147483000, background: "rgba(1,3,13,.73)", display: "flex", justifyContent: "center", alignItems: "center", padding: 14, boxSizing: "border-box" }}>
+      <section onMouseDown={(e) => e.stopPropagation()} ref={notificationDialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Notifications" style={{ width: "min(440px,100%)", maxHeight: "min(650px,88dvh)", overflow: "hidden", display: "flex", flexDirection: "column", borderRadius: 20, background: "#131321", border: "1px solid rgba(159,141,244,.30)", boxShadow: "0 24px 90px rgba(0,0,0,.75)", color: "#fff" }}>
         <header style={{ display: "flex", alignItems: "center", gap: 10, padding: "18px 19px", borderBottom: "1px solid rgba(156,140,224,.17)" }}>
-          <img src={walletArtwork(["notification", "notifications", "bell", "notify"]) || FALLBACK_AVATAR} alt="" aria-hidden="true" style={{ width: 19, height: 19, objectFit: "contain" }} />
           <strong style={{ fontSize: 16, flex: 1 }}>Notifications</strong>
           {unreadCount > 0 && <span style={{ borderRadius: 99, background: "#c92741", color: "white", padding: "3px 9px", fontWeight: 900, fontSize: 11 }}>{unreadCount} new</span>}
           <button aria-label="Close notifications" onClick={() => setNotificationOpen(false)} style={{ width: 30, height: 30, borderRadius: 9, border: "1px solid rgba(180,166,255,.2)", background: "rgba(255,255,255,.04)", color: "white", cursor: "pointer" }}>✕</button>
         </header>
         <div style={{ overflowY: "auto", minHeight: 0, padding: 13, display: "grid", alignContent: "start", gap: 10 }}>
-          {notifications.length === 0 && <p style={{ color: "#a6a4bf", padding: 14, margin: 0 }}>No notifications yet.</p>}
+          {inbox.error && <div role="alert" style={{ color: "#ffabb3", padding: 10, overflowWrap: "anywhere", fontSize: 12 }}>{inbox.error} <button type="button" disabled={!!notificationBusy} onClick={() => void inbox.refresh()} style={{ color: "#ded7ff", background: "rgba(114,85,244,.22)", border: "1px solid rgba(180,161,255,.35)", borderRadius: 8, padding: "5px 9px", cursor: "pointer" }}>Retry</button></div>}
+          {!auth.verified && <p style={{ color: "#a6a4bf", padding: 14, margin: 0 }}>Sign in to view notifications.</p>}
+          {auth.verified && notifications.length === 0 && !inbox.error && <p style={{ color: "#a6a4bf", padding: 14, margin: 0 }}>{inbox.loading ? "Loading notifications…" : "No notifications yet."}</p>}
           {notifications.map((item) => <article key={item.id} style={{ position: "relative", display: "grid", gridTemplateColumns: "44px minmax(0,1fr)", gap: 12, background: item.read ? "rgba(255,255,255,.025)" : "rgba(112,85,234,.14)", border: `1px solid ${item.read ? "rgba(172,157,241,.10)" : "rgba(172,157,241,.31)"}`, borderRadius: 15, padding: 13 }}>
-            <span style={{ width: 44, height: 44, borderRadius: 12, display: "grid", placeItems: "center", background: "rgba(105,76,233,.16)", overflow: "hidden" }}>
-              <img src={item.image_url || FALLBACK_AVATAR} alt="" style={{ width: 35, height: 35, objectFit: "contain" }} onError={(e) => { e.currentTarget.src = FALLBACK_AVATAR; }} />
-            </span>
+            <NotificationArtwork title={item.title} imageUrl={item.image_url} />
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 7 }}><strong style={{ fontSize: 13 }}>{item.title}</strong>{!item.read && <i title="Unread" style={{ width: 7, height: 7, background: "#ec4058", borderRadius: "50%", flexShrink: 0 }} />}</div>
-              <p style={{ fontSize: 12, lineHeight: 1.55, color: "#c5c2d7", margin: "7px 0 0", overflowWrap: "anywhere" }}>{item.body}</p>
-              {!item.read && <button type="button" disabled={notificationBusy === item.id} onClick={() => markNotificationRead(item.id)} style={{ marginTop: 12, padding: "7px 12px", borderRadius: 99, color: "#ded7ff", background: "rgba(114,85,244,.22)", border: "1px solid rgba(180,161,255,.35)", fontSize: 11, fontWeight: 800, cursor: "pointer" }}>Mark as read</button>}
+              <p style={{ fontSize: 12, lineHeight: 1.55, color: "#c5c2d7", margin: "7px 0 0", overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{item.body}</p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12, alignItems: "center" }}>
+                {!item.read && <button type="button" disabled={!!notificationBusy} onClick={() => markNotificationRead(item.id)} style={{ padding: "7px 12px", borderRadius: 99, color: "#ded7ff", background: "rgba(114,85,244,.22)", border: "1px solid rgba(180,161,255,.35)", fontSize: 11, fontWeight: 800, cursor: notificationBusy ? "wait" : "pointer" }}>Mark as read</button>}
+                <button type="button" disabled={!!notificationBusy} onClick={() => deleteNotification(item.id)} aria-label={`Delete ${item.title} for me`} style={{ padding: "7px 12px", borderRadius: 99, color: "#ffabb3", background: "rgba(232,75,99,.07)", border: "1px solid rgba(242,110,129,.25)", fontSize: 11, fontWeight: 800, cursor: notificationBusy ? "wait" : "pointer" }}>Delete</button>
+                {notificationBusy === item.id && <span role="status" style={{ fontSize: 11, color: "#a6a4bf" }}>Saving…</span>}
+              </div>
             </div>
           </article>)}
+          {inbox.totalCount > NOTIFICATION_PAGE_SIZE && <div style={{ display: "flex", gap: 10, alignItems: "center", justifyContent: "center", padding: 8, fontSize: 12 }}>
+            <button type="button" disabled={inbox.page === 0 || !!notificationBusy || inbox.loading} onClick={() => inbox.setPage(inbox.page - 1)} style={{ color: "#ded7ff", background: "#27223d", border: 0, borderRadius: 8, padding: "7px 10px" }}>Previous</button>
+            <span>{inbox.page + 1} / {Math.max(1, Math.ceil(inbox.totalCount / NOTIFICATION_PAGE_SIZE))}</span>
+            <button type="button" disabled={(inbox.page + 1) * NOTIFICATION_PAGE_SIZE >= inbox.totalCount || !!notificationBusy || inbox.loading} onClick={() => inbox.setPage(inbox.page + 1)} style={{ color: "#ded7ff", background: "#27223d", border: 0, borderRadius: 8, padding: "7px 10px" }}>Next</button>
+          </div>}
         </div>
       </section>
     </div>, document.body
   ) : null;
 
-  // ✅ Verify modal portal (better scaling + scroll)
-  const verifyNode =
-    verifyOpen && mounted
-      ? createPortal(
-          <div
-            style={{
-              position: "fixed",
-              inset: 0,
-              zIndex: 9999998,
-              background: "rgba(0,0,0,0.66)",
-              backdropFilter: "blur(10px)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: isMobile ? 10 : 14,
-              paddingBottom: `calc(${isMobile ? 10 : 14}px + env(safe-area-inset-bottom))`,
-              boxSizing: "border-box",
-            }}
-            onMouseDown={() => setVerifyOpen(false)}
-            aria-hidden="true"
-          >
-            <div
-              onMouseDown={(e) => e.stopPropagation()}
-              style={{
-                width: isMobile ? "min(560px, 94vw)" : "min(720px, 92vw)",
-                maxHeight: "calc(100vh - 24px)",
-                borderRadius: 18,
-                border: `1px solid ${JP.border}`,
-                background: JP.bg,
-                boxShadow: "0 30px 80px rgba(0,0,0,0.70)",
-                overflow: "hidden",
-                display: "flex",
-                flexDirection: "column",
-              }}
-              role="dialog"
-              aria-modal="true"
-              aria-label="Verify"
-            >
-              <div
-                style={{
-                  padding: isMobile ? 12 : 14,
-                  borderBottom: `1px solid ${JP.border}`,
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  background:
-                    "radial-gradient(700px 220px at 25% 0%, rgba(103,65,255,.22), transparent 55%), linear-gradient(180deg, rgba(255,255,255,0.04), rgba(255,255,255,0.00))",
-                  flex: "0 0 auto",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <div
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder}`,
-                      background: "rgba(103,65,255,0.06)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <img
-                      src={VERIFY_ICON_SRC || FALLBACK_AVATAR}
-                      alt="Verify"
-                      draggable={false}
-                      style={{ width: 22, height: 22, objectFit: "contain", display: "block" }}
-                      onError={(e) => {
-                        (e.currentTarget as HTMLImageElement).src = FALLBACK_AVATAR;
-                      }}
-                    />
-                  </div>
-
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 950, fontSize: 14, color: JP.text }}>Verify</div>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setVerifyOpen(false)}
-                  style={{
-                    width: 34,
-                    height: 34,
-                    borderRadius: 12,
-                    border: "1px solid rgba(148,163,184,0.18)",
-                    background: "rgba(255,255,255,0.04)",
-                    color: "#cbd5e1",
-                    fontSize: 16,
-                    cursor: "pointer",
-                    flex: "0 0 auto",
-                  }}
-                  title="Close"
-                >
-                  ✕
-                </button>
-              </div>
-
-              <div
-                style={{
-                  padding: isMobile ? 12 : 14,
-                  overflowY: "auto",
-                  WebkitOverflowScrolling: "touch",
-                  flex: "1 1 auto",
-                }}
-              >
-                {verifyError ? (
-                  <div
-                    style={{
-                      borderRadius: 14,
-                      border: "1px solid rgba(248,113,113,0.25)",
-                      background: "rgba(248,113,113,0.08)",
-                      color: "#fecaca",
-                      padding: "10px 12px",
-                      fontWeight: 900,
-                      fontSize: 13,
-                      marginBottom: 12,
-                    }}
-                  >
-                    {verifyError}
-                  </div>
-                ) : null}
-
-                <div style={{ display: "flex", gap: 10, marginBottom: 12, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    onClick={() => setVerifyMode("coinflip")}
-                    style={{
-                      height: 38,
-                      flex: "1 1 0",
-                      minWidth: isMobile ? "48%" : undefined,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder}`,
-                      background: verifyMode === "coinflip" ? "rgba(103,65,255,0.22)" : "rgba(103,65,255,0.06)",
-                      color: "#fff",
-                      fontWeight: 950,
-                      cursor: "pointer",
-                    }}
-                  >
-                    CoinFlip
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setVerifyMode("jackpot")}
-                    style={{
-                      height: 38,
-                      flex: "1 1 0",
-                      minWidth: isMobile ? "48%" : undefined,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder}`,
-                      background: verifyMode === "jackpot" ? "rgba(103,65,255,0.22)" : "rgba(103,65,255,0.06)",
-                      color: "#fff",
-                      fontWeight: 950,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Jackpot
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setVerifyMode("spin")}
-                    style={{
-                      height: 38,
-                      flex: "1 1 0",
-                      minWidth: isMobile ? "48%" : undefined,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder}`,
-                      background: verifyMode === "spin" ? "rgba(103,65,255,0.22)" : "rgba(103,65,255,0.06)",
-                      color: "#fff",
-                      fontWeight: 950,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Case
-                  </button>
-
-                </div>
-
-                <div style={{ fontSize: 12, fontWeight: 900, color: JP.accentText, opacity: 0.82, marginBottom: 6 }}>
-                  {verifyInputLabel}
-                </div>
-
-                <input
-                  value={verifyInput}
-                  onChange={(e) => setVerifyInput(e.target.value)}
-                  placeholder={verifyInputPlaceholder}
-                  style={{
-                    width: "100%",
-                    height: 42,
-                    borderRadius: 14,
-                    border: `1px solid ${JP.softBorder}`,
-                    background: "rgba(103, 65, 255, 0.06)",
-                    color: "#fff",
-                    padding: "0 12px",
-                    outline: "none",
-                    fontSize: 16,
-                    fontWeight: 900,
-                    boxSizing: "border-box",
-                  }}
-                />
-
-                <div
-                  style={{
-                    display: "flex",
-                    gap: 10,
-                    marginTop: 12,
-                    alignItems: "center",
-                    justifyContent: "flex-end",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setVerifyInput("");
-                      setVerifyError("");
-                      setVerifyResult(null);
-                    }}
-                    style={{
-                      height: 38,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder}`,
-                      background: "rgba(103,65,255,0.06)",
-                      color: "#fff",
-                      fontWeight: 950,
-                      padding: "0 12px",
-                      cursor: "pointer",
-                      opacity: verifyBusy ? 0.7 : 1,
-                      minWidth: isMobile ? "48%" : undefined,
-                    }}
-                    disabled={verifyBusy}
-                  >
-                    Clear
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={runVerify}
-                    style={{
-                      height: 38,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder2}`,
-                      background: "rgba(103, 65, 255, 0.52)",
-                      color: "#fff",
-                      fontWeight: 950,
-                      padding: "0 12px",
-                      cursor: verifyBusy ? "not-allowed" : "pointer",
-                      opacity: verifyBusy ? 0.75 : 1,
-                      boxShadow: "0 12px 22px rgba(0,0,0,0.24)",
-                      minWidth: isMobile ? "48%" : undefined,
-                    }}
-                    disabled={verifyBusy}
-                    title="Verify"
-                  >
-                    {verifyBusy ? "Verifying…" : "Verify"}
-                  </button>
-                </div>
-
-                {verifyResult ? (
-                  <div
-                    style={{
-                      marginTop: 12,
-                      borderRadius: 14,
-                      border: `1px solid ${JP.softBorder}`,
-                      background: "rgba(0,0,0,0.35)",
-                      padding: 12,
-                    }}
-                  >
-                    <div style={{ fontSize: 14, fontWeight: 1000, color: "#fff", marginBottom: 4 }}>
-                      {verifyResult.title}
-                    </div>
-
-                    {verifyResult.subtitle ? (
-                      <div
-                        style={{
-                          fontSize: 12,
-                          fontWeight: 900,
-                          color: JP.accentText,
-                          opacity: 0.85,
-                          marginBottom: 10,
-                          wordBreak: "break-word",
-                        }}
-                      >
-                        {verifyResult.subtitle}
-                      </div>
-                    ) : null}
-
-                    <div style={{ display: "grid", gap: 8 }}>
-                      {verifyResult.checks.map((c, idx) => (
-                        <div
-                          key={`${c.label}_${idx}`}
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            alignItems: "flex-start",
-                            borderRadius: 12,
-                            border: "1px solid rgba(149,122,255,0.16)",
-                            background: "rgba(103,65,255,0.05)",
-                            padding: "8px 10px",
-                          }}
-                        >
-                          <div
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 950,
-                              color: "rgba(207,200,255,0.82)",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {c.label}
-                          </div>
-
-                          <div
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 900,
-                              color: "#fff",
-                              opacity: 0.95,
-                              textAlign: "right",
-                              wordBreak: "break-word",
-                              flex: 1,
-                              minWidth: 0,
-                            }}
-                          >
-                            <span
-                              style={{
-                                color: c.ok === undefined ? "#fff" : c.ok ? "#34d399" : "#fb7185",
-                                marginRight: 8,
-                                fontWeight: 1000,
-                              }}
-                            >
-                              {c.ok === undefined ? "•" : c.ok ? "✓" : "✕"}
-                            </span>
-                            {c.value}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          </div>,
-          document.body
-        )
-      : null;
-
   // ✅ Setup modal portal (forced for new users) — recolored to JP scheme
   const setupNode =
     setupOpen && mounted
       ? createPortal(
-          <div
+          <div onClickCapture={navigationClickCapture}
             style={{
               position: "fixed",
               inset: 0,
@@ -2528,10 +1200,13 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                 border: `1px solid ${JP.border}`,
                 background: JP.bg,
                 boxShadow: "0 30px 80px rgba(0,0,0,0.70)",
-                overflow: "hidden",
+                overflow: "auto",
+                maxHeight: "calc(100dvh - 28px)",
               }}
               role="dialog"
               aria-modal="true"
+              ref={setupDialogRef}
+              tabIndex={-1}
               aria-label="Set up your profile"
             >
               <div
@@ -2599,22 +1274,6 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
               </div>
 
               <div style={{ padding: 14 }}>
-                {setupError && (
-                  <div
-                    style={{
-                      borderRadius: 14,
-                      border: "1px solid rgba(248,113,113,0.25)",
-                      background: "rgba(248,113,113,0.08)",
-                      color: "#fecaca",
-                      padding: "10px 12px",
-                      fontWeight: 900,
-                      fontSize: 13,
-                      marginBottom: 12,
-                    }}
-                  >
-                    {setupError}
-                  </div>
-                )}
 
                 <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
                   <div style={{ width: 86, flexShrink: 0 }}>
@@ -2632,9 +1291,10 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                       <img
                         src={setupPfpPreview || setupPfpUrl || pfpUrl || FALLBACK_AVATAR}
                         alt="pfp preview"
+                        referrerPolicy="no-referrer"
                         style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                         onError={(e) => {
-                          (e.currentTarget as HTMLImageElement).src = FALLBACK_AVATAR;
+                          if (e.currentTarget.getAttribute("src") !== FALLBACK_AVATAR) e.currentTarget.src = FALLBACK_AVATAR;
                         }}
                       />
                     </div>
@@ -2647,8 +1307,10 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
 
                     <input
                       value={setupUsername}
-                      onChange={(e) => setSetupUsername(e.target.value.slice(0, 32))}
+                      onChange={(e) => setSetupUsername(e.target.value.slice(0, 24))}
                       placeholder="Choose a username"
+                      aria-label="Username"
+                      autoComplete="off"
                       style={{
                         width: "100%",
                         height: 42,
@@ -2666,6 +1328,10 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
 
                     <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
                       <label
+                        tabIndex={setupUploading || setupSaving ? -1 : 0}
+                        role="button"
+                        aria-disabled={setupUploading || setupSaving}
+                        onKeyDown={e => { if ((e.key === "Enter" || e.key === " ") && !setupUploading && !setupSaving) { e.preventDefault(); e.currentTarget.querySelector("input")?.click(); } }}
                         style={{
                           height: 38,
                           borderRadius: 14,
@@ -2689,14 +1355,14 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                           type="file"
                           accept="image/*"
                           hidden
-                          disabled={setupUploading || setupSaving}
-                          onChange={(e) => onSetupPfpFile(e.target.files?.[0] ?? null)}
+                          disabled={setupUploading || setupSaving || recoveryBusy}
+                          onChange={(e) => { const file=e.target.files?.[0]??null; e.target.value=""; void onSetupPfpFile(file); }}
                         />
                       </label>
 
                       <button
                         onClick={saveSetupProfile}
-                        disabled={setupSaving || setupUploading || setupLoading}
+                        disabled={setupSaving || setupUploading || setupLoading || recoveryBusy || submissionBusy || !!previousSubmission}
                         style={{
                           height: 38,
                           borderRadius: 14,
@@ -2717,8 +1383,14 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                       </button>
                     </div>
 
+                    {(previousSubmission || submissionBusy) && <div role="status" style={{ marginTop: 10, display: "grid", gap: 8, color: JP.accentText, fontSize: 12 }}>
+                      <span>{submissionBusy ? "Transaction in progress…" : "A previous transaction needs review."}</span>
+                      <button type="button" style={navBtnBase} disabled={recoveryBusy || submissionBusy} onClick={() => void recoverSetup()}>{recoveryBusy ? "Checking…" : "Check transaction status"}</button>
+                      {signedAccountId && <a href={`https://explorer.solana.com/address/${signedAccountId}`} target="_blank" rel="noopener noreferrer" style={{color:JP.accentText}}>Review wallet history</a>}
+                      {previousSubmission?.signature === null && <button type="button" style={navBtnBase} disabled={recoveryBusy || submissionBusy} onClick={() => void recoverSetup(true)}>Clear unconfirmed local marker</button>}
+                    </div>}
                     <div style={{ marginTop: 10, fontSize: 12, color: JP.accentText, opacity: 0.7, lineHeight: 1.35, fontWeight: 850 }}>
-                      Tip: username must be 2–32 chars.
+                      Username: 2–24 letters, numbers, underscores or hyphens. Saving requires a Solana transaction.
                     </div>
                   </div>
                 </div>
@@ -2729,107 +1401,72 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
         )
       : null;
 
-
-  const swapNode =
-    swapOpen && mounted
-      ? createPortal(
-          <Swap open={swapOpen} onClose={() => setSwapOpen(false)} />,
-          document.body
-        )
-      : null;
-
-  const loginNode = loginOpen && mounted
+  const walletPickerNode = walletPickerOpen && mounted && !signedAccountId
     ? createPortal(
-        <div
+        <div onClickCapture={navigationClickCapture}
           className="dripz-wallet-overlay"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) { walletAttemptRef.current += 1; setWalletBusy(null); setLoginOpen(false); }
+            if (event.target === event.currentTarget) { closeWalletPicker(); }
           }}
         >
           <section
             className="dripz-wallet-dialog"
+            ref={walletDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-labelledby="dripz-wallet-title"
           >
-            <div className="dripz-wallet-accent" aria-hidden="true" />
+            <div className="dripz-wallet-accent" style={{ pointerEvents: "none" }} aria-hidden="true" />
             <button
               type="button"
               className="dripz-wallet-close"
-              onClick={() => { walletAttemptRef.current += 1; setWalletBusy(null); setLoginOpen(false); }}
+              onClick={() => { closeWalletPicker(); }}
               aria-label="Close wallet connection"
               title="Close"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19" /></svg>
             </button>
 
-            <div className="dripz-wallet-hero">
+            <div className="dripz-wallet-hero" style={{ pointerEvents: "none" }}>
               <div className="dripz-wallet-orbit" aria-hidden="true">
                 <span className="dripz-wallet-orbit-ring" />
                 <span className="dripz-wallet-orbit-ring second" />
                 <span className="dripz-wallet-logo"><img src={FALLBACK_AVATAR} alt="" /></span>
               </div>
               <h2 id="dripz-wallet-title" className="dripz-wallet-visually-hidden">
-                {loginStep === "network" ? "Select a network" : loginStep === "near" ? "Select a NEAR wallet" : "Meteor Mobile sign in"}
+                {loginStep === "network" ? "Select a network" : "Select a Solana wallet"}
               </h2>
             </div>
 
 
             {loginStep === "network" ? (
-              <div className="dripz-wallet-options dripz-network-options">
-                <button type="button" className="dripz-wallet-option primary dripz-network-active" onClick={() => { setWalletError(""); setLoginStep("near"); }}>
-                  <span className="dripz-network-symbol near" aria-hidden="true"><WalletArt names={["near2", "near", "nearprotocol", "near-logo"]} fallback="N" /></span>
-                  <span className="dripz-wallet-option-text"><strong>NEAR Protocol</strong></span>
+              <div className="dripz-wallet-options dripz-network-options" style={{ position: "relative", zIndex: 2, pointerEvents: "auto" }}>
+                <button type="button" className="dripz-wallet-option primary dripz-network-active" style={{ pointerEvents: "auto", cursor: "pointer" }} onClick={() => { setLoginStep("solana"); }}>
+                  <span className="dripz-network-symbol solana" aria-hidden="true"><WalletArt names={["solana", "sol", "solana-logo"]} fallback="◎" /></span>
+                  <span className="dripz-wallet-option-text"><strong>Solana</strong></span>
                   <span className="dripz-wallet-arrow" aria-hidden="true">→</span>
                 </button>
-                <button type="button" className="dripz-wallet-option dripz-network-soon" aria-disabled="true" onClick={() => {}}>
-                  <span className="dripz-network-symbol solana" aria-hidden="true"><WalletArt names={["solana", "sol", "solana-logo"]} fallback="◎" /></span>
-                  <span className="dripz-wallet-option-text"><strong>Solana</strong><small>Coming soon</small></span>
-                  <span className="dripz-network-coming">SOON</span>
-                </button>
-                <button type="button" className="dripz-wallet-option dripz-network-soon" aria-disabled="true" onClick={() => {}}>
-                  <span className="dripz-network-symbol ethereum" aria-hidden="true"><WalletArt names={["ethereum", "eth", "ethereum-logo"]} fallback="◆" /></span>
-                  <span className="dripz-wallet-option-text"><strong>Ethereum</strong><small>Coming soon</small></span>
-                  <span className="dripz-network-coming">SOON</span>
-                </button>
-              </div>
-            ) : loginStep === "meteor-mobile" ? (
-              <div className="dripz-wallet-mobile-step">
-                <div className="dripz-wallet-step-icon" aria-hidden="true">📱</div>
-                <h3>Sign in with Meteor Mobile</h3>
-                <button className="dripz-wallet-continue" type="button" onClick={connectMeteorApp}>Continue<span aria-hidden="true">→</span></button>
-                <button className="dripz-wallet-back" type="button" onClick={() => setLoginStep("near")}>← Back to NEAR wallets</button>
               </div>
             ) : (
-              <div className="dripz-wallet-options">
-                <button type="button" className="dripz-wallet-option secondary" onClick={() => { walletAttemptRef.current += 1; setWalletBusy(null); setLoginStep("meteor-mobile"); }}>
-                  <span className="dripz-wallet-option-icon" aria-hidden="true"><WalletArt names={["meteorapp", "meteorwalletapp", "meteor-mobile", "meteor-mobile-app", "meteor", "meteorwallet"]} fallback="▣" /></span>
-                  <span className="dripz-wallet-option-text"><strong>Meteor Mobile</strong></span>
-                  <span className="dripz-wallet-arrow" aria-hidden="true">→</span>
-                </button>
-                <button type="button" className="dripz-wallet-option primary" disabled={!walletSelector} onClick={() => void connectDirectWallet("meteor-wallet")}>
-                  <span className="dripz-wallet-brand-icon meteor" aria-hidden="true"><WalletArt names={["meteor", "meteorwallet", "meteor-wallet", "meteor-logo"]} fallback="M" /></span>
-                  <span className="dripz-wallet-option-text"><strong>Meteor</strong></span>
-                  <span className="dripz-wallet-arrow" aria-hidden="true">{walletBusy === "meteor-wallet" ? "···" : "→"}</span>
-                </button>
-                <button type="button" className="dripz-wallet-option primary" disabled={!walletSelector} onClick={() => void connectDirectWallet("hot-wallet")}>
-                  <span className="dripz-wallet-brand-icon hot" aria-hidden="true"><WalletArt names={["hot", "hotwallet", "hot-wallet", "hot-logo"]} fallback="H" /></span>
-                  <span className="dripz-wallet-option-text"><strong>HOT</strong></span>
-                  <span className="dripz-wallet-arrow" aria-hidden="true">{walletBusy === "hot-wallet" ? "···" : "→"}</span>
-                </button>
-
-                {!walletSelector && <p className="dripz-wallet-message">Initializing wallet connection…</p>}
-                <button className="dripz-wallet-back" type="button" onClick={() => { walletAttemptRef.current += 1; setWalletBusy(null); setWalletError(""); setLoginStep("network"); }}>← Back to networks</button>
+              <div className="dripz-wallet-options" style={{ position: "relative", zIndex: 2, pointerEvents: "auto" }}>
+                {wallets.filter(w => ["Phantom", "Solflare"].includes(String(w.adapter.name))).map(w => {
+                  const name = String(w.adapter.name);
+                  const busy = connecting || !!pendingWalletName;
+                  return <button key={name} type="button" className="dripz-wallet-option primary" style={{ pointerEvents: "auto", cursor: busy ? "wait" : "pointer" }} disabled={busy} onClick={() => chooseWallet(name)}>
+                    <span className="dripz-wallet-brand-icon" aria-hidden="true"><img className="dripz-wallet-art-img" src={w.adapter.icon} alt="" /></span>
+                    <span className="dripz-wallet-option-text"><strong>{name}</strong>{w.readyState === WalletReadyState.NotDetected ? <small>Not detected</small> : null}</span>
+                    <span className="dripz-wallet-arrow" aria-hidden="true">{pendingWalletName === name ? "···" : "→"}</span>
+                  </button>;
+                })}
+                <div style={{ display: "flex", justifyContent: "center", gap: 8, marginTop: 10 }}>
+                  {(["mainnet-beta"] as const).map(n => <button key={n} type="button" disabled={connecting || !!pendingWalletName} onClick={() => setNetwork(n)} style={{ ...navBtnBase, background: n === network ? JP.accentBg : "transparent" }}>{"Mainnet"}</button>)}
+                </div>
+                <button className="dripz-wallet-back" type="button" disabled={connecting || !!pendingWalletName} onClick={() => { closeWalletPicker(); beginLoginFeedback(); showStandardWalletModal(true); }}>Use standard wallet selector</button>
+                <button className="dripz-wallet-back" type="button" disabled={connecting || !!pendingWalletName} onClick={() => { setLoginStep("network"); }}>← Back to networks</button>
               </div>
             )}
-            {walletError && <div role="alert" className="dripz-wallet-error">{walletError}</div>}
-
-<div
-  className={`dripz-wallet-footer ${
-    loginStep === "near" ? "wallet-step" : ""
-  }`}
->
-
+            <div className={`dripz-wallet-footer ${loginStep === "network" ? "network-step" : "wallet-step"}`}>
   {/* Responsible Gambling Notice */}
   <div className="dripz-responsible-notice">
     <span className="dripz-age-badge">18+</span>
@@ -2861,12 +1498,260 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
       )
     : null;
 
+  const loginGate = loginGateOpen
+    ? createPortal(
+      <div onClickCapture={navigationClickCapture} className="dripz-wallet-overlay" style={{ zIndex: 9999998 }}>
+        <section ref={loginDialogRef} tabIndex={-1} className="dripz-wallet-dialog" role="dialog" aria-modal="true" aria-labelledby="dripz-login-status-title">
+          <div className="dripz-wallet-accent" style={{ pointerEvents: "none" }} aria-hidden="true" />
+          <div style={{ position: "relative", zIndex: 2, padding: 20, textAlign: "center", color: "#fff" }}>
+            <img src={FALLBACK_AVATAR} alt="" style={{ width: 56, height: 56, borderRadius: 16, marginBottom: 12 }} />
+            <h2 id="dripz-login-status-title" style={{ fontSize: 20, fontWeight: 900 }}>Sign in to Dripz</h2>
+            <p style={{ fontSize: 13, color: JP.accentText, overflowWrap: "anywhere" }}>
+              {!auth.verified ? (auth.busy || !auth.ready ? "Checking your session or waiting for your wallet signature…" : "Sign a free message to verify your wallet and unlock chat.") : "Checking your on-chain profile…"}
+            </p>
+            {(auth.error || profileLoadError) && <p role="status" style={{ fontSize: 13, color: JP.accentText, overflowWrap: "anywhere" }}>{!auth.verified ? "Sign-in incomplete. Retry or disconnect." : profileLoadError}</p>}
+            <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", marginTop: 12 }}>
+              {!auth.verified && auth.ready && !auth.busy && <button type="button" style={navBtnPrimary} onClick={retryLogin}>Sign in / Retry</button>}
+              {auth.verified && !!profileLoadError && !setupLoading && <button type="button" style={navBtnPrimary} onClick={() => { if (!profileRetryPending.current) { profileRetryPending.current = true; setProfileRetry(v => v + 1); } }}>Retry profile</button>}
+              <button type="button" style={navBtnBase} onClick={() => void handleLogout()}>Disconnect</button>
+            </div>
+            <p style={{ fontSize: 11, opacity: .7, marginTop: 14 }}>No SOL is spent by signing in. New profiles require a separate on-chain transaction.</p>
+          </div>
+        </section>
+      </div>, document.body) : null;
+
   const showSocial = true;
 
   return (
     <>
       {/* ✅ tighter spacing + prettier pill + pull first game left a bit */}
       <style>{`
+        .dripz-account-menu :focus-visible, .dripz-wallet-dialog :focus-visible { outline: 2px solid #b2a2ff; outline-offset: 2px; }
+        /* Social icons: a soft silver backlight and a floating glass
+           reflection ring below the artwork. No top-down beam. */
+        .dripz-social-spotlights {
+          display: contents;
+          --social-halo-strength: .95;
+          --social-halo-speed: 300ms;
+        }
+        .dripz-social-spotlights > * {
+          overflow: visible !important;
+        }
+        .dripz-social-spotlights :is(a, button, [role="link"]) {
+          position: relative;
+          isolation: isolate;
+          overflow: visible !important;
+          --social-light-on: 0;
+          --social-light-scale: .84;
+        }
+        .dripz-social-spotlights :is(a, button, [role="link"])::before,
+        .dripz-social-spotlights :is(a, button, [role="link"])::after {
+          content: "";
+          position: absolute;
+          z-index: -1;
+          pointer-events: none;
+          opacity: var(--social-light-on);
+          transition: opacity var(--social-halo-speed) ease,
+                      transform var(--social-halo-speed) cubic-bezier(.2,.75,.25,1);
+        }
+        /* A broad, neutral-white circular halo behind the icon. */
+        .dripz-social-spotlights :is(a, button, [role="link"])::before {
+          inset: -12px -13px;
+          border-radius: 50%;
+          background: radial-gradient(ellipse at center,
+            rgba(255,255,255,.34) 0%,
+            rgba(255,255,255,.23) 24%,
+            rgba(255,255,255,.10) 48%,
+            rgba(255,255,255,.025) 67%,
+            transparent 77%);
+          filter: blur(3px);
+          transform: scale(var(--social-light-scale));
+        }
+        /* An illuminated circular glass platform, seen as an ellipse.
+           Its darker center acts as the icon's contact shadow. */
+        .dripz-social-spotlights :is(a, button, [role="link"])::after {
+          left: 50%;
+          bottom: -6px;
+          width: max(27px, 91%);
+          height: 10px;
+          border-radius: 50%;
+          background:
+            radial-gradient(ellipse at center,
+              rgba(0,0,0,.63) 0%,
+              rgba(0,0,0,.38) 25%,
+              rgba(255,255,255,.07) 44%,
+              rgba(255,255,255,.53) 59%,
+              rgba(255,255,255,.22) 70%,
+              rgba(255,255,255,.04) 85%,
+              transparent 100%),
+            radial-gradient(ellipse at center,
+              rgba(255,255,255,.18), transparent 75%);
+          box-shadow: 0 2px 8px rgba(255,255,255,.12);
+          transform: translateX(-50%) scale(var(--social-light-scale));
+        }
+        .dripz-social-spotlights :is(a, button, [role="link"]) :is(img, svg) {
+          transition: filter var(--social-halo-speed) ease;
+        }
+        .dripz-social-spotlights :is(a, button, [role="link"]):focus-visible {
+          --social-light-on: var(--social-halo-strength);
+          --social-light-scale: 1;
+          z-index: 1;
+        }
+        .dripz-social-spotlights :is(a, button, [role="link"]):focus-visible :is(img, svg) {
+          filter: brightness(1.12)
+                  drop-shadow(0 3px 3px rgba(0,0,0,.65))
+                  drop-shadow(0 0 5px rgba(255,255,255,.22)) !important;
+        }
+        @media (hover: hover) {
+          .dripz-social-spotlights :is(a, button, [role="link"]):hover {
+            --social-light-on: var(--social-halo-strength);
+            --social-light-scale: 1;
+            z-index: 1;
+          }
+          .dripz-social-spotlights :is(a, button, [role="link"]):hover :is(img, svg) {
+            filter: brightness(1.12)
+                    drop-shadow(0 3px 3px rgba(0,0,0,.65))
+                    drop-shadow(0 0 5px rgba(255,255,255,.22)) !important;
+          }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .dripz-social-spotlights :is(a, button, [role="link"])::before,
+          .dripz-social-spotlights :is(a, button, [role="link"])::after,
+          .dripz-social-spotlights :is(a, button, [role="link"]) :is(img, svg) {
+            transition: none !important;
+          }
+          .dripz-social-spotlights :is(a, button, [role="link"]) {
+            --social-light-scale: 1 !important;
+          }
+        }
+
+        /* Account dropdown: compositor-friendly glass hover. The gradient is
+           always present on a layer; only its opacity and small transforms
+           transition, avoiding abrupt gradient swaps and React hover renders. */
+        .dripz-account-menu .dripz-account-glass {
+          --glass-on: 0;
+          --glass-lift: 0px;
+          --glass-glint-scale: .72;
+          --glass-chevron-x: 0px;
+          --glass-intensity: 1;
+          --glass-icon-light: transparent;
+          --glass-edge: rgba(255, 255, 255, .22);
+--glass-core: rgba(255, 255, 255, .12);
+--glass-tint: rgba(255, 255, 255, .045);
+--glass-glow: rgba(255, 255, 255, .04);
+          position: relative;
+          isolation: isolate;
+          transform: translateY(var(--glass-lift));
+          transition: transform 260ms cubic-bezier(.2,.75,.25,1);
+          -webkit-tap-highlight-color: transparent;
+        }
+        .dripz-account-menu .dripz-account-glass::before {
+          content: "";
+          position: absolute;
+          inset: 0;
+          z-index: -1;
+          pointer-events: none;
+          border-radius: inherit;
+          opacity: var(--glass-on);
+          background:
+            radial-gradient(ellipse at 13% -24%, rgba(222,203,255,.33), transparent 66%),
+            linear-gradient(164deg, rgba(255,255,255,.12) 0%, transparent 34%),
+            linear-gradient(108deg, var(--glass-core) 0%, var(--glass-tint) 62%, rgba(67,49,130,.16) 100%);
+          box-shadow:
+            inset 0 0 0 1px var(--glass-edge),
+            inset 0 1px 0 rgba(236,222,255,.28),
+            inset 0 -9px 20px rgba(39,20,91,.16),
+            0 5px 18px var(--glass-glow);
+          transition: opacity 270ms cubic-bezier(.2,.75,.25,1);
+        }
+        .dripz-account-menu .dripz-account-glass::after {
+          content: "";
+          position: absolute;
+          z-index: 1;
+          top: 1px;
+          left: 13%;
+          right: 13%;
+          height: 1px;
+          border-radius: 999px;
+          pointer-events: none;
+          opacity: var(--glass-on);
+          transform: scaleX(var(--glass-glint-scale));
+          background: linear-gradient(90deg, transparent, rgba(232,215,255,.8), transparent);
+          transition: opacity 270ms cubic-bezier(.2,.75,.25,1),
+                      transform 270ms cubic-bezier(.2,.75,.25,1);
+        }
+        .dripz-account-menu .dripz-account-glass-icon {
+          filter: brightness(var(--glass-intensity));
+          box-shadow: inset 0 1px rgba(255,255,255,.05), 0 0 15px var(--glass-icon-light);
+          transition: filter 270ms ease, box-shadow 270ms ease;
+        }
+        .dripz-account-menu .dripz-account-glass-chevron {
+          transform: translateX(var(--glass-chevron-x));
+          filter: brightness(var(--glass-intensity));
+          transition: transform 260ms cubic-bezier(.2,.75,.25,1), filter 260ms ease;
+        }
+        .dripz-account-menu .dripz-account-glass--mini > svg,
+        .dripz-account-menu .dripz-account-glass--mini > img.dripz-nav-icon-img,
+        .dripz-account-menu .dripz-account-glass--avatar > img,
+        .dripz-account-menu .dripz-account-glass--banner > img {
+          filter: brightness(var(--glass-intensity));
+          transition: filter 260ms ease;
+        }
+        .dripz-account-menu .dripz-account-glass--avatar::before,
+        .dripz-account-menu .dripz-account-glass--banner::before {
+          /* Artwork fills these controls. Put the faint rim above the artwork,
+             without clipping the avatar's level pill. */
+          z-index: 1;
+          background: transparent;
+          box-shadow:
+            inset 0 0 0 1px var(--glass-edge),
+            inset 0 2px 10px rgba(200,165,255,.14),
+            0 4px 15px var(--glass-glow);
+        }
+        .dripz-account-menu .dripz-account-glass--danger {
+          --glass-edge: rgba(245,154,186,.36);
+          --glass-core: rgba(140,64,157,.27);
+          --glass-tint: rgba(193,77,133,.13);
+        }
+        .dripz-account-menu .dripz-account-glass:focus-visible {
+          --glass-on: 1;
+          --glass-lift: -1px;
+          --glass-glint-scale: 1;
+          --glass-chevron-x: 3px;
+          --glass-intensity: 1.18;
+          --glass-icon-light: rgba(167,118,255,.24);
+          outline: 2px solid #c9adff;
+          outline-offset: 1px;
+        }
+        @media (hover: hover) and (pointer: fine) {
+          .dripz-account-menu .dripz-account-glass:not(:disabled):hover {
+            --glass-on: 1;
+            --glass-lift: -1px;
+            --glass-glint-scale: 1;
+            --glass-chevron-x: 3px;
+            --glass-intensity: 1.18;
+            --glass-icon-light: rgba(167,118,255,.24);
+          }
+        }
+        .dripz-account-menu .dripz-account-glass:not(:disabled):active {
+          transform: translateY(0) scale(.985);
+          transition-duration: 120ms;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .dripz-account-menu .dripz-account-glass,
+          .dripz-account-menu .dripz-account-glass::before,
+          .dripz-account-menu .dripz-account-glass::after,
+          .dripz-account-menu .dripz-account-glass-icon,
+          .dripz-account-menu .dripz-account-glass-chevron,
+          .dripz-account-menu .dripz-account-glass--mini > svg,
+          .dripz-account-menu .dripz-account-glass--mini > img.dripz-nav-icon-img,
+          .dripz-account-menu .dripz-account-glass--avatar > img,
+          .dripz-account-menu .dripz-account-glass--banner > img {
+            transition: none !important;
+            transform: none !important;
+          }
+        }
+
         .dripz-game-nav-pill{
           -webkit-overflow-scrolling: touch;
           overscroll-behavior-x: contain;
@@ -3115,7 +2000,8 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
       `}</style>
 
       <nav
-        className="navbar navbar-expand-lg navbar-dark"
+        onClickCapture={navigationClickCapture}
+        className="navbar navbar-expand-lg navbar-dark" data-dripz-weather-region="bar"
         style={{
           background: "rgba(0,0,0,0.65)",
           color: "#fff",
@@ -3126,6 +2012,7 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
           zIndex: 5000,
         }}
       >
+        <SeasonalBackdrop mode="bar" />
         <div
           className="container-fluid"
           style={{
@@ -3181,7 +2068,7 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
           >
             {!isMobile ? (
               <div className="dripz-desktop-game-nav-shell" aria-label="Desktop game navigation">
-                <div className="dripz-desktop-game-nav-pill">
+                <div data-dripz-weather-surface="desktop-game-nav" className="dripz-desktop-game-nav-pill">
                   <div className="dripz-game-nav-inner">
                     <GameNav />
                   </div>
@@ -3235,11 +2122,19 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                     />
                   </Link>
                 ) : null}
-                <SocialLinks />
+
+                <div className="dripz-social-spotlights">
+                  <SocialLinks />
+                </div>
               </div>
             ) : null}
 
-            {!signedAccountId && <button style={navBtnPrimary} onClick={openLogin}>Login</button>}
+
+            {!signedAccountId && (
+              <button style={navBtnPrimary} onClick={openWalletPicker}>
+                Login
+              </button>
+            )}
 
             {signedAccountId && (
               <button
@@ -3252,11 +2147,11 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                   cursor: setupOpen ? "not-allowed" : "pointer",
                 }}
                 onClick={() => {
-                  if (setupOpen) return;
+                  if (setupOpen || !auth.verified || profileChecked !== signedAccountId) return;
                   setOpen((v) => !v);
                 }}
                 aria-haspopup="menu"
-                aria-expanded={open}
+                aria-expanded={menuVisible}
                 aria-label="Account menu"
                 title={setupOpen ? "Finish setup first" : "Account menu"}
               >
@@ -3278,10 +2173,11 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
                   <img
                     src={pfpUrl || FALLBACK_AVATAR}
                     alt="pfp"
+                    referrerPolicy="no-referrer"
                     draggable={false}
                     style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                     onError={(e) => {
-                      (e.currentTarget as HTMLImageElement).src = FALLBACK_AVATAR;
+                      if (e.currentTarget.getAttribute("src") !== FALLBACK_AVATAR) e.currentTarget.src = FALLBACK_AVATAR;
                     }}
                   />
                 </span>
@@ -3294,8 +2190,9 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
       </nav>
 
       {isMobile ? (
-        <div className="dripz-mobile-game-nav-shell" aria-label="Mobile game navigation">
-          <div className="dripz-game-nav-pill">
+        <div onClickCapture={navigationClickCapture} className="dripz-mobile-game-nav-shell" data-dripz-weather-region="bar" aria-label="Mobile game navigation">
+          <SeasonalBackdrop mode="bar" />
+          <div data-dripz-weather-surface="mobile-game-nav" className="dripz-game-nav-pill">
             <div className="dripz-game-nav-inner">
               <GameNav />
             </div>
@@ -3304,11 +2201,30 @@ export const Navigation = ({ walletSelector }: { walletSelector?: DirectNearSele
       ) : null}
 
       {dropdownNode}
+      {statsAccountId && statsAccountId === signedAccountId && auth.verified && profileChecked === signedAccountId && !setupOpen && !notificationOpen && (
+        <PlayerProfilePopup
+          accountId={statsAccountId}
+          fallbackName={navUsername}
+          fallbackAvatar={pfpUrl}
+          fallbackLevel={navLevel}
+          onClose={closeMyStats}
+        />
+      )}
       {notificationNode}
-      {verifyNode}
-      {swapNode}
       {setupNode}
-      {loginNode}
+      {/* DRIPZ_GETTING_STARTED_V3 verified profile integration */}
+      {signedAccountId && auth.verified && (
+        <GettingStartedGuide
+          key={network + ":" + signedAccountId}
+          wallet={signedAccountId}
+          network={network}
+          username={navUsername}
+          stage={profileChecked !== signedAccountId ? "unknown" : setupOpen ? "incomplete" : !setupLoading && !setupSaving && profileComplete(navUsername, storedProfileImage) ? "ready" : "unknown"}
+          suspended={profileChecked !== signedAccountId || setupOpen || setupLoading || setupSaving || notificationOpen || walletPickerOpen || Boolean(statsAccountId) || open}
+        />
+      )}
+      {walletPickerNode}
+      {loginGate}
     </>
   );
 };

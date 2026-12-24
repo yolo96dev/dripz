@@ -1,156 +1,99 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
-import Near2Img from "@/assets/near2.png";
-import DripzImg from "@/assets/dripz.png";
+import { CORE, decode } from "@/solana/client";
+import { playerKey, cachedRounds, checked } from "@/solana/actions";
+import { weekly, xpView } from "@/solana/restored";
+import { sharedSolPrice, type SolPrice } from "@/solana/sharedSolPrice";
+import { safeProfileImage } from "@/lib/jackpotSafety";
+import { WEEKLY_POLL_MS, WEEKLY_MIN_REFRESH_MS, WEEKLY_STALE_MS, VOLUME_TTL_MS, DISTRIBUTION_TTL_MS, DISTRIBUTION_STALE_MS, unsigned, weekRange, validateLeaders, isFresh, shouldRefresh, volumeKey, safeName, safeLevel, boundedSet, claimAmount, matchWeeklySolVolumes, readDeadline } from "@/lib/weeklyLeaderboardSafety";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
 
-const NEAR2_SRC = (Near2Img as any)?.src ?? (Near2Img as any);
+
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import PlayerProfilePopup from "@/components/PlayerProfilePopup";
+import { playSound, unlockAudio } from "@/audio";
+import { notify } from "@/notifications/index";
+import { useConnection } from "@solana/wallet-adapter-react";
+import { PublicKey, type Connection } from "@solana/web3.js";
+import SolanaImg from "@/assets/solana.png";
+import DripzImg from "@/assets/dripz.png";
+import WeeklyBgImg from "@/assets/bg.png";
+
+const WEEKLY_BG_SRC = (WeeklyBgImg as any)?.src ?? WeeklyBgImg;
+
+const SOLANA_SRC = (SolanaImg as any)?.src ?? (SolanaImg as any);
 const DRIPZ_SRC = (DripzImg as any)?.src ?? (DripzImg as any);
 
-type WalletSelectorHook = {
-  viewFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-  }) => Promise<any>;
-};
+const WEEKLY_DRIP_SHAPES = [
+  "M0 0H120V16Q114 7 108 16C102 24 110 33 103 34S100 12 92 13Q83 10 79 19T70 18Q63 5 54 14C46 22 52 38 44 38S41 13 30 14Q20 9 17 23T9 23L0 16Z",
+  "M0 0H120V12Q108 8 96 19T72 23Q61 23 53 15T29 13Q14 22 0 18Z",
+  "M0 0H120V20Q111 7 106 18T97 22Q90 7 81 14C72 20 78 39 69 39S68 13 57 13Q47 8 42 20T32 23Q25 8 17 16T8 30L0 17Z",
+  "M0 0H120V16Q112 9 106 19T94 21Q86 10 78 20T64 29Q57 29 56 19T39 15Q32 23 24 19T12 14L0 23Z",
+  "M0 0H120V24Q112 10 104 20T90 28Q83 28 81 18T64 16Q54 33 43 22T25 15Q13 33 6 21L0 17Z M13 6a6 4 0 1 0 12 0a6 4 0 1 0 -12 0 M70 6a7 4 0 1 0 14 0a7 4 0 1 0 -14 0"
+] as const;
+
+function WeeklySignatureDrip({ shape }: { shape: 0 | 2 | 4 }) {
+  const id = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const path = WEEKLY_DRIP_SHAPES[shape];
+  return (
+    <svg className="weeklyLbSignatureDrip" viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id={`${id}-shade`} x1="0" y1="0" x2="0" y2="1">
+          <stop stopColor="#fff" stopOpacity=".76"/><stop offset=".09" stopColor="#fff" stopOpacity=".22"/><stop offset=".24" stopColor="#000" stopOpacity=".36"/><stop offset=".44" stopColor="#fff" stopOpacity=".08"/><stop offset=".78" stopColor="#000" stopOpacity=".48"/><stop offset=".94" stopColor="#fff" stopOpacity=".2"/><stop offset="1" stopColor="#fff" stopOpacity=".65"/>
+        </linearGradient>
+        <linearGradient id={`${id}-rim`} x1="0" y1="0" x2="0" y2="1"><stop stopColor="#fff"/><stop offset=".35" stopColor="#fff" stopOpacity=".25"/><stop offset=".8" stopColor="#fff" stopOpacity=".65"/><stop offset="1" stopColor="#fff"/></linearGradient>
+      </defs>
+      <path d={path} fill="currentColor" fillRule="evenodd" stroke="#060510" strokeOpacity=".8" strokeWidth="3" transform="translate(0 1.6)"/>
+      <path d={path} fill="currentColor" fillRule="evenodd"/>
+      <path d={path} fill={`url(#${id}-shade)`} fillRule="evenodd" stroke={`url(#${id}-rim)`} strokeWidth="1.5" strokeLinejoin="round"/>
+      <path d={path} fill="none" stroke="#fff" strokeOpacity=".42" strokeWidth=".65" transform="translate(0 -.65)"/>
+      <path d="M4 5C15 1 24 5 36 3S60 1 74 4 101 1 116 5" stroke="#fff" strokeOpacity=".87" strokeWidth="2.2" fill="none" strokeLinecap="round"/>
+      <path d="M8 8Q21 4 32 7M82 7Q98 4 110 8" stroke="#fff" strokeOpacity=".35" strokeWidth="1.5" fill="none" strokeLinecap="round"/>
+    </svg>
+  );
+}
 
 type WeeklyConfigView = {
+  week_address?: string;
   epoch_id: string;
-  start_ns: string;
-  end_ns: string;
-  duration_ns: string;
-  player_count: number;
-  active: boolean;
-  ended: boolean;
-  now_ns: string;
+  start_ms: string;
+  end_ms: string;
+  finalized: boolean;
 };
-
-type WeeklyRowView = {
+type UiRow = {
   epoch_id: string;
   player: string;
-  wager_yocto: string;
-  xp_milli: string;
-};
-
-type PayoutConfigView = {
-  max_winners?: number;
-  payout_bps?: number[];
-  payout_percent?: string[];
-  weekly_reward_amount_yocto?: string;
-  reward_pool_yocto?: string;
-};
-
-type ProfileView =
-  | {
-      account_id?: string;
-      accountId?: string;
-      owner_id?: string;
-      username?: string;
-      name?: string;
-      display_name?: string;
-      pfp_url?: string;
-      pfp?: string;
-      avatar_url?: string;
-      image_url?: string;
-      pfp_hash?: string;
-      updated_at_ns?: string;
-    }
-  | null;
-
-type ProfileUi = {
+  wager_lamports: string | null;
+  weekly_usd_micros: string;
+  wagerSol: string;
+  level: number | null;
   username: string;
   pfp_url: string | null;
-};
-
-type PlayerXPView = {
-  player?: string;
-  xp_milli?: string;
-  xp?: string;
-  level?: string;
-};
-
-type PlayerStatsView = {
-  total_wagered_yocto?: string;
-  highest_payout_yocto?: string;
-  pnl_yocto?: string;
-};
-
-type ProfileStatsState = {
-  totalWager: number;
-  highestWin: number;
-  pnl: number;
-};
-
-type UiRow = WeeklyRowView & {
-  wagerNear: string;
-  xp: string;
-  username: string;
-  pfp_url: string | null;
-  payout_yocto: string;
-  payoutNear: string;
+  payout_lamports: string;
+  payoutSol: string;
   payoutPercent: string;
   isPaidSpot: boolean;
 };
-
 function envBool(v: any, fallback = false) {
   const s = String(v ?? "").trim().toLowerCase();
   if (!s) return fallback;
   return s === "1" || s === "true" || s === "yes" || s === "on";
 }
 
-const XP_CONTRACT =
-  String((import.meta as any).env?.VITE_XP_CONTRACT || "dripzxp.near").trim() ||
-  "dripzxp.near";
-
-const JACKPOT_CONTRACT =
-  String(
-    (import.meta as any).env?.VITE_JACKPOT_CONTRACT ||
-      (import.meta as any).env?.VITE_JP_CONTRACT ||
-      "dripzjp.near"
-  ).trim() || "dripzjp.near";
-
-const COINFLIP_CONTRACT =
-  String(
-    (import.meta as any).env?.VITE_COINFLIP_CONTRACT ||
-      (import.meta as any).env?.VITE_CF_CONTRACT ||
-      "dripzcf.near"
-  ).trim() || "dripzcf.near";
-
-const WEEKLY_PAYOUT_CONTRACT =
-  String(
-    (import.meta as any).env?.VITE_WEEKLY_PAYOUT_CONTRACT ||
-      (import.meta as any).env?.VITE_WEEKLY_LB_CONTRACT ||
-      "dripzweekly.near"
-  ).trim() || "dripzweekly.near";
-
-const PROFILE_CONTRACT =
-  String(
-    (import.meta as any).env?.VITE_PROFILE_CONTRACT ||
-      (import.meta as any).env?.VITE_DRIPZPF_CONTRACT ||
-      "dripzpf.near"
-  ).trim() || "dripzpf.near";
-
 const WEEKLY_LB_COMING_SOON = envBool(
-  (import.meta as any).env?.VITE_WEEKLY_LB_COMING_SOON,
+  import.meta.env.VITE_WEEKLY_LB_COMING_SOON,
   false
 );
 
 const WEEKLY_LB_COMING_SOON_TEXT =
-  String(
-    (import.meta as any).env?.VITE_WEEKLY_LB_COMING_SOON_TEXT || "Coming Soon"
-  ).trim() || "Coming Soon";
+  String(import.meta.env.VITE_WEEKLY_LB_COMING_SOON_TEXT || "Coming Soon").trim() ||
+  "Coming Soon";
 
 const WEEKLY_LB_COMING_SOON_SUBTEXT =
   String(
-    (import.meta as any).env?.VITE_WEEKLY_LB_COMING_SOON_SUBTEXT ||
+    import.meta.env.VITE_WEEKLY_LB_COMING_SOON_SUBTEXT ||
       "Weekly leaderboard rewards are being prepared. Check back soon."
   ).trim() || "Weekly leaderboard rewards are being prepared. Check back soon.";
-
-const WEEKLY_REWARD_NEAR_FALLBACK =
-  String((import.meta as any).env?.VITE_WEEKLY_LB_REWARD_NEAR || "5").trim() ||
-  "5";
 
 type PrizeRow = {
   place: string;
@@ -176,95 +119,20 @@ const prizeRows: PrizeRow[] = [
   },
 ];
 
-const YOCTO = 10n ** 24n;
-
-const DEFAULT_TOP_25_BPS = [
-  2500, 1500, 1000,
-  500, 500, 500, 500, 500, 500, 500,
-  100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
-  100, 100, 100, 100, 100,
-];
-
-function shortenAccount(a: string, left = 7, right = 5) {
-  const s = String(a || "");
-  if (s.length <= left + right + 3) return s;
-  return `${s.slice(0, left)}...${s.slice(-right)}`;
-}
-
-function cleanName(v: any): string {
-  return String(v ?? "").trim();
-}
-
-function normalizeMediaUrl(u: string | null | undefined): string | null {
-  const raw = String(u ?? "").trim();
-  if (!raw) return null;
-
-  if (raw.startsWith("ipfs://")) {
-    const stripped = raw.replace("ipfs://", "");
-    const path = stripped.startsWith("ipfs/") ? stripped.slice("ipfs/".length) : stripped;
-    return `https://ipfs.io/ipfs/${path}`;
-  }
-
-  if (raw.startsWith("ar://")) {
-    return `https://arweave.net/${raw.replace("ar://", "")}`;
-  }
-
-  return raw;
-}
-
-function displayName(accountId: string, profile?: ProfileUi | null) {
-  const u = cleanName(profile?.username);
-  return u || shortenAccount(accountId);
-}
-
-function yoctoToNear4(yoctoStr: string): string {
+const LAMPORTS_PER_SOL_BIGINT = 1_000_000_000n;
+function lamportsToSol4(lamportsStr: string): string {
   try {
-    const y = BigInt(yoctoStr || "0");
-    const sign = y < 0n ? "-" : "";
-    const abs = y < 0n ? -y : y;
-    const whole = abs / YOCTO;
-    const frac = (abs % YOCTO).toString().padStart(24, "0").slice(0, 4);
+    const value = BigInt(lamportsStr || "0");
+    const sign = value < 0n ? "-" : "";
+    const abs = value < 0n ? -value : value;
+    const whole = abs / LAMPORTS_PER_SOL_BIGINT;
+    const frac = (abs % LAMPORTS_PER_SOL_BIGINT)
+      .toString()
+      .padStart(9, "0")
+      .slice(0, 4);
     return `${sign}${whole.toString()}.${frac}`;
   } catch {
-    return "0.0000";
-  }
-}
-
-function biYocto(s: any): bigint {
-  try {
-    if (typeof s === "bigint") return s;
-    let str = String(s ?? "0").trim();
-    if (!str) return 0n;
-    if (str.includes(".") && !/[eE]/.test(str)) str = str.split(".")[0] || "0";
-    if (/[eE]/.test(str)) return BigInt(Math.trunc(Number(str)) || 0);
-    str = str.replace(/[^0-9-]/g, "");
-    if (!str || str === "-") return 0n;
-    return BigInt(str);
-  } catch {
-    return 0n;
-  }
-}
-
-function sumYoctoStr(a: any, b: any): string {
-  return (biYocto(a) + biYocto(b)).toString();
-}
-
-function maxYoctoStr(a: any, b: any): string {
-  const A = biYocto(a);
-  const B = biYocto(b);
-  return (A >= B ? A : B).toString();
-}
-
-function yoctoToNearNumber4(yoctoStr: string): number {
-  try {
-    const y = biYocto(yoctoStr);
-    const sign = y < 0n ? -1 : 1;
-    const abs = y < 0n ? -y : y;
-    const whole = abs / YOCTO;
-    const frac = abs % YOCTO;
-    return sign * (Number(whole) + Number(frac / 10n ** 20n) / 10_000);
-  } catch {
-    return 0;
+    return "—";
   }
 }
 
@@ -306,31 +174,9 @@ function levelBadgeStyle(level: number) {
   };
 }
 
-function nearToYocto(nearAmount: string): string {
-  const raw = String(nearAmount || "0").trim();
-  const [wholeRaw, fracRaw = ""] = raw.split(".");
-  const whole = wholeRaw.replace(/[^\d]/g, "") || "0";
-  const frac = fracRaw.replace(/[^\d]/g, "").padEnd(24, "0").slice(0, 24);
-  return `${whole}${frac}`.replace(/^0+(?=\d)/, "") || "0";
-}
-
-function xpMilliToXp4(xpMilli: string): string {
-  try {
-    const x = BigInt(xpMilli || "0");
-    const whole = x / 1000n;
-    const frac = (x % 1000n).toString().padStart(3, "0");
-    return `${whole.toString()}.${frac}`;
-  } catch {
-    return "0.000";
-  }
-}
-
-function nsToMs(ns: string): number {
-  try {
-    return Number(BigInt(ns || "0") / 1_000_000n);
-  } catch {
-    return 0;
-  }
+function timestampToMs(value: string): number {
+  const n = Number(value || "0");
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 function getCountdownParts(ms: number) {
@@ -355,420 +201,359 @@ function rankAccent(idx: number) {
   return "rgba(255,255,255,0.18)";
 }
 
-function cleanBps(input?: number[]): number[] {
-  const arr = Array.isArray(input) ? input : [];
-  const cleaned = arr
-    .map((x) => Number(x))
-    .filter((x) => Number.isFinite(x) && x >= 0)
-    .map((x) => Math.floor(x));
-
-  const total = cleaned.reduce((a, b) => a + b, 0);
-  if (cleaned.length > 0 && total === 10000) return cleaned;
-
-  return DEFAULT_TOP_25_BPS;
-}
-
-function percentLabelFromBps(bps: number, activeTotalBps: number) {
-  if (!activeTotalBps) return "0%";
-
-  const scaled = (bps / activeTotalBps) * 100;
-  if (scaled >= 10) return `${scaled.toFixed(2).replace(/\.00$/, "")}%`;
-  return `${scaled.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}%`;
-}
-
-function computePayouts({
-  rewardYocto,
-  payoutBps,
-  maxWinners,
-  winnerCount,
-}: {
-  rewardYocto: string;
-  payoutBps: number[];
-  maxWinners: number;
-  winnerCount: number;
-}): { amountYocto: string; percent: string }[] {
-  try {
-    const reward = BigInt(rewardYocto || "0");
-    if (reward <= 0n) return [];
-
-    const bps = cleanBps(payoutBps);
-    const safeMax = Math.max(1, Math.min(Number(maxWinners || bps.length), bps.length, 100));
-    const count = Math.max(0, Math.min(Number(winnerCount || 0), safeMax, bps.length));
-
-    if (count <= 0) return [];
-    if (count === 1) {
-      return [{ amountYocto: reward.toString(), percent: "100%" }];
-    }
-
-    const activeBps = bps.slice(0, count);
-    const activeTotalBps = activeBps.reduce((a, b) => a + b, 0);
-
-    if (activeTotalBps <= 0) return [];
-
-    const out: { amountYocto: string; percent: string }[] = [];
-    let paidSoFar = 0n;
-
-    for (let i = 0; i < count; i++) {
-      if (i === count - 1) {
-        const last = reward - paidSoFar;
-        out.push({
-          amountYocto: last.toString(),
-          percent: percentLabelFromBps(activeBps[i], activeTotalBps),
-        });
-        break;
-      }
-
-      const amt = (reward * BigInt(activeBps[i])) / BigInt(activeTotalBps);
-      paidSoFar += amt;
-
-      out.push({
-        amountYocto: amt.toString(),
-        percent: percentLabelFromBps(activeBps[i], activeTotalBps),
-      });
-    }
-
-    return out;
-  } catch {
-    return [];
+function u64Le(value: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  let v = value;
+  for (let i = 0; i < 8; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
   }
+  return out;
 }
 
+function derivePda(
+  seeds: Uint8Array[],
+  programId: PublicKey
+): PublicKey {
+  return PublicKey.findProgramAddressSync(seeds, programId)[0];
+}
+
+// Lifetime paid rewards: read canonical Week accounts and reconcile each claimed
+// leader with a finalized claim_week transaction. Never count allocations as payouts.
+const CLAIM_WEEK_DATA = "azzHH5KgdV1"; // Anchor discriminator: global:claim_week
+const COMPUTE_BUDGET_ID = "ComputeBudget111111111111111111111111111111";
+async function readDistributedWeekly(
+  connection: Connection, epochId: string, weekAddress: string,
+  verifiedClaims: Map<string, bigint>, active: () => boolean
+): Promise<bigint> {
+  const id = BigInt(epochId);
+  if (id < 0n || id > 10000n) throw new Error("Weekly history range unavailable.");
+  const current = new PublicKey(weekAddress);
+  const deadline=Date.now()+60_000;
+  function guard(){
+    if(!active()||Date.now()>=deadline)throw Error("Weekly payout history read stopped.");
+  }
+  async function read<T>(fn:()=>Promise<T>):Promise<T>{
+    guard();const value=await readDeadline(fn());guard();return value;
+  }
+  const owner=CORE;
+  const {core}=await read(()=>checked(connection));
+  const keyFor = (n: bigint) => derivePda([new TextEncoder().encode("week"), u64Le(n)], owner);
+  if (!current.equals(keyFor(id))) throw new Error("Weekly vault address mismatch.");
+  let total = 0n;
+  for (let start = 0; start <= Number(id); start += 100) {
+    const keys = Array.from({ length: Math.min(100, Number(id) - start + 1) }, (_, i) => keyFor(BigInt(start+i)));
+    const infos = await read(()=>connection.getMultipleAccountsInfo(keys, "finalized"));
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i], info = infos[i];
+      if (!info || !info.owner.equals(owner)) throw new Error("Weekly account history incomplete.");
+      const w = decode(core, "week", info, true);
+      if (!w || unsigned(w.id) !== BigInt(start+i) || !Array.isArray(w.leaders)) throw new Error("Weekly account could not be verified.");
+      if (!w.finalized) continue;
+      const claimed = new Set<string>();
+      const allWallets=new Set<string>();
+      for (const leader of w.leaders) {
+        const wallet=leader.wallet.toBase58();
+        if(allWallets.has(wallet)||typeof leader.claimed!=="boolean")throw Error("Invalid weekly payout roster.");
+        allWallets.add(wallet);
+        if(leader.claimed===true)claimed.add(wallet);
+      }
+      const pending = new Set<string>();
+      for (const wallet of claimed) {
+        const cached = verifiedClaims.get(`${key.toBase58()}:${wallet}`);
+        if (cached === undefined) pending.add(wallet); else total += cached;
+      }
+      if (!pending.size) continue;
+      let before: string | undefined;
+      // Bound RPC work; incomplete/pruned history must not display a false total.
+      for (let page = 0; page < 20 && pending.size; page++) {
+        const signatures = await read(()=>connection.getSignaturesForAddress(key, {limit: 100, ...(before ? {before} : {})}, "finalized"));
+        if (!signatures.length) break;
+        before = signatures[signatures.length-1].signature;
+        const good = signatures.filter(x => x.err === null);
+        for (let j = 0; j < good.length && pending.size; j += 10) {
+          const txs = await read(()=>connection.getParsedTransactions(good.slice(j,j+10).map(x=>x.signature), {commitment:"finalized",maxSupportedTransactionVersion:0}));
+          for (const tx of txs) {
+            if (!tx?.meta || tx.meta.err !== null) continue;
+            const msg = tx.transaction.message;
+            const instructions = msg.instructions.filter(ix => ix.programId.toBase58() !== COMPUTE_BUDGET_ID);
+            if (instructions.length !== 1) continue;
+            const ix = instructions[0];
+            if (!ix.programId.equals(owner) || !("data" in ix) || ix.data !== CLAIM_WEEK_DATA || !ix.accounts.some(a=>a.equals(key))) continue;
+            const recipients = ix.accounts.map(a=>a.toBase58()).filter(a=>pending.has(a));
+            if (recipients.length !== 1) continue;
+            const wallet = recipients[0];
+            const wi = msg.accountKeys.findIndex(a=>a.pubkey.equals(key));
+            const ri = msg.accountKeys.findIndex(a=>a.pubkey.toBase58()===wallet);
+            if (wi < 0 || ri < 0 || wi === ri) continue;
+            const values = [tx.meta.preBalances[wi],tx.meta.postBalances[wi],tx.meta.preBalances[ri],tx.meta.postBalances[ri],tx.meta.fee];
+            const paid=claimAmount(values,ri===0);
+            if(paid===null)continue;
+            boundedSet(verifiedClaims,`${key.toBase58()}:${wallet}`,paid,4096);
+            pending.delete(wallet); total += paid;
+          }
+        }
+        if (signatures.length < 100) break;
+      }
+      if (pending.size) throw new Error("Some weekly payout transactions could not be verified.");
+    }
+  }
+  return total;
+}
+
+type Distribution={key:string;value:bigint|null;status:"loading"|"ready"|"error";at:number};
+let weeklyScopeId=0;
 export default function WeeklyLeaderboard() {
-  const { viewFunction } = useWalletSelector() as WalletSelectorHook;
+  const {connection}=useConnection();
+  const scopeRef=useRef<{connection:Connection;id:number}|null>(null);
+  if(scopeRef.current?.connection!==connection)scopeRef.current={connection,id:++weeklyScopeId};
+  const scope=scopeRef.current!;
+  return <WeeklyLeaderboardView key={scope.id} connection={connection} isCurrent={()=>scopeRef.current===scope}/>;
+}
+function WeeklyLeaderboardView({connection,isCurrent}:{connection:Connection;isCurrent:()=>boolean}){
+  const [config,setConfig]=useState<WeeklyConfigView|null>(null);
+  const [budget,setBudget]=useState<string|undefined>();
+  const [rows,setRows]=useState<UiRow[]>([]);
+  const [loading,setLoading]=useState(!WEEKLY_LB_COMING_SOON);
+  const [err,setErr]=useState("");
+  const [loadedAt,setLoadedAt]=useState(0);
+  const [nowMs,setNowMs]=useState(()=>Date.now());
+  const [selectedPlayer,setSelectedPlayer]=useState<UiRow|null>(null);
+  const [rewardDetailsOpen,setRewardDetailsOpen]=useState(false);
+  const rewardDetailsRef=useRef<HTMLDivElement>(null);
+  const rewardTriggerRef=useRef<HTMLButtonElement>(null);
+  const rewardDetailsId=useId();
+  const openRef=useRef(false);
+  openRef.current=rewardDetailsOpen;
+  const loadOutage=useRef(false),volumeOutage=useRef(false);
+  function reportOutage(flag:{current:boolean},message:string){
+    if(flag.current||WEEKLY_LB_COMING_SOON||!isCurrent()||document.hidden)return;
+    flag.current=true;notify.error(message);
+  }
+  useEffect(()=>{
+    if(WEEKLY_LB_COMING_SOON)return;
+    const tick=()=>{if(!document.hidden)setNowMs(Date.now());};
+    const timer=window.setInterval(tick,1000);
+    document.addEventListener("visibilitychange",tick);
+    return()=>{window.clearInterval(timer);document.removeEventListener("visibilitychange",tick);};
+  },[]);
+  function clickSound(){
+    const started=performance.now();
+    void unlockAudio().then(()=>{if(isCurrent()&&performance.now()-started<150)playSound("uiClick");}).catch(()=>{});
+  }
+  function openProfileModal(accountId:string){
+    if(WEEKLY_LB_COMING_SOON||!isCurrent())return;
+    const player=rows.find(row=>row.player===accountId);
+    if(player){clickSound();setSelectedPlayer(player);}
+  }
 
-  const [config, setConfig] = useState<WeeklyConfigView | null>(null);
-  const [payoutConfig, setPayoutConfig] = useState<PayoutConfigView | null>(null);
-  const [rows, setRows] = useState<UiRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState("");
-  const [profileModalOpen, setProfileModalOpen] = useState(false);
-  const [profileModalAccountId, setProfileModalAccountId] = useState("");
-  const [profileModalLoading, setProfileModalLoading] = useState(false);
-  const [profileModalProfile, setProfileModalProfile] = useState<ProfileUi | null>(null);
-  const [profileModalLevel, setProfileModalLevel] = useState<number>(1);
-  const [profileModalName, setProfileModalName] = useState("");
-  const [profileModalStats, setProfileModalStats] = useState<ProfileStatsState | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, []);
-
-
-  useEffect(() => {
-    if (!profileModalOpen) return;
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setProfileModalOpen(false);
+  // Serial, visibility-aware refresh. Profile events are coalesced into the
+  // normal loop; they do not trigger their own full history reads.
+  useEffect(()=>{
+    if(WEEKLY_LB_COMING_SOON)return;
+    let disposed=false,running=false,lastStart=0;
+    let profileTimer:number|undefined;
+    const volumeCache=new Map<string,{at:number;value:bigint|null}>();
+    type ProfileSnapshot={username:string;pfp_url:string|null;level:number|null};
+    const profileCache=new Map<string,{at:number;value:ProfileSnapshot}>();
+    // Refresh failure keeps the last coherent snapshot, with a stale indicator.
+    const active=()=>!disposed&&isCurrent();
+    const visible=()=>active()&&!document.hidden;
+    async function refresh(){
+      if(!shouldRefresh(Date.now(),lastStart,running,visible()))return;
+      running=true;lastStart=Date.now();setLoading(true);
+      const guard=()=>{if(!active())throw Error("Weekly page changed");};
+      try{
+        await readDeadline(checked(connection));guard();
+        const result=await readDeadline(weekly(connection));guard();
+        const {w,budget:rawBudget,leaders,weekAddress}=result;
+        const range=weekRange(w.id,w.start,w.end);
+        const walletRows=validateLeaders(leaders);
+        const amountLamports=unsigned(rawBudget).toString();
+        const epochId=range.id.toString(),startMs=(range.start*1000n).toString(),endMs=(range.end*1000n).toString();
+        const nextConfig:WeeklyConfigView={epoch_id:epochId,start_ms:startMs,end_ms:endMs,week_address:weekAddress,finalized:w.finalized===true};
+        // Profiles are optional enrichment. Cache valid snapshots briefly so an
+        // unchanged podium does not need repeated profile RPCs.
+        const profiles=new Map<string,ProfileSnapshot>();
+        const missingProfiles=walletRows.filter(l=>{
+          const wallet=l.wallet.toBase58(),cached=profileCache.get(wallet);
+          if(cached&&isFresh(cached.at,Date.now(),60_000)){profiles.set(wallet,cached.value);return false;}
+          return true;
+        });
+        const keys=missingProfiles.map(l=>playerKey(new PublicKey(l.wallet.toBase58())));
+        try{
+          if(keys.length){
+            const {core}=await readDeadline(checked(connection));guard();
+            for(let i=0;i<keys.length;i+=100){
+              if(!visible())break;
+              const chunk=await readDeadline(connection.getMultipleAccountsInfo(keys.slice(i,i+100),"confirmed"));guard();
+              if(chunk.length!==Math.min(100,keys.length-i))throw Error("Profile batch length mismatch");
+              for(let j=0;j<chunk.length;j++){
+                const wallet=missingProfiles[i+j].wallet.toBase58();
+                try{
+                  const p=decode(core,"player",chunk[j],true);
+                  if(!p||!p.wallet.equals(new PublicKey(wallet)))continue;
+                  const value={username:safeName(p.username),pfp_url:safeProfileImage(String(p.url??""))||null,level:safeLevel(xpView(p,wallet).level)};
+                  profiles.set(wallet,value);
+                  boundedSet(profileCache,wallet,{at:Date.now(),value},1000);
+                }catch{/* Do not trust invalid profile account data. */}
+              }
+            }
+          }
+        }catch{/* A profile read outage must not hide valid rankings. */}
+        guard();
+        const nextRows:UiRow[]=walletRows.map(l=>{
+          const wallet=l.wallet.toBase58(),score=unsigned(l.usdMicros).toString(),payout=unsigned(l.payout);
+          const cached=volumeCache.get(volumeKey(epochId,startMs,endMs,wallet,score));
+          const value=cached&&isFresh(cached.at,Date.now(),VOLUME_TTL_MS)?cached.value:null;
+          return {epoch_id:epochId,player:wallet,weekly_usd_micros:score,wager_lamports:value===null?null:value.toString(),wagerSol:value===null?"—":lamportsToSol4(value.toString()),
+            ...(profiles.get(wallet)??{username:"Player",pfp_url:null,level:null}),
+            payout_lamports:payout.toString(),payoutSol:lamportsToSol4(payout.toString()),payoutPercent:l.percent.toFixed(2)+"%",isPaidSpot:payout>0n};
+        });
+        setConfig(nextConfig);setBudget(amountLamports);setRows(nextRows);setLoadedAt(Date.now());setNowMs(Date.now());setErr("");setLoading(false);
+        loadOutage.current=false;
+        // Reuse matched scores (including unavailable results for one full poll).
+        // Only request game history if at least one exact score lacks a fresh match.
+        const missing=nextRows.filter(row=>{
+          const cached=volumeCache.get(volumeKey(epochId,startMs,endMs,row.player,row.weekly_usd_micros));
+          return !cached||!isFresh(cached.at,Date.now(),cached.value===null?WEEKLY_POLL_MS:VOLUME_TTL_MS);
+        });
+        if(!missing.length||!visible())return;
+        try{
+          const [flips,jackpots]=await readDeadline(Promise.all([cachedRounds(connection,0),cachedRounds(connection,1)]),25_000);
+          guard();
+          const matched=matchWeeklySolVolumes([...flips,...jackpots],range,missing);
+          const at=Date.now();
+          for(const row of missing){
+            boundedSet(volumeCache,volumeKey(epochId,startMs,endMs,row.player,row.weekly_usd_micros),{at,value:matched.get(row.player)??null},3000);
+          }
+          setRows(current=>current.map(row=>{
+            if(row.epoch_id!==epochId)return row;
+            const cached=volumeCache.get(volumeKey(epochId,startMs,endMs,row.player,row.weekly_usd_micros));
+            if(!cached)return row;
+            return {...row,wager_lamports:cached.value===null?null:cached.value.toString(),wagerSol:cached.value===null?"—":lamportsToSol4(cached.value.toString())};
+          }));
+          volumeOutage.current=false;
+        }catch{
+          if(active()){
+            // Never substitute USD or lifetime totals as weekly SOL.
+            const at=Date.now();
+            for(const row of missing)boundedSet(volumeCache,volumeKey(epochId,startMs,endMs,row.player,row.weekly_usd_micros),{at,value:null},3000);
+            reportOutage(volumeOutage,"Weekly wager history unavailable. Retrying automatically.");
+          }
+        }
+      }catch{
+        if(active()){setErr("Weekly leaderboard unavailable. Retrying…");reportOutage(loadOutage,"Unable to load weekly leaderboard. Retrying automatically.");}
+      }finally{running=false;if(active())setLoading(false);}
     }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [profileModalOpen]);
-
-  async function loadOneProfile(accountId: string): Promise<ProfileUi> {
-    const fallback: ProfileUi = {
-      username: accountId,
-      pfp_url: null,
+    const resume=()=>{if(visible())void refresh();};
+    const updated=(event:Event)=>{
+      const wallet=(event as CustomEvent).detail?.accountId;
+      if(typeof wallet!=="string"||!profileCache.delete(wallet)||!visible())return;
+      if(profileTimer!==undefined)window.clearTimeout(profileTimer);
+      profileTimer=window.setTimeout(()=>void refresh(),Math.max(2000,WEEKLY_MIN_REFRESH_MS-(Date.now()-lastStart)));
     };
+    void refresh();
+    const interval=window.setInterval(refresh,WEEKLY_POLL_MS);
+    document.addEventListener("visibilitychange",resume);window.addEventListener("focus",resume);window.addEventListener("dripz-profile-updated",updated);
+    return()=>{disposed=true;window.clearInterval(interval);if(profileTimer!==undefined)window.clearTimeout(profileTimer);document.removeEventListener("visibilitychange",resume);window.removeEventListener("focus",resume);window.removeEventListener("dripz-profile-updated",updated);};
+  },[connection]);
 
-    try {
-      let prof: ProfileView = null;
-
-      try {
-        prof = (await viewFunction({
-          contractId: PROFILE_CONTRACT,
-          method: "get_profile",
-          args: { account_id: accountId },
-        })) as ProfileView;
-      } catch {
-        prof = (await viewFunction({
-          contractId: PROFILE_CONTRACT,
-          method: "get_profile",
-          args: { accountId },
-        })) as ProfileView;
-      }
-
-      const username =
-        cleanName(prof?.username) ||
-        cleanName(prof?.display_name) ||
-        cleanName(prof?.name) ||
-        accountId;
-
-      const pfp_url = normalizeMediaUrl(
-        cleanName(prof?.pfp_url) ||
-          cleanName(prof?.avatar_url) ||
-          cleanName(prof?.image_url) ||
-          cleanName(prof?.pfp) ||
-          null
-      );
-
-      return {
-        username,
-        pfp_url,
-      };
-    } catch {
-      return fallback;
-    }
-  }
-
-  async function loadProfiles(players: string[]): Promise<Record<string, ProfileUi>> {
-    const unique = [
-      ...new Set(players.map((p) => String(p || "").trim()).filter(Boolean)),
-    ];
-
-    const out: Record<string, ProfileUi> = {};
-
-    const batchSize = 8;
-    for (let i = 0; i < unique.length; i += batchSize) {
-      const batch = unique.slice(i, i + batchSize);
-
-      const results = await Promise.all(
-        batch.map(async (accountId) => {
-          const profile = await loadOneProfile(accountId);
-          return [accountId, profile] as const;
-        })
-      );
-
-      for (const [accountId, profile] of results) {
-        out[accountId] = profile;
+  // Lifetime payouts are expensive to audit. Load only when the dropdown is
+  // visible. Keep verified finalized claim amounts in a bounded in-memory map.
+  const [distributed,setDistributed]=useState<Distribution>({key:"",value:null,status:"loading",at:0});
+  const distributionEpoch=config?.epoch_id,distributionAddress=config?.week_address;
+  const distributionKey=distributionEpoch&&distributionAddress?JSON.stringify([distributionEpoch,distributionAddress]):"";
+  const distRefresh=useRef<()=>void>(()=>{});
+  const claimsRef=useRef(new Map<string,bigint>());
+  const distributionFlight=useRef<Promise<bigint>|null>(null);
+  useEffect(()=>{
+    let disposed=false,lastAttempt=0,lastSuccess=0;
+    const active=()=>!disposed&&isCurrent()&&openRef.current&&!document.hidden;
+    setDistributed({key:distributionKey,value:null,status:"loading",at:0});
+    if(WEEKLY_LB_COMING_SOON||!distributionEpoch||!distributionAddress){distRefresh.current=()=>{};return;}
+    async function refresh(){
+      if(!active()||!distributionEpoch||!distributionAddress||distributionFlight.current||isFresh(lastSuccess,Date.now(),DISTRIBUTION_TTL_MS)||isFresh(lastAttempt,Date.now(),WEEKLY_POLL_MS))return;
+      lastAttempt=Date.now();
+      const started=readDistributedWeekly(connection,distributionEpoch,distributionAddress,claimsRef.current,active);
+      distributionFlight.current=started;
+      try{
+        const value=await started;
+        if(active()){lastSuccess=Date.now();setNowMs(lastSuccess);setDistributed({key:distributionKey,value,status:"ready",at:lastSuccess});}
+      }catch{
+        if(active())setDistributed({key:distributionKey,value:null,status:"error",at:0});
+        else if(!disposed)lastAttempt=0;
+      }finally{
+        if(distributionFlight.current===started)distributionFlight.current=null;
+        // A stopped older epoch must not starve the new epoch.
+        if(disposed&&isCurrent()&&openRef.current)distRefresh.current();
       }
     }
+    distRefresh.current=()=>{void refresh();};
+    if(openRef.current)void refresh();
+    const timer=window.setInterval(refresh,WEEKLY_POLL_MS);
+    const resume=()=>{if(!document.hidden)void refresh();};
+    document.addEventListener("visibilitychange",resume);
+    return()=>{disposed=true;window.clearInterval(timer);document.removeEventListener("visibilitychange",resume);distRefresh.current=()=>{};};
+  },[connection,distributionKey]);
+  useEffect(()=>{if(rewardDetailsOpen)distRefresh.current();},[rewardDetailsOpen]);
+  const shownDistribution=distributionKey&&distributed.key===distributionKey?distributed:null;
+  const distributionFresh=shownDistribution?.status==="ready"&&isFresh(shownDistribution.at,Date.now(),DISTRIBUTION_STALE_MS);
 
-    return out;
+  const countdownParts=useMemo(()=>{
+    const endMs=config?timestampToMs(config.end_ms):0;
+    return endMs?getCountdownParts(endMs-nowMs):null;
+  },[config?.end_ms,nowMs]);
+  const stale=!!config&&!isFresh(loadedAt,Date.now(),WEEKLY_STALE_MS);
+  const ended=!!config&&nowMs>=timestampToMs(config.end_ms);
+  const rewardSol=budget===undefined?"—":lamportsToSol4(budget);
+
+  // Share the configured, validated Pyth price with the other DRIPZ pages.
+  // It is display-only; show the exact SOL pool if the USD estimate is absent.
+  const [price,setPrice]=useState<SolPrice|null>(null);
+  useEffect(()=>{
+    if(WEEKLY_LB_COMING_SOON)return;
+    let disposed=false,running=false;
+    let expires:number|undefined;
+    const active=()=>!disposed&&isCurrent();
+    function publish(value:SolPrice|null){
+      if(!active())return;
+      setPrice(value);
+      if(expires!==undefined)window.clearTimeout(expires);
+      if(value)expires=window.setTimeout(()=>{if(active())setPrice(null);},Math.max(0,value.expiresAt-Date.now()));
+    }
+    async function refresh(){
+      if(running||document.hidden||!active())return;
+      running=true;
+      try{
+        const value=await readDeadline(sharedSolPrice(connection),15_000);
+        if(active())publish(Date.now()<value.expiresAt?value:null);
+      }catch{if(active())setPrice(previous=>previous&&Date.now()<previous.expiresAt?previous:null);}
+      finally{running=false;}
+    }
+    void refresh();
+    const interval=window.setInterval(refresh,30_000);
+    const resume=()=>{if(!document.hidden)void refresh();};
+    document.addEventListener("visibilitychange",resume);
+    return()=>{disposed=true;window.clearInterval(interval);if(expires!==undefined)window.clearTimeout(expires);document.removeEventListener("visibilitychange",resume);};
+  },[connection]);
+  function formatEstimatedRewardUsd(raw:string|undefined):string{
+    if(raw===undefined||!price||nowMs>=price.expiresAt)return "—";
+    try{
+      const value=Number(unsigned(raw))*price.usd/1e9;
+      return Number.isFinite(value)?`~${new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"}).format(value)}`:"—";
+    }catch{return "—";}
   }
-
-
-  async function openProfileModal(accountId: string) {
-    const acct = String(accountId || "").trim();
-    if (!acct) return;
-
-    setProfileModalAccountId(acct);
-    setProfileModalOpen(true);
-    setProfileModalLoading(true);
-    setProfileModalProfile(null);
-    setProfileModalName("");
-    setProfileModalStats(null);
-    setProfileModalLevel(1);
-
-    try {
-      const [profileRes, xpRes] = await Promise.allSettled([
-        loadOneProfile(acct),
-        viewFunction({
-          contractId: XP_CONTRACT,
-          method: "get_player_xp",
-          args: { player: acct },
-        }) as Promise<PlayerXPView>,
-      ]);
-
-      const profile = profileRes.status === "fulfilled" ? profileRes.value : null;
-      const xp = xpRes.status === "fulfilled" ? xpRes.value : null;
-      const lvlRaw = Number(xp?.level || 1);
-      const lvl = Number.isFinite(lvlRaw) && lvlRaw > 0 ? lvlRaw : 1;
-
-      setProfileModalProfile(profile);
-      setProfileModalName(profile?.username || acct);
-      setProfileModalLevel(lvl);
-
-      let coin: PlayerStatsView | null = null;
-      let jack: PlayerStatsView | null = null;
-
-      try {
-        coin = (await viewFunction({
-          contractId: COINFLIP_CONTRACT,
-          method: "get_player_stats",
-          args: { player: acct },
-        })) as PlayerStatsView;
-      } catch {
-        coin = null;
-      }
-
-      try {
-        jack = (await viewFunction({
-          contractId: JACKPOT_CONTRACT,
-          method: "get_player_stats",
-          args: { account_id: acct },
-        })) as PlayerStatsView;
-      } catch {
-        try {
-          jack = (await viewFunction({
-            contractId: JACKPOT_CONTRACT,
-            method: "get_player_stats",
-            args: { player: acct },
-          })) as PlayerStatsView;
-        } catch {
-          jack = null;
-        }
-      }
-
-      const totalWagerYocto = sumYoctoStr(
-        coin?.total_wagered_yocto ?? "0",
-        jack?.total_wagered_yocto ?? "0"
-      );
-
-      const pnlYocto = sumYoctoStr(
-        coin?.pnl_yocto ?? "0",
-        jack?.pnl_yocto ?? "0"
-      );
-
-      const highestPayoutYocto = maxYoctoStr(
-        coin?.highest_payout_yocto ?? "0",
-        jack?.highest_payout_yocto ?? "0"
-      );
-
-      setProfileModalStats({
-        totalWager: yoctoToNearNumber4(totalWagerYocto),
-        highestWin: yoctoToNearNumber4(highestPayoutYocto),
-        pnl: yoctoToNearNumber4(pnlYocto),
-      });
-    } catch {
-      setProfileModalProfile(null);
-      setProfileModalName(acct);
-      setProfileModalLevel(1);
-      setProfileModalStats(null);
-    } finally {
-      setProfileModalLoading(false);
-    }
-  }
-
-  function closeProfileModal() {
-    setProfileModalOpen(false);
-  }
-
-  async function loadWeekly() {
-    setLoading(true);
-    setErr("");
-
-    try {
-      const payoutPromise = viewFunction({
-        contractId: WEEKLY_PAYOUT_CONTRACT,
-        method: "get_payout_config",
-        args: {},
-      }).catch(() => null) as Promise<PayoutConfigView | null>;
-
-      const [cfg, lb, payoutCfg] = await Promise.all([
-        viewFunction({
-          contractId: XP_CONTRACT,
-          method: "get_weekly_config",
-          args: {},
-        }) as Promise<WeeklyConfigView>,
-        viewFunction({
-          contractId: XP_CONTRACT,
-          method: "get_weekly_leaderboard",
-          args: { from_index: 0, limit: 50 },
-        }) as Promise<WeeklyRowView[]>,
-        payoutPromise,
-      ]);
-
-      setConfig(cfg);
-      setPayoutConfig(payoutCfg);
-
-      const list = Array.isArray(lb) ? lb : [];
-      const sorted = [...list].sort((a, b) => {
-        try {
-          const A = BigInt(a.wager_yocto || "0");
-          const B = BigInt(b.wager_yocto || "0");
-          if (A === B) return 0;
-          return A < B ? 1 : -1;
-        } catch {
-          return 0;
-        }
-      });
-
-      const profiles = await loadProfiles(sorted.map((r) => r.player));
-
-      const payoutBps = cleanBps(payoutCfg?.payout_bps);
-      const maxWinners = Math.max(
-        1,
-        Math.min(Number(payoutCfg?.max_winners || payoutBps.length), payoutBps.length, 100)
-      );
-
-      const rewardYocto =
-        cleanName(payoutCfg?.weekly_reward_amount_yocto) ||
-        nearToYocto(WEEKLY_REWARD_NEAR_FALLBACK);
-
-      const winnerCount = Math.min(sorted.length, maxWinners);
-      const payouts = computePayouts({
-        rewardYocto,
-        payoutBps,
-        maxWinners,
-        winnerCount,
-      });
-
-      const mapped: UiRow[] = sorted.map((r, idx) => {
-        const profile = profiles[r.player];
-        const payout = payouts[idx];
-
-        return {
-          ...r,
-          wagerNear: yoctoToNear4(r.wager_yocto),
-          xp: xpMilliToXp4(r.xp_milli),
-          username: displayName(r.player, profile),
-          pfp_url: profile?.pfp_url || null,
-          payout_yocto: payout?.amountYocto || "0",
-          payoutNear: yoctoToNear4(payout?.amountYocto || "0"),
-          payoutPercent: payout?.percent || "0%",
-          isPaidSpot: idx < maxWinners && !!payout && BigInt(payout.amountYocto || "0") > 0n,
-        };
-      });
-
-      setRows(mapped);
-    } catch (e: any) {
-      setErr(e?.message || String(e));
-      setRows([]);
-      setConfig(null);
-      setPayoutConfig(null);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    loadWeekly().catch(() => {});
-    const i = window.setInterval(() => {
-      loadWeekly().catch(() => {});
-    }, 20_000);
-    return () => window.clearInterval(i);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const countdownParts = useMemo(() => {
-    if (!config?.end_ns) {
-      return {
-        days: 0,
-        hours: 0,
-        minutes: 0,
-      };
-    }
-
-    const endMs = nsToMs(config.end_ns);
-    if (!endMs) {
-      return {
-        days: 0,
-        hours: 0,
-        minutes: 0,
-      };
-    }
-
-    return getCountdownParts(endMs - nowMs);
-  }, [config?.end_ns, nowMs]);
-
-  const totalWeeklyNear = useMemo(() => {
-    try {
-      const total = rows.reduce(
-        (acc, r) => acc + BigInt(r.wager_yocto || "0"),
-        0n
-      );
-      return yoctoToNear4(total.toString());
-    } catch {
-      return "0.0000";
-    }
-  }, [rows]);
-
-  const rewardNear = useMemo(() => {
-    const rewardYocto = cleanName(payoutConfig?.weekly_reward_amount_yocto);
-    if (!rewardYocto) return "—";
-    return yoctoToNear4(rewardYocto);
-  }, [payoutConfig?.weekly_reward_amount_yocto]);
+  const rewardUsd = formatEstimatedRewardUsd(budget).replace(/^~/, "");
+  useEffect(()=>{
+    if(!rewardDetailsOpen)return;
+    const close=()=>setRewardDetailsOpen(false);
+    const outside=(event:PointerEvent)=>{if(event.target instanceof Node&&!rewardDetailsRef.current?.contains(event.target))close();};
+    const keydown=(event:KeyboardEvent)=>{if(event.key==="Escape"){close();rewardTriggerRef.current?.focus({preventScroll:true});}};
+    document.addEventListener("pointerdown",outside,true);document.addEventListener("keydown",keydown);
+    window.addEventListener("scroll",close,{capture:true,passive:true});window.addEventListener("wheel",close,{capture:true,passive:true});window.addEventListener("touchmove",close,{capture:true,passive:true});
+    return()=>{document.removeEventListener("pointerdown",outside,true);document.removeEventListener("keydown",keydown);window.removeEventListener("scroll",close,true);window.removeEventListener("wheel",close,true);window.removeEventListener("touchmove",close,true);};
+  },[rewardDetailsOpen]);
 
   const topThree = rows.slice(0, 3);
   const firstPlace = topThree[0];
@@ -776,8 +561,9 @@ export default function WeeklyLeaderboard() {
   const thirdPlace = topThree[2];
 
   return (
-    <main className="weeklyLbPage">
-      <section className="weeklyLbShell">
+    <main className="weeklyLbPage" data-dripz-weather-region="page" data-dripz-weather-position="relative">
+      <SeasonalBackdrop />
+      <section className="weeklyLbShell" data-dripz-weather-content>
         <div
           className={
             WEEKLY_LB_COMING_SOON
@@ -786,262 +572,292 @@ export default function WeeklyLeaderboard() {
           }
         >
           <section className="weeklyLbTopStack">
-            <div className="weeklyLbCard weeklyLbRewardsCard">
-              <div className="weeklyLbCardHeader">
-                <span>Degens</span>
-                <div className="weeklyLbHeaderAmount">
-                  <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                  <strong>{rewardNear}</strong>
+            <div data-dripz-weather-surface="weekly-prize" className="weeklyLbCard weeklyLbRewardsCard">
+              <div className="weeklyLbCardHeader" ref={rewardDetailsRef}>
+                <button type="button" ref={rewardTriggerRef} className="weeklyLbUsdHero"
+                  aria-expanded={rewardDetailsOpen} aria-controls={rewardDetailsId} disabled={WEEKLY_LB_COMING_SOON}
+                  title={rewardUsd==="—"?"SOL reward pool · USD estimate unavailable. Click to view totals.":"Estimated USD reward pool. Click to view SOL totals."}
+                  onClick={() => { clickSound(); setRewardDetailsOpen(open => !open); }}>
+                  <span>Weekly reward pool</span>
+                  <strong>{rewardUsd!=="—"?rewardUsd:rewardSol!=="—"?`${rewardSol} SOL`:"—"}</strong>
+                  <svg className="weeklyLbRewardChevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                </button>
+                <div id={rewardDetailsId} className="weeklyLbHeaderTotals weeklyLbRewardDropdown" hidden={!rewardDetailsOpen}>
+                  <div className="weeklyLbHeaderMetric">
+                    <span>Reward pool</span>
+                    <div className="weeklyLbHeaderAmount">
+                      <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                      <strong>{rewardSol}</strong>
+                    </div>
+                  </div>
+                  <div className="weeklyLbHeaderMetric">
+                    <span>Distributed</span>
+                    <div className="weeklyLbHeaderAmount weeklyLbDistributedAmount" title={shownDistribution?.status==="error"?"Complete payout history unavailable; retrying while open.":"Lifetime finalized weekly payouts, matched to claim transactions."} aria-live="polite">
+                      <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                      <strong>{distributionFresh&&shownDistribution?.value!=null?lamportsToSol4(shownDistribution.value.toString()):distributionKey&&shownDistribution?.status==="loading"?"…":"—"}</strong>
+                    </div>
+                  </div>
                 </div>
               </div>
 
               <div className="weeklyLbPodiumWrap">
                 <div className="weeklyLbPodiumCol weeklyLbPodiumColSecond">
-                  <div className="weeklyLbPodiumUserCard weeklyLbPodiumUserCardSecond">
+                  <div data-dripz-weather-surface="weekly-podium" className="weeklyLbPodiumUserCard weeklyLbPodiumUserCardSecond">
+                    <WeeklySignatureDrip shape={2} />
+
+                    <div className="weeklyLbPodiumRewardStack">
+                      <div className="weeklyLbPodiumRewardValue" aria-label={secondPlace ? `Reward: ${secondPlace.payoutSol} SOL` : "Weekly reward: unavailable"}>
+                        <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                        <span>{secondPlace?.payoutSol ?? "—"}</span>
+                      </div>
+                      <span className="weeklyLbPodiumRewardUsd" title="Estimated reward in USD">{formatEstimatedRewardUsd(secondPlace?.payout_lamports)}</span>
+                    </div>
                     <button
                       type="button"
                       className="weeklyLbPodiumAvatarWrap weeklyLbPodiumAvatarWrapSecond weeklyLbAvatarButton"
                       onClick={() => secondPlace && openProfileModal(secondPlace.player)}
-                      disabled={!secondPlace}
-                      title={secondPlace ? `View ${secondPlace.username}` : "2nd place"}
+                      disabled={!secondPlace||WEEKLY_LB_COMING_SOON}
+                      aria-label={secondPlace ? `View ${secondPlace.username} profile` : "2nd place"}
                     >
                       <img
                         src={secondPlace?.pfp_url || DRIPZ_SRC}
+                        referrerPolicy="no-referrer"
                         alt={secondPlace?.username || "2nd place"}
                         draggable={false}
                         onError={(e) => {
                           const img = e.currentTarget as HTMLImageElement;
-                          if (img.src !== DRIPZ_SRC) img.src = DRIPZ_SRC;
+                          if (img.getAttribute("src")!==DRIPZ_SRC) img.src=DRIPZ_SRC;
                         }}
                       />
+                      {secondPlace?.level != null && <span className="weeklyLbLevelPill" style={levelBadgeStyle(secondPlace.level)}>Lvl {secondPlace.level}</span>}
                     </button>
 
                     <div className="weeklyLbPodiumUserMeta">
                       <span className="weeklyLbPodiumPlaceLabel weeklyLbPodiumPlaceLabelSecond">
                         {prizeRows[1].place}
                       </span>
-                      <strong title={secondPlace?.username || prizeRows[1].label}>
+                      <strong>
                         {secondPlace ? secondPlace.username : prizeRows[1].label}
                       </strong>
 
-                      {secondPlace ? (
-                        <div className="weeklyLbPodiumRewardValue">
-                          <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                          <span>{secondPlace.payoutNear}</span>
+                      <div className="weeklyLbPodiumWager" aria-label={secondPlace ? `Wagered: ${secondPlace.wagerSol} SOL` : "Wagered: unavailable"}>
+                        <small>Wagered</small>
+                        <div className="weeklyLbPodiumWagerValue">
+                          <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                          <span>{secondPlace?.wagerSol ?? "—"}</span>
                         </div>
-                      ) : (
-                        <small>Weekly reward</small>
-                      )}
+                      </div>
                     </div>
                   </div>
                 </div>
 
                 <div className="weeklyLbPodiumCol weeklyLbPodiumColFirst">
-                  <div className="weeklyLbPodiumUserCard weeklyLbPodiumUserCardFirst">
+                  <div data-dripz-weather-surface="weekly-podium" className="weeklyLbPodiumUserCard weeklyLbPodiumUserCardFirst">
+                    <WeeklySignatureDrip shape={0} />
+
+                    <div className="weeklyLbPodiumRewardStack">
+                      <div className="weeklyLbPodiumRewardValue" aria-label={firstPlace ? `Reward: ${firstPlace.payoutSol} SOL` : "Weekly reward: unavailable"}>
+                        <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                        <span>{firstPlace?.payoutSol ?? "—"}</span>
+                      </div>
+                      <span className="weeklyLbPodiumRewardUsd" title="Estimated reward in USD">{formatEstimatedRewardUsd(firstPlace?.payout_lamports)}</span>
+                    </div>
                     <button
                       type="button"
                       className="weeklyLbPodiumAvatarWrap weeklyLbPodiumAvatarWrapFirst weeklyLbAvatarButton"
                       onClick={() => firstPlace && openProfileModal(firstPlace.player)}
-                      disabled={!firstPlace}
-                      title={firstPlace ? `View ${firstPlace.username}` : "1st place"}
+                      disabled={!firstPlace||WEEKLY_LB_COMING_SOON}
+                      aria-label={firstPlace ? `View ${firstPlace.username} profile` : "1st place"}
                     >
                       <img
                         src={firstPlace?.pfp_url || DRIPZ_SRC}
+                        referrerPolicy="no-referrer"
                         alt={firstPlace?.username || "1st place"}
                         draggable={false}
                         onError={(e) => {
                           const img = e.currentTarget as HTMLImageElement;
-                          if (img.src !== DRIPZ_SRC) img.src = DRIPZ_SRC;
+                          if (img.getAttribute("src")!==DRIPZ_SRC) img.src=DRIPZ_SRC;
                         }}
                       />
+                      {firstPlace?.level != null && <span className="weeklyLbLevelPill" style={levelBadgeStyle(firstPlace.level)}>Lvl {firstPlace.level}</span>}
                     </button>
 
                     <div className="weeklyLbPodiumUserMeta">
                       <span className="weeklyLbPodiumPlaceLabel weeklyLbPodiumPlaceLabelFirst">
                         {prizeRows[0].place}
                       </span>
-                      <strong title={firstPlace?.username || prizeRows[0].label}>
+                      <strong>
                         {firstPlace ? firstPlace.username : prizeRows[0].label}
                       </strong>
 
-                      {firstPlace ? (
-                        <div className="weeklyLbPodiumRewardValue">
-                          <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                          <span>{firstPlace.payoutNear}</span>
+                      <div className="weeklyLbPodiumWager" aria-label={firstPlace ? `Wagered: ${firstPlace.wagerSol} SOL` : "Wagered: unavailable"}>
+                        <small>Wagered</small>
+                        <div className="weeklyLbPodiumWagerValue">
+                          <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                          <span>{firstPlace?.wagerSol ?? "—"}</span>
                         </div>
-                      ) : (
-                        <small>Weekly reward</small>
-                      )}
+                      </div>
                     </div>
                   </div>
                 </div>
 
                 <div className="weeklyLbPodiumCol weeklyLbPodiumColThird">
-                  <div className="weeklyLbPodiumUserCard weeklyLbPodiumUserCardThird">
+                  <div data-dripz-weather-surface="weekly-podium" className="weeklyLbPodiumUserCard weeklyLbPodiumUserCardThird">
+                    <WeeklySignatureDrip shape={4} />
+
+                    <div className="weeklyLbPodiumRewardStack">
+                      <div className="weeklyLbPodiumRewardValue" aria-label={thirdPlace ? `Reward: ${thirdPlace.payoutSol} SOL` : "Weekly reward: unavailable"}>
+                        <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                        <span>{thirdPlace?.payoutSol ?? "—"}</span>
+                      </div>
+                      <span className="weeklyLbPodiumRewardUsd" title="Estimated reward in USD">{formatEstimatedRewardUsd(thirdPlace?.payout_lamports)}</span>
+                    </div>
                     <button
                       type="button"
                       className="weeklyLbPodiumAvatarWrap weeklyLbPodiumAvatarWrapThird weeklyLbAvatarButton"
                       onClick={() => thirdPlace && openProfileModal(thirdPlace.player)}
-                      disabled={!thirdPlace}
-                      title={thirdPlace ? `View ${thirdPlace.username}` : "3rd place"}
+                      disabled={!thirdPlace||WEEKLY_LB_COMING_SOON}
+                      aria-label={thirdPlace ? `View ${thirdPlace.username} profile` : "3rd place"}
                     >
                       <img
                         src={thirdPlace?.pfp_url || DRIPZ_SRC}
+                        referrerPolicy="no-referrer"
                         alt={thirdPlace?.username || "3rd place"}
                         draggable={false}
                         onError={(e) => {
                           const img = e.currentTarget as HTMLImageElement;
-                          if (img.src !== DRIPZ_SRC) img.src = DRIPZ_SRC;
+                          if (img.getAttribute("src")!==DRIPZ_SRC) img.src=DRIPZ_SRC;
                         }}
                       />
+                      {thirdPlace?.level != null && <span className="weeklyLbLevelPill" style={levelBadgeStyle(thirdPlace.level)}>Lvl {thirdPlace.level}</span>}
                     </button>
 
                     <div className="weeklyLbPodiumUserMeta">
                       <span className="weeklyLbPodiumPlaceLabel weeklyLbPodiumPlaceLabelThird">
                         {prizeRows[2].place}
                       </span>
-                      <strong title={thirdPlace?.username || prizeRows[2].label}>
+                      <strong>
                         {thirdPlace ? thirdPlace.username : prizeRows[2].label}
                       </strong>
 
-                      {thirdPlace ? (
-                        <div className="weeklyLbPodiumRewardValue">
-                          <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                          <span>{thirdPlace.payoutNear}</span>
+                      <div className="weeklyLbPodiumWager" aria-label={thirdPlace ? `Wagered: ${thirdPlace.wagerSol} SOL` : "Wagered: unavailable"}>
+                        <small>Wagered</small>
+                        <div className="weeklyLbPodiumWagerValue">
+                          <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                          <span>{thirdPlace?.wagerSol ?? "—"}</span>
                         </div>
-                      ) : (
-                        <small>Weekly reward</small>
-                      )}
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
+              {!WEEKLY_LB_COMING_SOON&&(err||stale||rows.length===0||ended)&&(
+                <div className="weeklyLbPodiumStatus" role="status">
+                  {err?(config?"Showing last available standings. Refreshing…":err):stale?"Standings are out of date. Refreshing…":!config?(loading?"Loading weekly leaderboard…":"Weekly leaderboard unavailable."):ended?(config.finalized?"Week finalized.":"Week ended · awaiting finalization."):(rows.length===0?"No wagers tracked yet.":"")}
+                </div>
+              )}
             </div>
 
             <div className="weeklyLbTimerLooseSection">
-              {err ? <div className="weeklyLbError">{err}</div> : null}
 
               <div className="weeklyLbTimerLooseBoxes">
-                <div className="weeklyLbTimerLooseBox">
-                  <strong>{countdownParts.days}</strong>
+                <div data-dripz-weather-surface="weekly-timer" className="weeklyLbTimerLooseBox">
+                  <strong>{countdownParts&&!stale?countdownParts.days:"—"}</strong>
                   <span>Days</span>
                 </div>
 
-                <div className="weeklyLbTimerLooseBox">
-                  <strong>{String(countdownParts.hours).padStart(2, "0")}</strong>
+                <div data-dripz-weather-surface="weekly-timer" className="weeklyLbTimerLooseBox">
+                  <strong>{countdownParts&&!stale?String(countdownParts.hours).padStart(2,"0"):"—"}</strong>
                   <span>Hours</span>
                 </div>
 
-                <div className="weeklyLbTimerLooseBox">
-                  <strong>{String(countdownParts.minutes).padStart(2, "0")}</strong>
+                <div data-dripz-weather-surface="weekly-timer" className="weeklyLbTimerLooseBox">
+                  <strong>{countdownParts&&!stale?String(countdownParts.minutes).padStart(2,"0"):"—"}</strong>
                   <span>Minutes</span>
                 </div>
               </div>
             </div>
           </section>
 
-          <section className="weeklyLbTableCard">
-            <div className="weeklyLbTableHeader">
-              <div>
+          {rows.length > 3 && (
+            <section data-dripz-weather-surface="weekly-positions" className="weeklyLbTableCard">
+              <div className="weeklyLbTableHeader">
                 <h2>Positions</h2>
               </div>
 
-              <div className="weeklyLbTablePills">
-                <div className="weeklyLbTablePill">
-                  <span>Players</span>
-                  <strong>{config?.player_count ?? rows.length}</strong>
-                </div>
+              <div className="weeklyLbRows">
+                {rows.slice(3).map((row, index) => {
+                  const idx = index + 3;
+                  const accent = rankAccent(idx);
 
-                <div className="weeklyLbTablePill weeklyLbTablePillNear">
-                  <span>Wagered</span>
-                  <strong>
-                    <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                    {totalWeeklyNear}
-                  </strong>
-                </div>
+                  return (
+                    <div
+                      data-dripz-weather-surface="weekly-row" className={`weeklyLbRankRow ${row.isPaidSpot ? "weeklyLbRankRowPaid" : ""}`}
+                      key={`${row.epoch_id}_${row.player}_${idx}`}
+                    >
+                      <div className="weeklyLbRankLeft">
+                        <div
+                          className="weeklyLbRankNum"
+                          style={{ borderColor: accent, color: accent }}
+                        >
+                          #{idx + 1}
+                        </div>
+
+                        <button
+                          type="button"
+                          className="weeklyLbAvatar weeklyLbAvatarButton"
+                          onClick={() => openProfileModal(row.player)} disabled={WEEKLY_LB_COMING_SOON}
+                          aria-label={`View ${row.username} profile`}
+                        >
+                          <img
+                            src={row.pfp_url || DRIPZ_SRC}
+                        referrerPolicy="no-referrer"
+                            alt={row.username}
+                            draggable={false}
+                            onError={(e) => {
+                              const img = e.currentTarget as HTMLImageElement;
+                              if (img.getAttribute("src")!==DRIPZ_SRC) img.src=DRIPZ_SRC;
+                            }}
+                          />
+                          {row.level != null && <span className="weeklyLbLevelPill" style={levelBadgeStyle(row.level)}>Lvl {row.level}</span>}
+                        </button>
+
+                        <div className="weeklyLbPlayerMeta">
+                          <strong>{row.username}</strong>
+                          {row.isPaidSpot ? (
+                            <span>{config?.finalized?"Reward spot":"Projected reward"} • {row.payoutPercent}</span>
+                          ) : (
+                            <span>Outside reward spots</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="weeklyLbRankRight weeklyLbRankRightStack">
+                        <div className="weeklyLbAmountPill">
+                          <span>Wagered</span>
+                           <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                          <strong>{row.wagerSol}</strong>
+                        </div>
+
+                        <div
+                          className={
+                            row.isPaidSpot
+                              ? "weeklyLbAmountPill weeklyLbPayoutPill"
+                              : "weeklyLbAmountPill weeklyLbPayoutPill weeklyLbPayoutPillEmpty"
+                          }
+                        >
+                          <span>Reward</span>
+                          <img src={SOLANA_SRC} alt="SOL" draggable={false} />
+                          <strong>{row.isPaidSpot ? row.payoutSol : "0.0000"}</strong>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
               </div>
-            </div>
-
-            <div className="weeklyLbRows">
-              {rows.map((row, idx) => {
-                const accent = rankAccent(idx);
-
-                return (
-                  <div
-                    className={`weeklyLbRankRow ${
-                      idx < 3 ? "weeklyLbRankRowTop" : ""
-                    } ${row.isPaidSpot ? "weeklyLbRankRowPaid" : ""}`}
-                    key={`${row.epoch_id}_${row.player}_${idx}`}
-                  >
-                    <div className="weeklyLbRankLeft">
-                      <div
-                        className="weeklyLbRankNum"
-                        style={{ borderColor: accent, color: accent }}
-                      >
-                        #{idx + 1}
-                      </div>
-
-                      <button
-                        type="button"
-                        className="weeklyLbAvatar weeklyLbAvatarButton"
-                        onClick={() => openProfileModal(row.player)}
-                        title={`View ${row.username}`}
-                      >
-                        <img
-                          src={row.pfp_url || DRIPZ_SRC}
-                          alt={row.username}
-                          draggable={false}
-                          onError={(e) => {
-                            const img = e.currentTarget as HTMLImageElement;
-                            if (img.src !== DRIPZ_SRC) img.src = DRIPZ_SRC;
-                          }}
-                        />
-                      </button>
-
-                      <div className="weeklyLbPlayerMeta">
-                        <strong title={row.username}>{row.username}</strong>
-                        {row.isPaidSpot ? (
-                          <span>Reward spot • {row.payoutPercent}</span>
-                        ) : (
-                          <span>Outside reward spots</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="weeklyLbRankRight weeklyLbRankRightStack">
-                      <div className="weeklyLbAmountPill">
-                        <span>Wagered</span>
-                        <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                        <strong>{row.wagerNear}</strong>
-                      </div>
-
-                      <div
-                        className={
-                          row.isPaidSpot
-                            ? "weeklyLbAmountPill weeklyLbPayoutPill"
-                            : "weeklyLbAmountPill weeklyLbPayoutPill weeklyLbPayoutPillEmpty"
-                        }
-                      >
-                        <span>Reward</span>
-                        <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                        <strong>{row.isPaidSpot ? row.payoutNear : "0.0000"}</strong>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {!loading && !err && rows.length === 0 ? (
-                <div className="weeklyLbEmpty">
-                  No wagers tracked yet.
-                </div>
-              ) : null}
-
-              {loading && rows.length === 0 ? (
-                <div className="weeklyLbEmpty">Loading weekly leaderboard…</div>
-              ) : null}
-            </div>
-          </section>
+            </section>
+          )}
         </div>
 
         {WEEKLY_LB_COMING_SOON ? (
@@ -1056,136 +872,27 @@ export default function WeeklyLeaderboard() {
             </div>
           </div>
         ) : null}
-      {profileModalOpen ? (
-        <div className="weeklyProfileOverlay" onMouseDown={closeProfileModal}>
-          <div
-            className="weeklyProfileCard"
-            onMouseDown={(e) => e.stopPropagation()}
-            style={
-              (() => {
-                const c = levelHexColor(profileModalLevel || 1);
-                return {
-                  ["--weeklyProfileBorder" as any]: hexToRgba(c, 0.35),
-                  ["--weeklyProfileGlow" as any]: hexToRgba(c, 0.22),
-                  ["--weeklyProfileBg" as any]: `linear-gradient(180deg, ${hexToRgba(c, 0.16)}, rgba(0,0,0,0))`,
-                  ["--weeklyProfileText" as any]: c,
-                } as any;
-              })()
-            }
-          >
-            <div className="weeklyProfileHeader">
-              <div className="weeklyProfileTitle">Profile</div>
-              <button
-                type="button"
-                className="weeklyProfileClose"
-                onClick={closeProfileModal}
-                title="Close"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="weeklyProfileBody">
-              {profileModalLoading ? (
-                <div className="weeklyProfileMuted">Loading…</div>
-              ) : (
-                <>
-                  <div className="weeklyProfileTopRow">
-                    {profileModalProfile?.pfp_url ? (
-                      <img
-                        alt="pfp"
-                        src={profileModalProfile.pfp_url}
-                        className="weeklyProfileAvatar"
-                        draggable={false}
-                        onError={(e) => {
-                          const img = e.currentTarget as HTMLImageElement;
-                          if (img.src !== DRIPZ_SRC) img.src = DRIPZ_SRC;
-                        }}
-                      />
-                    ) : (
-                      <img
-                        alt="pfp"
-                        src={DRIPZ_SRC}
-                        className="weeklyProfileAvatar"
-                        draggable={false}
-                      />
-                    )}
-
-                    <div className="weeklyProfileIdentity">
-                      <div className="weeklyProfileName">
-                        {profileModalName || shortenAccount(profileModalAccountId) || "User"}
-                      </div>
-                      <div className="weeklyProfilePills">
-                        <span
-                          className="weeklyProfilePill"
-                          style={levelBadgeStyle(profileModalLevel || 1)}
-                        >
-                          Lvl {profileModalLevel || 1}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="weeklyProfileStatsGrid">
-                    <div className="weeklyProfileStatBox">
-                      <div className="weeklyProfileStatLabel">Wagered</div>
-                      <div className="weeklyProfileStatValue">
-                        {profileModalStats ? (
-                          <span className="weeklyNearInline">
-                            <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                            <span>{profileModalStats.totalWager.toFixed(4)}</span>
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="weeklyProfileStatBox">
-                      <div className="weeklyProfileStatLabel">Biggest Win</div>
-                      <div className="weeklyProfileStatValue">
-                        {profileModalStats ? (
-                          <span className="weeklyNearInline">
-                            <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                            <span>{profileModalStats.highestWin.toFixed(4)}</span>
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="weeklyProfileStatBox">
-                      <div className="weeklyProfileStatLabel">PnL</div>
-                      <div className="weeklyProfileStatValue">
-                        {profileModalStats ? (
-                          <span className="weeklyNearInline">
-                            <img src={NEAR2_SRC} alt="NEAR" draggable={false} />
-                            <span>{profileModalStats.pnl.toFixed(4)}</span>
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {selectedPlayer && (
+        <PlayerProfilePopup
+          accountId={selectedPlayer.player}
+          fallbackName={selectedPlayer.username}
+          fallbackAvatar={selectedPlayer.pfp_url || undefined}
+          fallbackLevel={selectedPlayer.level ?? undefined}
+          onClose={() => { clickSound(); setSelectedPlayer(null); }}
+        />
+      )}
 
       </section>
 
       <style>{`
+        @media (prefers-reduced-motion: reduce) { .weeklyLbPulse { animation: none !important; } .weeklyLbContent { transition: none; } }
+        @media (max-width: 991px) { .weeklyLbShell { padding-bottom: calc(96px + env(safe-area-inset-bottom,0px)); } }
         .weeklyLbPage {
           min-height: 100%;
           color: rgba(255,255,255,0.95);
-          background:
-            radial-gradient(circle at 18% 16%, rgba(103, 65, 255, 0.35), transparent 34%),
-            radial-gradient(circle at 82% 22%, rgba(56, 189, 248, 0.16), transparent 32%),
-            linear-gradient(180deg, #09090f 0%, #050507 100%);
+          box-sizing: border-box;
+          background: #09090f url(${JSON.stringify(WEEKLY_BG_SRC)}) center top / cover no-repeat;
+          background-attachment: fixed;
           padding: clamp(12px, 2.4vw, 24px);
           overflow-x: hidden;
         }
@@ -1306,17 +1013,50 @@ export default function WeeklyLeaderboard() {
 
         .weeklyLbCardHeader {
           display: flex;
+          flex-direction: column;
           align-items: center;
-          justify-content: space-between;
+          justify-content: center;
           gap: 12px;
           color: rgba(255,255,255,0.82);
           font-weight: 1000;
           text-transform: uppercase;
           letter-spacing: 0.08em;
           font-size: 12px;
-          margin-bottom: 14px;
+          margin: 0 auto 14px;
+          position: relative;
+          width: fit-content;
+          max-width: 100%;
+          z-index: 10;
         }
-
+        .weeklyLbUsdHero {display:flex;flex-direction:column;align-items:center;gap:5px;text-align:center;max-width:100%;min-width:0;text-shadow:0 2px 12px rgba(0,0,0,.9)}
+        .weeklyLbUsdHero>span {font-size:10px;letter-spacing:.14em;color:rgba(255,255,255,.76)}
+        .weeklyLbUsdHero>strong {font-size:clamp(28px,4.2vw,48px);line-height:1.1;letter-spacing:-.045em;color:#fff;font-weight:1000;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+        .weeklyLbHeaderTotals {display:flex;flex-wrap:wrap;justify-content:center;align-items:flex-start;gap:8px 16px;min-width:0}
+        .weeklyLbUsdHero {
+          appearance: none; border: 0; background: none; padding: 0 22px 4px;
+          color: inherit; font: inherit; text-transform: inherit; cursor: pointer;
+          position: relative;
+        }
+        .weeklyLbUsdHero:focus-visible { outline: 2px solid #a78bfa; outline-offset: 4px; border-radius: 8px; }
+        .weeklyLbRewardChevron { position: absolute; right: 0; bottom: 12px; color: #d5caff; transition: transform 160ms ease; }
+        .weeklyLbUsdHero[aria-expanded="true"] .weeklyLbRewardChevron { transform: rotate(180deg); }
+        .weeklyLbRewardDropdown {
+          position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+          width: max-content; max-width: min(280px, calc(100vw - 64px)); box-sizing: border-box;
+          padding: 12px; border: 1px solid rgba(149,122,255,.35); border-radius: 16px;
+          background: #171522; box-shadow: 0 12px 30px #0009, inset 0 1px 0 #ffffff0d;
+          z-index: 11; flex-wrap: nowrap;
+          animation: weeklyLbRewardReveal 150ms ease-out;
+        }
+        .weeklyLbRewardDropdown[hidden] { display: none; }
+        .weeklyLbRewardDropdown .weeklyLbHeaderAmount { max-width: 100%; box-sizing: border-box; }
+        .weeklyLbRewardDropdown .weeklyLbHeaderAmount strong { overflow-wrap: anywhere; min-width: 0; }
+        @keyframes weeklyLbRewardReveal { from { opacity: 0; transform: translate(-50%, -5px); } to { opacity: 1; transform: translate(-50%, 0); } }
+        @media (prefers-reduced-motion: reduce) { .weeklyLbRewardDropdown { animation: none; } .weeklyLbRewardChevron { transition: none; } }
+        .weeklyLbHeaderMetric {display:flex;flex-direction:column;align-items:center;gap:5px;min-width:0}
+        .weeklyLbHeaderMetric>span {font-size:9px;letter-spacing:.04em;color:rgba(255,255,255,.76);text-align:center;text-shadow:0 1px 6px #000}
+        .weeklyLbDistributedAmount {color:#86efac !important;border-color:rgba(52,211,153,.28) !important;background:rgba(52,211,153,.075) !important}
+        @media(max-width:480px){.weeklyLbCardHeader{gap:9px}.weeklyLbHeaderTotals{gap:8px 12px}.weeklyLbHeaderMetric>span{font-size:8px}.weeklyLbHeaderMetric .weeklyLbHeaderAmount{gap:4px;padding:5px 7px}.weeklyLbHeaderMetric .weeklyLbHeaderAmount strong{font-size:11px}}
         .weeklyLbHeaderAmount {
           display: inline-flex;
           align-items: center;
@@ -1352,7 +1092,7 @@ export default function WeeklyLeaderboard() {
           gap: 12px;
           min-height: 260px;
           margin-top: 12px;
-          padding: 18px 0 26px;
+          padding: 30px 0 32px;
         }
 
         .weeklyLbPodiumCol {
@@ -1506,7 +1246,7 @@ export default function WeeklyLeaderboard() {
         }
 
         .weeklyLbPodiumRewardValue {
-          margin-top: 10px;
+          margin-bottom: 14px;
           display: inline-flex;
           align-items: center;
           justify-content: center;
@@ -1523,6 +1263,31 @@ export default function WeeklyLeaderboard() {
           height: 18px;
           object-fit: contain;
           flex: 0 0 auto;
+        }
+
+        .weeklyLbPodiumWager {
+          margin-top: 8px;
+          min-width: 0;
+        }
+        .weeklyLbPodiumWagerValue {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
+          font-size: 12px;
+          font-weight: 900;
+          font-variant-numeric: tabular-nums;
+          color: rgba(255,255,255,0.88);
+          min-width: 0;
+        }
+        .weeklyLbPodiumRewardValue > span,
+        .weeklyLbPodiumWagerValue > span { min-width: 0; overflow-wrap: anywhere; }
+        .weeklyLbPodiumWagerValue img { width: 15px; height: 15px; object-fit: contain; flex: 0 0 auto; }
+        .weeklyLbPodiumStatus { text-align: center; color: rgba(255,255,255,0.62); font-size: 12px; padding: 6px 0; }
+        @media (max-width: 560px) {
+          .weeklyLbPodiumWager { margin-top: 6px; }
+          .weeklyLbPodiumWagerValue { font-size: 11px; gap: 3px; }
+          .weeklyLbPodiumWagerValue img { width: 13px; height: 13px; }
         }
 
         .weeklyLbTableCard {
@@ -1545,50 +1310,10 @@ export default function WeeklyLeaderboard() {
           font-weight: 1000;
         }
 
-        .weeklyLbTablePills {
-          display: flex;
-          align-items: center;
-          justify-content: flex-end;
-          gap: 8px;
-          flex-wrap: wrap;
-        }
 
-        .weeklyLbTablePill {
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          min-height: 36px;
-          padding: 7px 11px;
-          border-radius: 999px;
-          border: 1px solid rgba(149,122,255,0.20);
-          background: rgba(103,65,255,0.08);
-          color: rgba(255,255,255,0.78);
-        }
 
-        .weeklyLbTablePill span {
-          font-size: 10px;
-          font-weight: 950;
-          text-transform: uppercase;
-          letter-spacing: 0.08em;
-          color: rgba(255,255,255,0.54);
-        }
 
-        .weeklyLbTablePill strong {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 12px;
-          font-weight: 1000;
-          color: rgba(255,255,255,0.94);
-          font-variant-numeric: tabular-nums;
-        }
 
-        .weeklyLbTablePill img {
-          width: 16px;
-          height: 16px;
-          object-fit: contain;
-          flex: 0 0 auto;
-        }
 
         .weeklyLbRows {
           display: grid;
@@ -1818,173 +1543,6 @@ export default function WeeklyLeaderboard() {
           transform: translateY(0) scale(0.98);
         }
 
-        .weeklyProfileOverlay {
-          position: fixed;
-          inset: 0;
-          z-index: 12000;
-          background: rgba(0,0,0,0.58);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 16px;
-          touch-action: none;
-        }
-
-        .weeklyProfileCard {
-          width: min(420px, 92vw);
-          border-radius: 18px;
-          border: 1px solid var(--weeklyProfileBorder, rgba(148,163,184,0.18));
-          background:
-            radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.18), transparent 55%),
-            radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.18), transparent 55%),
-            rgba(7, 12, 24, 0.98);
-          box-shadow:
-            0 24px 60px rgba(0,0,0,0.65),
-            0 0 0 1px rgba(255,255,255,0.04),
-            0 0 26px var(--weeklyProfileGlow, rgba(148,163,184,0.10));
-          overflow: hidden;
-          backdrop-filter: blur(16px);
-          -webkit-backdrop-filter: blur(16px);
-        }
-
-        .weeklyProfileHeader {
-          padding: 14px;
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          border-bottom: 1px solid rgba(148,163,184,0.14);
-          background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(255,255,255,0.00));
-        }
-
-        .weeklyProfileTitle {
-          font-weight: 950;
-          font-size: 14px;
-          letter-spacing: 0.2px;
-          color: #e5e7eb;
-        }
-
-        .weeklyProfileClose {
-          width: 34px;
-          height: 34px;
-          border-radius: 12px;
-          border: 1px solid rgba(148,163,184,0.18);
-          background: rgba(255,255,255,0.04);
-          color: #cbd5e1;
-          font-size: 16px;
-          cursor: pointer;
-        }
-
-        .weeklyProfileBody {
-          padding: 14px;
-        }
-
-        .weeklyProfileMuted {
-          color: #94a3b8;
-          font-size: 13px;
-          font-weight: 800;
-        }
-
-        .weeklyProfileTopRow {
-          display: flex;
-          gap: 12px;
-          align-items: center;
-          margin-bottom: 12px;
-        }
-
-        .weeklyProfileAvatar {
-          width: 64px;
-          height: 64px;
-          border-radius: 16px;
-          border: 1px solid var(--weeklyProfileBorder, rgba(148,163,184,0.18));
-          object-fit: cover;
-          background: rgba(255,255,255,0.04);
-          flex: 0 0 auto;
-          box-shadow:
-            0 0 0 3px var(--weeklyProfileGlow, rgba(148,163,184,0.12)),
-            0 14px 26px rgba(0,0,0,0.30);
-        }
-
-        .weeklyProfileIdentity {
-          flex: 1;
-          min-width: 0;
-        }
-
-        .weeklyProfileName {
-          font-size: 16px;
-          font-weight: 950;
-          color: #e5e7eb;
-          line-height: 1.1;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-        }
-
-        .weeklyProfilePills {
-          margin-top: 8px;
-          display: flex;
-          gap: 8px;
-          align-items: center;
-          flex-wrap: wrap;
-        }
-
-        .weeklyProfilePill {
-          font-size: 12px;
-          font-weight: 950;
-          padding: 4px 10px;
-          border-radius: 999px;
-          border: 1px solid var(--weeklyProfileBorder, rgba(148,163,184,0.18)) !important;
-          background: var(--weeklyProfileBg, rgba(255,255,255,0.04)) !important;
-          color: var(--weeklyProfileText, #e5e7eb) !important;
-          box-shadow: 0 0 16px var(--weeklyProfileGlow, rgba(148,163,184,0.14));
-          white-space: nowrap;
-        }
-
-        .weeklyProfileStatsGrid {
-          display: grid;
-          grid-template-columns: repeat(3, minmax(0, 1fr));
-          gap: 10px;
-          margin-top: 10px;
-        }
-
-        .weeklyProfileStatBox {
-          padding: 10px;
-          border-radius: 14px;
-          border: 1px solid rgba(148,163,184,0.14);
-          background: rgba(255,255,255,0.04);
-          overflow: hidden;
-        }
-
-        .weeklyProfileStatLabel {
-          font-size: 11px;
-          font-weight: 900;
-          color: #94a3b8;
-          letter-spacing: 0.2px;
-          margin-bottom: 4px;
-        }
-
-        .weeklyProfileStatValue {
-          font-size: 13px;
-          font-weight: 950;
-          color: #e5e7eb;
-          white-space: nowrap;
-          font-variant-numeric: tabular-nums;
-        }
-
-        .weeklyNearInline {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          white-space: nowrap;
-        }
-
-        .weeklyNearInline img {
-          width: 14px;
-          height: 14px;
-          object-fit: contain;
-          flex: 0 0 auto;
-          filter: drop-shadow(0 2px 0 rgba(0,0,0,0.45));
-        }
-
         @keyframes weeklyLbPulse {
           0%, 100% { transform: scale(0.85); opacity: 0.65; }
           50% { transform: scale(1.18); opacity: 1; }
@@ -2025,13 +1583,6 @@ export default function WeeklyLeaderboard() {
         }
 
         @media (max-width: 560px) {
-          .weeklyProfileStatsGrid {
-            gap: 8px;
-          }
-
-          .weeklyProfileStatValue {
-            font-size: 12.5px;
-          }
 
           .weeklyLbPage {
             padding: 10px;
@@ -2078,7 +1629,7 @@ export default function WeeklyLeaderboard() {
             grid-template-columns: 1fr 1fr 1fr;
             gap: 8px;
             min-height: 210px;
-            padding: 16px 0 20px;
+            padding: 22px 0 28px;
           }
 
           .weeklyLbPodiumColFirst {
@@ -2121,7 +1672,7 @@ export default function WeeklyLeaderboard() {
           }
 
           .weeklyLbPodiumRewardValue {
-            margin-top: 8px;
+            margin-bottom: 12px;
             gap: 5px;
             font-size: 12px;
           }
@@ -2137,10 +1688,6 @@ export default function WeeklyLeaderboard() {
             gap: 10px;
           }
 
-          .weeklyLbTablePills {
-            justify-content: flex-start;
-            width: 100%;
-          }
 
           .weeklyLbRankRow {
             padding: 10px;
@@ -2250,6 +1797,106 @@ export default function WeeklyLeaderboard() {
             width: 46px;
             height: 46px;
           }
+        }
+
+        /* Level pills match chat; the avatar remains clipped to its own radius. */
+        .weeklyLbAvatarButton.weeklyLbPodiumAvatarWrap,
+        .weeklyLbAvatarButton.weeklyLbAvatar {
+          position: relative;
+          overflow: visible;
+        }
+        .weeklyLbAvatarButton.weeklyLbPodiumAvatarWrap > img,
+        .weeklyLbAvatarButton.weeklyLbAvatar > img { border-radius: inherit; }
+        .weeklyLbLevelPill {
+          position: absolute; top: -8px; right: -8px; z-index: 5;
+          display: inline-flex; align-items: center; justify-content: center;
+          font-size: 9px; line-height: 14px; padding: 1px 6px;
+          font-weight: 950; border-radius: 999px; white-space: nowrap;
+          box-shadow: 0 4px 12px rgba(0,0,0,.45);
+          backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+          pointer-events: none;
+        }
+        @media (max-width: 560px) {
+          .weeklyLbLevelPill { top: -7px; right: -7px; font-size: 8px; padding: 0 5px; }
+        }
+        /* DRIPZ weekly podium: same sculpted liquid metal as the Jackpot tiles. */
+        .weeklyLbRewardsCard {
+          background-color: #11111c;
+          background-image: linear-gradient(180deg, rgba(18,18,28,.78), rgba(8,8,12,.68));
+          background-size: cover;
+          background-position: center;
+          background-repeat: no-repeat;
+          backdrop-filter: none;
+          -webkit-backdrop-filter: none;
+        }
+        .weeklyLbPodiumUserCardFirst { --weekly-accent: #facc15; --weekly-accent-soft: #facc1533; }
+        .weeklyLbPodiumUserCardSecond { --weekly-accent: #60a5fa; --weekly-accent-soft: #60a5fa33; }
+        .weeklyLbPodiumUserCardThird { --weekly-accent: #a855f7; --weekly-accent-soft: #a855f733; }
+        .weeklyLbPodiumWrap { padding-top: 36px; padding-bottom: 40px; }
+        .weeklyLbPodiumUserCard {
+          position: relative;
+          isolation: isolate;
+          box-sizing: border-box;
+          border: 2px solid var(--weekly-accent);
+          border-radius: 14px;
+          padding: 46px 10px 14px;
+          background: radial-gradient(ellipse at 50% 12%, var(--weekly-accent-soft), transparent 65%), linear-gradient(112deg,#ffffff09,transparent 24%,transparent 75%,#ffffff08), linear-gradient(180deg,#151421,#080910 67%,#161221);
+          box-shadow: inset 0 0 0 1px #ffffff70, inset 0 0 9px var(--weekly-accent), inset 0 -5px 0 #0009, 0 3px 0 #080710, 0 5px 0 var(--weekly-accent-soft), 0 0 12px var(--weekly-accent-soft);
+        }
+        .weeklyLbPodiumUserCard::before {
+          content: ""; position: absolute; inset: 3px; border: 1px solid #ffffff38;
+          border-radius: 10px; pointer-events: none; z-index: -1;
+          background: linear-gradient(105deg,#ffffff18,transparent 12%,transparent 88%,#ffffff12);
+        }
+        .weeklyLbSignatureDrip {
+          position: absolute; top: 0; left: 0; width: 100%; height: 36px;
+          color: var(--weekly-accent); border-radius: 12px 12px 0 0;
+          overflow: hidden; pointer-events: none; z-index: 1;
+          filter: drop-shadow(0 3px 2px #000c) drop-shadow(0 0 4px var(--weekly-accent));
+        }
+        @media (min-width: 561px) {
+          .weeklyLbPodiumWrap {
+            grid-template-columns: minmax(0, 240px) minmax(0, 270px) minmax(0, 240px);
+            justify-content: center;
+            gap: clamp(12px, 2vw, 22px);
+          }
+        }
+        .weeklyLbPodiumUserCard .weeklyLbPodiumAvatarWrap {
+          border-radius: 50%;
+          border-color: var(--weekly-accent);
+          box-shadow: 0 0 0 1px #ffffff7a, 0 3px 0 #05040a, 0 0 12px var(--weekly-accent-soft);
+        }
+        .weeklyLbPodiumRewardValue {
+          box-sizing: border-box;
+          padding: 0;
+          border: 0;
+          border-radius: 0;
+          background: none;
+          box-shadow: none;
+          text-shadow: 0 2px 5px #000, 0 0 12px var(--weekly-accent-soft);
+        }
+        @media (max-width: 560px) {
+          .weeklyLbPage { background-attachment: scroll; }
+          .weeklyLbPodiumWrap { padding-top: 28px; padding-bottom: 34px; }
+          .weeklyLbPodiumUserCard { padding: 34px 5px 11px; border-radius: 12px; }
+          .weeklyLbSignatureDrip { height: 27px; border-radius: 10px 10px 0 0; }
+          .weeklyLbPodiumRewardValue { padding: 0; gap: 3px; }
+        }
+
+        /* USD estimate under each podium reward, using the shared price. */
+        .weeklyLbPodiumRewardStack {
+          display: flex; flex-direction: column; align-items: center;
+          width: 100%; min-width: 0; gap: 3px; margin-bottom: 14px;
+        }
+        .weeklyLbPodiumRewardStack .weeklyLbPodiumRewardValue { margin-bottom: 0; }
+        .weeklyLbPodiumRewardUsd {
+          color: rgba(255,255,255,.72); font-size: 11px; font-weight: 800;
+          line-height: 1.25; font-variant-numeric: tabular-nums;
+          text-shadow: 0 2px 5px #000; max-width: 100%; overflow-wrap: anywhere;
+        }
+        @media (max-width: 560px) {
+          .weeklyLbPodiumRewardStack { margin-bottom: 12px; gap: 2px; }
+          .weeklyLbPodiumRewardUsd { font-size: 10px; }
         }
       `}</style>
     </main>

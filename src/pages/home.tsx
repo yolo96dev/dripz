@@ -1,5 +1,5 @@
-
-
+import { GAMES, CORE, pda } from "@/solana/client";
+import { profile as readNewProfile, xp as readNewXp, sendChecked, hasPrice, invalidateRounds } from "@/solana/actions";
 function formatRoundBadge(roundId: any): string {
   const r = String(roundId ?? "").trim();
   if (!r) return "";
@@ -9,92 +9,70 @@ function formatRoundBadge(roundId: any): string {
 }
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
+
+
+
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId } from "react";
+import { installAudioUnlock, playSound, unlockAudio } from "../audio/index";
+import { notify } from "../notifications/index";
+import { useReelAudio } from "@/audio/jackpot/useReelAudio";
+import PlayerProfilePopup from "@/components/PlayerProfilePopup";
 import styles from "@/styles/app.module.css";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
-import Near2Img from "@/assets/near2.png";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { PublicKey, Transaction, VersionedTransaction } from "@solana/web3.js";
+import { jackpotView, jackpotSnapshot, buildJackpotTransaction, invalidateJackpot, jackpotHistory, confirmedJackpotResult } from "@/lib/jackpotSolana";
+import { recordJackpotLogs } from "@/lib/jackpotTickets";
+import { buildVisualReel, carryReelOffset, landingProfile, ticketTier, SNAP_MS } from "@/lib/jackpotAnimation";
+import { dailyRecord, winningTicket, isHybridVersion, latestProgressiveWinner } from "@/lib/jackpotResults";
+import { verifyJackpotResult, type ProofResult } from "@/lib/jackpotProof";
+import { parseWagerLamports, formatWagerLamports, normalizeWagerInput, assertWagerBounds, safeProfileImage, freshness, ExpiringMap } from "@/lib/jackpotSafety";
+import { sharedSolPrice, type SolPrice } from "@/solana/sharedSolPrice";
+import { pendingSubmission, submissionInFlight, checkPendingSubmission, acknowledgePendingSubmission, WalletContextChangedError } from "@/solana/submissionRecovery";
+const JP_DEBUG = import.meta.env.DEV && import.meta.env.VITE_DRIPZ_TX_DEBUG === "1";
+import SolanaImg from "@/assets/solana.png";
 import DripzImg from "@/assets/dripz.png";
 import LootboxBgImg from "@/assets/bg.png";
-import { supabase } from "@/lib/supabase";
 
-const NEAR2_SRC = (Near2Img as any)?.src ?? (Near2Img as any);
+
+const SOLANA_SRC = (SolanaImg as any)?.src ?? (SolanaImg as any);
 const DRIPZ_SRC = (DripzImg as any)?.src ?? (DripzImg as any);
 const LOOTBOX_BG_SRC = (LootboxBgImg as any)?.src ?? (LootboxBgImg as any);
-
-const CONTRACT = "dripzjp.near";
-const PROFILE_CONTRACT = "dripzpf.near";
-const XP_CONTRACT = "dripzxp.near";
-const COINFLIP_CONTRACT = "dripzcf.near";
-
-// ------------------------------
-// ✅ Supabase (shared singleton)
-// ------------------------------
-
-const USE_DB_DEGEN = true;
-const DEGEN_NETWORK = "testnet";
-
-// ✅ EST/EDT day bucket (override with VITE_DEGEN_TZ if desired)
-const DEGEN_TZ =
-  (typeof import.meta !== "undefined" && (import.meta as any)?.env?.VITE_DEGEN_TZ) ||
-  "America/New_York";
-
-function dayKeyInTz(ms: number, tz: string) {
-  try {
-    // stable YYYY-MM-DD
-    return new Date(ms).toLocaleDateString("en-CA", { timeZone: tz });
-  } catch {
-    return new Date(ms).toISOString().slice(0, 10);
-  }
-}
+// Optional transparent winner artwork, just like the Getting Started overlay.
+const winnerArtwork = import.meta.glob("/src/assets/winner.png", { eager: true, query: "?url", import: "default" }) as Record<string, string>;
+const WINNER_BG_SRC = winnerArtwork["/src/assets/winner.png"];
 
 
-
-// ✅ Default to official RPC. Override with NEXT_PUBLIC_NEAR_RPC if you want.
-const RPC =
-  import.meta.env.VITE_NEAR_RPC ||
-  "https://rpc.mainnet.near.org";
-
-// Gas (match your contract expectations)
-const GAS_ENTER = "200000000000000"; // 200 Tgas
-const GAS_REFUND = "200000000000000"; // 200 Tgas
+const JACKPOT_PROGRAM_ID = GAMES.toBase58();
+const DEGEN_TZ = import.meta.env.VITE_DEGEN_TZ || "America/New_York";
+const XP_PROGRAM_ID = CORE.toBase58();
 
 // Polling
 const POLL_MS = (() => {
-  const v =
-    typeof process !== "undefined"
-      ? Number((process as any)?.env?.NEXT_PUBLIC_JP_POLL_MS)
-      : NaN;
-  return Number.isFinite(v) && v > 1000 ? v : 10000;
+  const v = Number(import.meta.env.VITE_JP_POLL_MS);
+  return Number.isFinite(v) && v >= 5000 ? v : 15000;
 })();
 
 // After final spin, reset wheel after X ms (editable)
 const WHEEL_RESET_MS = (() => {
-  const v =
-    typeof process !== "undefined"
-      ? Number((process as any)?.env?.NEXT_PUBLIC_WHEEL_RESET_MS)
-      : NaN;
+  const v = Number(import.meta.env.VITE_WHEEL_RESET_MS);
   return Number.isFinite(v) && v > 0 ? v : 10000;
 })();
 
 // Slow-spin tuning (editable)
 const WHEEL_SLOW_STEP_MS = (() => {
-  const v =
-    typeof process !== "undefined"
-      ? Number((process as any)?.env?.NEXT_PUBLIC_WHEEL_SLOW_STEP_MS)
-      : NaN;
+  const v = Number(import.meta.env.VITE_WHEEL_SLOW_STEP_MS);
   return Number.isFinite(v) && v > 0 ? v : 420;
 })();
 
 const WHEEL_SLOW_GAP_MS = (() => {
-  const v =
-    typeof process !== "undefined"
-      ? Number((process as any)?.env?.NEXT_PUBLIC_WHEEL_SLOW_GAP_MS)
-      : NaN;
+  const v = Number(import.meta.env.VITE_WHEEL_SLOW_GAP_MS);
   return Number.isFinite(v) && v >= 0 ? v : 80;
 })();
 
 // ---- wheel geometry (MATCHES CSS BELOW) ----
-const WHEEL_ITEM_W = 150;
+const WHEEL_ITEM_W = 138;
 const WHEEL_GAP = 10;
 const WHEEL_PAD_LEFT = 10;
 const WHEEL_STEP = WHEEL_ITEM_W + WHEEL_GAP;
@@ -104,59 +82,77 @@ const WHEEL_SLOW_TILE_MS =
   Math.max(160, WHEEL_SLOW_STEP_MS + WHEEL_SLOW_GAP_MS) * 10;
 
 const MAX_ENTRIES_FETCH = 600;
-const MAX_WHEEL_BASE = 220;
+const MAX_WHEEL_BASE = 64; // visual strip only; full ticket ledger remains unchanged
 
-type RoundStatus = "OPEN" | "PAID" | "CANCELLED";
+type RoundStatus = "OPEN" | "LOCKED" | "SETTLED" | "PAID" | "CANCELLED";
+const resolved = (r: Round | null | undefined): r is Round & { status: "SETTLED" | "PAID" } => !!r && (r.status === "SETTLED" || r.status === "PAID");
 type Round = {
   id: string;
   status: RoundStatus;
-  started_at_ns: string;
-  ends_at_ns: string;
-  paid_at_ns?: string;
-  cancelled_at_ns?: string;
+  version?: number;
+  frozen?: boolean;
+  unmatched_expires_at_ms?: string;
+  beacon_round?: string;
+  beacon_at_ms?: string;
+  oracle_overdue_at_ms?: string;
+  started_at_ms: string;
+  ends_at_ms: string;
+  paid_at_ms?: string;
+  cancelled_at_ms?: string;
 
-  min_entry_yocto: string;
+  min_entry_lamports: string;
+  max_entry_lamports?: string;
   fee_bps: string;
   fee_account: string;
 
-  total_pot_yocto: string;
+  total_pot_lamports: string;
   entries_count: string;
   distinct_players_count: string;
   entropy_hash_hex: string;
 
   winner?: string;
-  prize_yocto?: string;
-  fee_yocto?: string;
+  prize_lamports?: string;
+  cum_jp1_payout_lamports?: string;
+  cum_jp2_payout_lamports?: string;
+  fee_lamports?: string;
+  settled_at_ms?: string;
+  round_address?: string;
+  round_creator?: string;
+  request_seed_hex?: string;
+  request_slot?: string;
+  randomness_hex?: string;
+  ticket?: string;
+  paid?: boolean;
+  wallet_totals?: Entry[];
 };
 
 type Entry = {
   round_id: string;
   index: string;
   player: string;
-  amount_yocto: string;
+  amount_lamports: string;
   entropy_hex?: string;
+  client_seed_hex?: string;
+  aggregate?: boolean;
+  claimed?: boolean;
 };
 
 type Profile = {
   account_id: string;
   username: string;
   pfp_url: string;
-  updated_at_ns?: string;
+  updated_at_ms?: string;
 };
 
-type PlayerStatsView = {
-  total_wagered_yocto: string;
-  highest_payout_yocto: string;
-  pnl_yocto: string;
-};
+async function getProfileDirect(
+  connection: any,
+  accountId: string,
+): Promise<Profile | null> {
+  return readNewProfile(connection, accountId);
+}
 
-type ProfileStatsState = {
-  totalWager: number;
-  highestWin: number;
-  pnl: number;
-};
 
-function biYocto(s: any): bigint {
+function biLamports(s: any): bigint {
   try {
     if (typeof s === "bigint") return s;
 
@@ -204,28 +200,9 @@ function biYocto(s: any): bigint {
   }
 }
 
-function sumYoctoStr(a: any, b: any): string {
-  return (biYocto(a) + biYocto(b)).toString();
-}
-
-function maxYoctoStr(a: any, b: any): string {
-  const A = biYocto(a);
-  const B = biYocto(b);
-  return (A >= B ? A : B).toString();
-}
-
-function yoctoToNearNumber4(yoctoStr: string): number {
+function lamportsToSolNumber4(lamportsStr: string): number {
   try {
-    const y = biYocto(yoctoStr);
-    const sign = y < 0n ? -1 : 1;
-    const abs = y < 0n ? -y : y;
-
-    const whole = abs / YOCTO;
-    const frac = abs % YOCTO;
-
-    // 4 decimals
-    const near4 = Number(whole) + Number(frac / 10n ** 20n) / 10_000;
-    return sign * near4;
+    return Number(biLamports(lamportsStr)) / 1_000_000_000;
   } catch {
     return 0;
   }
@@ -242,22 +219,27 @@ type PlayerXPView = {
 interface LastWinner {
   roundId: string;
   accountId: string;
-  prizeYocto: string;
+  prizeLamports: string;
   level: number;
   username?: string;
   pfpUrl?: string;
   chancePct?: number;
+  paid?: boolean;
 }
 
 type WheelEntryUI = {
   key: string;
   accountId: string;
-  amountYocto: string;
+  amountLamports: string;
   username?: string;
   pfpUrl?: string;
   level?: number;
   isSyntheticWinner?: boolean;
   isOptimistic?: boolean;
+  ticketNo?: string;
+  chancePct?: number;
+  aggregate?: boolean;
+  visualTotal?: boolean;
 };
 
 type CumulativeJackpotsView = {
@@ -265,15 +247,15 @@ type CumulativeJackpotsView = {
   bps_each: string;
   jp1_odds: string;
   jp2_odds: string;
-  jp1_pool_yocto: string;
-  jp2_pool_yocto: string;
+  jp1_pool_lamports: string;
+  jp2_pool_lamports: string;
   total_bps: string;
 };
 
 /**
  * ✅ DEGEN OF THE DAY (fixed)
  * We track the *winner with the lowest win chance%* (NOT win-rate)
- * within a rolling 24-hour window.
+ * within the configured calendar day.
  */
 type DegenOfDay = {
   roundId: string;
@@ -283,10 +265,10 @@ type DegenOfDay = {
   chancePct: number;
 
   // how much they contributed vs pot (for display/debug)
-  winnerTotalYocto: string;
-  potYocto: string;
+  winnerTotalLamports: string;
+  potLamports: string;
 
-  prizeYocto?: string;
+  prizeLamports?: string;
 
   setAtMs: number;
   windowEndMs: number;
@@ -296,51 +278,19 @@ type DegenOfDay = {
   level?: number;
 };
 
-type DegenRecord24h = {
-  windowStartMs: number;
-  windowEndMs: number; // windowStartMs + 24h
-  processedPaidRounds: string[];
-  record: {
-    roundId: string;
-    accountId: string;
-    chancePct: number;
-    winnerTotalYocto: string;
-    potYocto: string;
-    prizeYocto?: string;
-    setAtMs: number;
-  } | null;
-};
 
-const DEGEN_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEGEN_STORAGE_KEY = "jp_degen_24h_lowest_chance_winner_v1";
 
-const YOCTO = 10n ** 24n;
+const LAMPORTS_PER_SOL_BIGINT = 1_000_000_000n;
 
 /**
  * ✅ Ticket glow tiers based on THIS TICKET's amount (NOT total).
  * 0-10 blue, 11-20 purple, 21-50 red, 51-99 gold, 100+ rainbow
  */
-function ticketGlowClass(amountYocto: string) {
-  try {
-    const y = BigInt(amountYocto || "0");
-    if (y <= 0n) return "jpGlowBlue";
-
-    const n10 = 10n * YOCTO;
-    const n20 = 20n * YOCTO;
-    const n50 = 50n * YOCTO;
-    const n99 = 99n * YOCTO;
-    const n100 = 100n * YOCTO;
-
-    if (y <= n10) return "jpGlowBlue";
-    if (y <= n20) return "jpGlowPurple";
-    if (y <= n50) return "jpGlowRed";
-    if (y <= n99) return "jpGlowGold";
-    if (y >= n100) return "jpGlowRainbow";
-    return "jpGlowBlue";
-  } catch {
-    return "jpGlowBlue";
-  }
+function ticketGlowClass(amountLamports: string) {
+  return {gray:"jpGlowGray",purple:"jpGlowPurple",pink:"jpGlowPink",red:"jpGlowRed",gold:"jpGlowGold"}[ticketTier(amountLamports)];
 }
+
+
 
 function shortenAccount(a: string, left = 6, right = 4) {
   if (!a) return "";
@@ -415,195 +365,59 @@ function levelPillStyle(level: number) {
 }
 
 
-function nsToMs(nsStr: string) {
+function timestampToMs(msStr: string) {
+  const n = Number(msStr || "0");
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function lamportsToSol(lamports: string, decimals = 4) {
+  const y = BigInt(lamports || "0");
+  const sign = y < 0n ? "-" : "";
+  const abs = y < 0n ? -y : y;
+  const whole = abs / LAMPORTS_PER_SOL_BIGINT;
+  const frac = abs % LAMPORTS_PER_SOL_BIGINT;
+  if (decimals <= 0) return `${sign}${whole.toString()}`;
+  const d = Math.min(9, Math.max(0, decimals));
+  const fracStr = frac.toString().padStart(9, "0").slice(0, d);
+  return `${sign}${whole.toString()}.${fracStr}`;
+}
+
+function formatUsableSolBalance(lamports: string): string {
   try {
-    return Number(BigInt(nsStr || "0") / 1_000_000n);
+    // Keep a small SOL reserve for network fees. Override with VITE_SOLANA_FEE_RESERVE_SOL.
+    const reserveSol = Number(import.meta.env.VITE_SOLANA_FEE_RESERVE_SOL || "0.002");
+    const reserveLamports = BigInt(Math.max(0, Math.floor(reserveSol * 1_000_000_000)));
+    const y = biLamports(lamports || "0");
+    const usable = y > reserveLamports ? y - reserveLamports : 0n;
+    return lamportsToSol(usable.toString(), 4);
   } catch {
-    return 0;
+    return "0.0000";
   }
 }
 
-function yoctoToNear(yocto: string, decimals = 4) {
-  const y = BigInt(yocto || "0");
-  const whole = y / 10n ** 24n;
-  const frac = y % 10n ** 24n;
-  const fracStr = frac
-    .toString()
-    .padStart(24, "0")
-    .slice(0, Math.max(0, decimals));
-  if (decimals <= 0) return whole.toString();
-  return `${whole.toString()}.${fracStr}`;
-}
-
-function formatUsableNearBalance(yocto: string): string {
+function lamportsToSolPretty(lamports: string, decimals = 4) {
   try {
-    const reserve = (YOCTO * 21n) / 100n; // 0.21 NEAR kept reserved/unusable
-    const y = biYocto(yocto || "0");
-    const usable = y > reserve ? y - reserve : 0n;
-    const whole = usable / YOCTO;
-    const frac = (usable % YOCTO).toString().padStart(24, "0").slice(0, 2);
-    return `${whole.toString()}.${frac}`;
-  } catch {
-    return "0.00";
-  }
-}
-
-
-
-function sciToIntStringFloor(sci: string): string | null {
-  // Converts a number string like "1e+24" or "1.23e+5" into an integer string (floored toward 0).
-  // Returns null if it cannot parse.
-  try {
-    const s = String(sci).trim();
-    const m = s.match(/^([+-]?\d*(?:\.\d+)?)(?:[eE]([+-]?\d+))$/);
-    if (!m) return null;
-    const mant = m[1];
-    const exp = parseInt(m[2], 10);
-    if (!Number.isFinite(exp)) return null;
-
-    const sign = mant.startsWith("-") ? "-" : "";
-    const mantAbs = mant.replace(/^[-+]/, "");
-    const parts = mantAbs.split(".");
-    const intPart = parts[0] || "0";
-    const fracPart = parts[1] || "";
-    const digits = (intPart + fracPart).replace(/^0+/, "") || "0";
-    const decPlaces = fracPart.length;
-
-    // shift = exp - decPlaces
-    const shift = exp - decPlaces;
-
-    if (shift >= 0) {
-      // append zeros
-      const out = digits + "0".repeat(shift);
-      return sign && out !== "0" ? sign + out : out;
-    } else {
-      // decimal point moves left; floor toward 0 => take digits up to new point
-      const cut = digits.length + shift; // shift is negative
-      if (cut <= 0) return "0";
-      const out = digits.slice(0, cut);
-      return sign && out !== "0" ? sign + out : out;
-    }
-  } catch {
-    return null;
-  }
-}
-
-function nearToYocto(near: string): string {
-  // Accepts "1.23" (NEAR) and returns yocto string.
-  // Floors extra precision beyond 24 decimals.
-  const raw = String(near ?? "0").trim();
-  if (!raw) return "0";
-  const neg = raw.startsWith("-");
-  const s = raw.replace(/^[-+]/, "");
-  const [wRaw, fRaw = ""] = s.split(".");
-  const w = wRaw.replace(/[^0-9]/g, "") || "0";
-  const f = fRaw.replace(/[^0-9]/g, "");
-  const frac24 = (f + "0".repeat(24)).slice(0, 24);
-  const yocto = (BigInt(w) * 10n ** 24n + BigInt(frac24 || "0")).toString();
-  return neg && yocto !== "0" ? "-" + yocto : yocto;
-}
-
-function normalizePayoutToYoctoString(payoutYoctoRaw: any, meta: any): string | undefined {
-  // Prefer explicit yocto stored in meta if present.
-  if (meta?.prize_yocto != null) return String(meta.prize_yocto);
-
-  if (payoutYoctoRaw == null) return undefined;
-  let s = String(payoutYoctoRaw).trim();
-  if (!s) return undefined;
-
-  // Strip commas
-  s = s.replace(/,/g, "");
-
-  // If DB stored a NEAR value like "1.25", convert to yocto.
-  if (s.includes(".")) {
-    return nearToYocto(s);
-  }
-
-  // If scientific notation, convert to integer string.
-  if (/[eE]/.test(s)) {
-    const intStr = sciToIntStringFloor(s);
-    if (intStr != null) return intStr;
-  }
-
-  // Otherwise assume it's already an integer yocto string.
-  return s;
-}
-
-
-function yoctoToNearPretty(yocto: string, decimals = 4) {
-  try {
-    const y = biYocto(yocto || "0");
+    const y = biLamports(lamports || "0");
     const abs = y < 0n ? -y : y;
-    if (abs === 0n) return yoctoToNear("0", decimals);
-
-    if (decimals > 0) {
-      const threshold = 10n ** BigInt(24 - Math.min(24, decimals)); // smallest value that would show non-zero at this precision
-      if (abs < threshold) {
-        const d = Math.min(24, Math.max(1, decimals));
-        return `<0.${"0".repeat(d - 1)}1`;
-      }
-    }
-    return yoctoToNear(y.toString(), decimals);
+    if (abs === 0n) return lamportsToSol("0", decimals);
+    const d = Math.min(9, Math.max(1, decimals));
+    const threshold = 10n ** BigInt(9 - d);
+    if (abs < threshold) return `<0.${"0".repeat(d - 1)}1`;
+    return lamportsToSol(y.toString(), d);
   } catch {
-    return yoctoToNear("0", decimals);
+    return lamportsToSol("0", decimals);
   }
-}
-function parseNearToYocto(nearStr: string) {
-  const s = String(nearStr || "").trim();
-  if (!s) return "0";
-  const cleaned = s.replace(/,/g, "");
-  const parts = cleaned.split(".");
-  const whole = parts[0] ? parts[0].replace(/[^\d]/g, "") : "0";
-  const frac = parts[1] ? parts[1].replace(/[^\d]/g, "") : "";
-  const fracPadded = (frac + "0".repeat(24)).slice(0, 24);
-  const yocto =
-    BigInt(whole || "0") * 10n ** 24n + BigInt(fracPadded || "0");
-  return yocto.toString();
-}
-
-// ✅ FIX: allow empty string so backspace can clear the field
-function sanitizeNearInput(v: string) {
-  let s = (v || "").replace(/,/g, "").trim();
-
-  if (s === "") return "";
-
-  s = s.replace(/[^\d.]/g, "");
-  if (s === "") return "";
-
-  const firstDot = s.indexOf(".");
-  if (firstDot !== -1) {
-    s = s.slice(0, firstDot + 1) + s.slice(firstDot + 1).replace(/\./g, "");
-  }
-
-  if (s.startsWith(".")) s = "0" + s;
-
-  const [wRaw, fRaw = ""] = s.split(".");
-  const w = (wRaw || "").replace(/^0+(?=\d)/, "") || "0";
-  const f = (fRaw || "").slice(0, 6);
-
-  return s.includes(".") ? `${w}.${f}` : w;
-}
-
-function randomHex(bytes: number) {
-  const arr = new Uint8Array(bytes);
-  crypto.getRandomValues(arr);
-  return Array.from(arr)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 function normalizePfpUrl(url: string) {
-  const u = (url || "").trim();
-  if (!u) return "";
-  return u;
+  return url === DRIPZ_SRC ? DRIPZ_SRC : safeProfileImage(url);
 }
 
-function pctFromYocto(part: string, total: string) {
+function pctFromLamports(part: string, total: string) {
   const p = BigInt(part || "0");
   const t = BigInt(total || "0");
   if (t <= 0n) return 0;
-  const scaled = (p * 10_000n) / t; // 100.00% => 10000
-  return Number(scaled) / 100;
+  return Number(p) / Number(t) * 100;
 }
 
 function safeGetLocalStorage(key: string) {
@@ -635,14 +449,14 @@ function makeWaitingEntry(i: number): WheelEntryUI {
   return {
     key: `waiting_${i}`,
     accountId: `waiting_${i}`,
-    amountYocto: "0", // ✅ waiting tiles have no amount
+    amountLamports: "0", // ✅ waiting tiles have no amount
     username: WAITING_LABEL, // ✅ ALWAYS "Waiting"
     pfpUrl: DRIPZ_SRC, // ✅ use dripz.png
   };
 }
 
 function clampWheelBase(list: WheelEntryUI[]): WheelEntryUI[] {
-  const base = [...list].slice(0, MAX_WHEEL_BASE);
+  const base = list.length<=MAX_WHEEL_BASE?[...list]:Array.from({length:MAX_WHEEL_BASE},(_,i)=>list[Math.floor(i*list.length/MAX_WHEEL_BASE)]);
   if (base.length < 2) {
     while (base.length < 2) base.push(makeWaitingEntry(base.length));
   }
@@ -660,31 +474,13 @@ async function safeJson(res: Response) {
   return res.json();
 }
 
-async function fetchAccountBalanceYocto(accountId: string): Promise<string> {
-  const body = {
-    jsonrpc: "2.0",
-    id: "dontcare",
-    method: "query",
-    params: {
-      request_type: "view_account",
-      finality: "optimistic",
-      account_id: accountId,
-    },
-  };
-
-  const res = await fetch(RPC, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-
-  const json = await safeJson(res);
-  if (json?.error)
-    throw new Error(
-      json.error?.data || json.error?.message || "RPC balance error"
-    );
-  return String(json?.result?.amount || "0");
+function base64ToBytes(base64: string): Uint8Array {
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
 }
+
 
 /* ------------------------------------------
  * Waiting / idle tiles RNG (deterministic-ish)
@@ -721,14 +517,14 @@ const IDLE_WAIT_LABELS = [
 ];
 
 // (kept for compatibility; we no longer show amounts on waiting tiles)
-const IDLE_WAIT_AMTS_NEAR = [0.05, 0.1, 0.2, 0.35, 0.5, 1, 2, 5];
+const IDLE_WAIT_AMTS_SOL = [0.05, 0.1, 0.2, 0.35, 0.5, 1, 2, 5];
 
 function makeIdleWaitingTile(seedRng: () => number, i: number): WheelEntryUI {
   // ✅ FIX: stable key (no RNG in key) to prevent flashing/remounting
   return {
     key: `idle_wait_${i}`,
     accountId: `waiting_${i}`,
-    amountYocto: "0",
+    amountLamports: "0",
     username: WAITING_LABEL, // ✅ ALWAYS "Waiting"
     pfpUrl: DRIPZ_SRC, // ✅ dripz.png
   };
@@ -744,58 +540,131 @@ function makeIdleWaitingTile(seedRng: () => number, i: number): WheelEntryUI {
  * - Do NOT generate random keys for waiting tiles.
  * - The list only changes when tickets change (entries_count) or on manual refresh.
  */
-function buildMixedSpinList(
-  realEntries: WheelEntryUI[],
-  roundId: string,
-  tick: number
-) {
-  const seed = (hashToU32(roundId || "0") ^ (tick * 0x9e3779b1)) >>> 0;
-  const rng = mulberry32(seed);
-
-  const real = (realEntries || []).filter(
-    (x) => !x.accountId.startsWith("waiting_")
-  );
-
-  const maxReal = Math.max(0, Math.min(MAX_WHEEL_BASE, real.length));
-  const keptReal = real.slice(0, maxReal);
-
-  const targetLen = Math.max(
-    24,
-    Math.min(MAX_WHEEL_BASE, keptReal.length + 18)
-  );
-
-  const waitingCount = Math.max(0, targetLen - keptReal.length);
-  const waitingTiles: WheelEntryUI[] = [];
-  for (let i = 0; i < waitingCount; i++) {
-    waitingTiles.push(makeIdleWaitingTile(rng, i));
+// Cosmetic ordering only: retain every supplied item and alternate wallets where possible.
+function spreadVisualTickets(items: WheelEntryUI[], seed: string, previousAccount = ""): WheelEntryUI[] {
+  const groups = new Map<string, WheelEntryUI[]>();
+  for (const item of items) {
+    const wallet = isWaitingAccountId(item.accountId) ? "__waiting" : item.accountId;
+    const group = groups.get(wallet) ?? [];
+    group.push(item); groups.set(wallet, group);
   }
+  const rng = mulberry32(hashToU32(seed));
+  const order = new Map(Array.from(groups.keys(), key => [key, rng()]));
+  const result: WheelEntryUI[] = [];
+  let last = previousAccount.startsWith("waiting_") ? "__waiting" : previousAccount;
+  while (groups.size) {
+    const available = [...groups.keys()].filter(key => key !== last);
+    const choices = available.length ? available : [...groups.keys()];
+    choices.sort((a,b) => groups.get(b)!.length - groups.get(a)!.length || order.get(a)! - order.get(b)!);
+    const key = choices[0], group = groups.get(key)!;
+    result.push(group.shift()!); last = key;
+    if (!group.length) groups.delete(key);
+  }
+  return result;
+}
 
-  if (keptReal.length === 0) return clampWheelBase(waitingTiles);
-
+// Decorative spin slots only: rotate across distinct confirmed wallets. The
+// authenticated winning ticket is pinned separately by startWinnerSpin.
+function balancedSpinSlots(entries: WheelEntryUI[], count: number, seed: string, previousAccount = "", nextAccount = ""): WheelEntryUI[] {
+  const groups = new Map<string, WheelEntryUI[]>();
+  for (const entry of entries) {
+    if (isWaitingAccountId(entry.accountId) || entry.isOptimistic) continue;
+    const group = groups.get(entry.accountId) ?? [];
+    group.push(entry); groups.set(entry.accountId, group);
+  }
+  const wallets = [...groups.keys()];
+  if (!wallets.length || count <= 0) return [];
+  const rng = mulberry32(hashToU32(seed));
+  const cursors = new Map(wallets.map(w => [w, Math.floor(rng() * groups.get(w)!.length)]));
+  const usage = new Map(wallets.map(w => [w, 0]));
   const out: WheelEntryUI[] = [];
-  const realQ = [...keptReal];
-  const waitQ = [...waitingTiles];
+  // With two wallets, parity may make both fixed boundaries impossible to
+  // satisfy. Prefer the landing boundary by allowing one repeat at the start.
+  let last = previousAccount;
+  if (wallets.length === 2 && wallets.includes(nextAccount)) {
+    const other = wallets.find(w => w !== nextAccount)!;
+    const first = count % 2 ? other : nextAccount;
+    last = wallets.find(w => w !== first)!;
+  }
+  for (let i = 0; i < count; i++) {
+    let choices = wallets.filter(w => w !== last && (i !== count - 1 || w !== nextAccount));
+    if (!choices.length) choices = wallets.filter(w => w !== last);
+    if (!choices.length) choices = wallets.slice();
+    const min = Math.min(...choices.map(w => usage.get(w)!));
+    choices = choices.filter(w => usage.get(w) === min);
+    const wallet = choices[Math.floor(rng() * choices.length)];
+    const group = groups.get(wallet)!;
+    const cursor = cursors.get(wallet)!;
+    out.push(group[cursor % group.length]);
+    cursors.set(wallet, cursor + 1); usage.set(wallet, usage.get(wallet)! + 1);
+    last = wallet;
+  }
+  return out;
+}
 
-  const WAIT_PROB = 0.33;
+// Visual summaries only. Never feed these copies back into the ticket ledger.
+function withVisualWalletTotals(entries: WheelEntryUI[], roundId: string, pot: string, expected: number): WheelEntryUI[] {
+  if (!entries.length || entries.some(e => e.aggregate || e.visualTotal || e.isOptimistic || isWaitingAccountId(e.accountId))) return entries;
+  if (entries.length !== expected || new Set(entries.map(e => e.key)).size !== entries.length) return entries;
+  if (entries.some(e => !e.key.startsWith(`${roundId}_ticket_`) || !/^\d+$/.test(e.amountLamports) || biLamports(e.amountLamports) <= 0n)) return entries;
+  if (entries.reduce((sum,e) => sum + biLamports(e.amountLamports), 0n) !== biLamports(pot)) return entries;
+  const groups = new Map<string, {first: WheelEntryUI; amount: bigint; count: number}>();
+  for (const e of entries) {
+    const group = groups.get(e.accountId);
+    if (group) { group.amount += biLamports(e.amountLamports); group.count++; }
+    else groups.set(e.accountId, {first:e, amount:biLamports(e.amountLamports), count:1});
+  }
+  const summaries = [...groups.values()].filter(g => g.count > 1).map(g => ({
+    ...g.first, key:`${roundId}_visual_total_${g.first.accountId}`, ticketNo:undefined,
+    amountLamports:g.amount.toString(), chancePct:pctFromLamports(g.amount.toString(),pot), visualTotal:true,
+  }));
+  return [...entries,...summaries];
+}
 
-  while (out.length < targetLen) {
-    const hasReal = realQ.length > 0;
-    const hasWait = waitQ.length > 0;
-
-    if (hasReal && hasWait) {
-      const bias = realQ.length > waitQ.length ? 0.25 : 0.4;
-      const pickWait = rng() < Math.max(0.12, Math.min(0.6, WAIT_PROB + bias));
-      out.push(pickWait ? (waitQ.shift() as any) : (realQ.shift() as any));
-    } else if (hasReal) {
-      out.push(realQ.shift() as any);
-    } else if (hasWait) {
-      out.push(waitQ.shift() as any);
-    } else {
-      break;
+// Waiting reel only. Each pass contains every recovered ticket and wallet
+// summary. Waiting placeholders remain interspersed. None are ledger entries.
+function idleStripSize(count: number): number {
+  if (!count) return MAX_WHEEL_BASE;
+  const passSize = count + Math.max(1, Math.ceil(count / 2));
+  return passSize * Math.max(1, Math.min(6, Math.floor(512 / passSize), Math.ceil(MAX_WHEEL_BASE / passSize)));
+}
+function buildMixedSpinList(realEntries: WheelEntryUI[], roundId: string, previous: WheelEntryUI[] = [], visibleIndex = 0, _visibleCount = 4, arrivals: WheelEntryUI[] = []) {
+  const real = realEntries.filter(x => !isWaitingAccountId(x.accountId));
+  const size = idleStripSize(real.length);
+  if (!real.length) return Array.from({length:size}, (_,i) => ({...makeWaitingEntry(i),key:`${roundId}_waiting_${i}`}));
+  const rng = mulberry32(hashToU32(`${roundId}:mixed-idle:${real.map(e=>e.key).join('|')}`));
+  const next: WheelEntryUI[] = [];
+  const waitCount = Math.max(1, Math.ceil(real.length / 2));
+  const passes = size / (real.length + waitCount);
+  for (let pass=0; pass<passes; pass++) {
+    const order = real.slice();
+    for (let i=order.length-1;i>0;i--) {
+      const j=Math.floor(rng()*(i+1));
+      [order[i],order[j]]=[order[j],order[i]];
+    }
+    // Put one summary early in the first pass when available. All other
+    // summaries and tickets remain in the shuffled passes as well.
+    if (pass===0) {
+      const total=order.findIndex(e=>e.visualTotal || e.aggregate);
+      if(total>0) [order[0],order[total]]=[order[total],order[0]];
+    }
+    let emitted=0;
+    for (let i=0;i<order.length;i++) {
+      const item=order[i];
+      next.push({...item,key:`${item.key}__idle_${next.length}`});
+      if(Math.floor((i+1)*waitCount/order.length)>emitted) {
+        const slot=next.length;
+        next.push({...makeWaitingEntry(slot),key:`${roundId}_waiting_${slot}`});
+        emitted++;
+      }
     }
   }
-
-  return clampWheelBase(out);
+  const mod=(n:number,m:number)=>((n%m)+m)%m;
+  const oldVisible=previous.length?previous[mod(visibleIndex,previous.length)]:undefined;
+  const preferred=arrivals[0]?.key??oldVisible?.key.split('__idle_')[0];
+  const target=next.findIndex(item=>item.key.split('__idle_')[0]===preferred);
+  if(target>=0){const offset=mod(target-visibleIndex,size);return next.map((_,i)=>next[(i+offset)%size]);}
+  return next;
 }
 
 /* ------------------------------------------
@@ -806,98 +675,67 @@ function clampPct(n: number) {
   return Math.max(0, Math.min(100, n));
 }
 
-function newDegenWindow(now = Date.now()): DegenRecord24h {
-  return {
-    windowStartMs: now,
-    windowEndMs: now + DEGEN_WINDOW_MS,
-    processedPaidRounds: [],
-    record: null,
-  };
-}
 
-function loadDegenWindow(): DegenRecord24h {
-  try {
-    const raw = safeGetLocalStorage(DEGEN_STORAGE_KEY);
-    if (!raw) return newDegenWindow(Date.now());
-    const p = JSON.parse(raw) as DegenRecord24h;
 
-    const ws = Number((p as any).windowStartMs);
-    const we = Number((p as any).windowEndMs);
-    const processed = Array.isArray((p as any).processedPaidRounds)
-      ? (p as any).processedPaidRounds
-      : [];
-
-    const recRaw = (p as any).record;
-    const record =
-      recRaw &&
-      typeof recRaw === "object" &&
-      typeof recRaw.accountId === "string" &&
-      typeof recRaw.roundId === "string"
-        ? {
-            roundId: String(recRaw.roundId),
-            accountId: String(recRaw.accountId),
-            chancePct: Number(recRaw.chancePct),
-            winnerTotalYocto: String(recRaw.winnerTotalYocto || "0"),
-            potYocto: String(recRaw.potYocto || "0"),
-            prizeYocto: recRaw.prizeYocto
-              ? String(recRaw.prizeYocto)
-              : undefined,
-            setAtMs: Number(recRaw.setAtMs),
-          }
-        : null;
-
-    const now = Date.now();
-    if (!Number.isFinite(ws) || !Number.isFinite(we) || we <= ws)
-      return newDegenWindow(now);
-    if (now >= we) return newDegenWindow(now);
-
-    return {
-      windowStartMs: ws,
-      windowEndMs: we,
-      processedPaidRounds: processed.slice(0, 3000),
-      record,
-    };
-  } catch {
-    return newDegenWindow(Date.now());
+// Presentation only: derive the winner's complete stake from a settled round.
+// Never sum visual reel copies or combine wallet totals with individual tickets.
+function settledWinnerStake(roundPaid: Round, cached?: Entry[]): bigint | null {
+  const winner = roundPaid.winner;
+  const pot = biLamports(roundPaid.total_pot_lamports);
+  if (!resolved(roundPaid) || !winner || pot <= 0n) return null;
+  const totals = roundPaid.wallet_totals ?? [];
+  const candidates = [totals, ...(cached && cached.length === Number(roundPaid.entries_count) && !cached.some(e => e.aggregate) ? [cached] : [])];
+  for (const rows of candidates) {
+    if (!rows.length || rows.some(e => String(e.round_id) !== String(roundPaid.id) || !e.player || !/^\d+$/.test(String(e.amount_lamports)) || biLamports(e.amount_lamports) <= 0n)) continue;
+    if (new Set(rows.map(e => e.aggregate ? `wallet:${e.player}` : `ticket:${e.index}`)).size !== rows.length) continue;
+    if (rows.some(e => e.aggregate) && !rows.every(e => e.aggregate)) continue;
+    if (rows.reduce((sum, e) => sum + biLamports(e.amount_lamports), 0n) !== pot) continue;
+    const stake = rows.filter(e => e.player === winner).reduce((sum, e) => sum + biLamports(e.amount_lamports), 0n);
+    if (stake > 0n) return stake;
   }
+  return null;
 }
 
-function saveDegenWindow(s: DegenRecord24h) {
-  try {
-    safeSetLocalStorage(DEGEN_STORAGE_KEY, JSON.stringify(s));
-  } catch {}
-}
-
-/**
- * ✅ Compute winner's chance% for that paid round based on amount-weighted chance:
- * winner_total_yocto / total_pot_yocto
- */
 function computeWinnerChancePct(roundPaid: Round, entries: Entry[]) {
-  const potYocto = String(roundPaid?.total_pot_yocto || "0");
+  const potLamports = String(roundPaid?.total_pot_lamports || "0");
   const winner = String(roundPaid?.winner || "");
-  if (!winner) return { chancePct: 0, winnerTotalYocto: "0", potYocto };
+  if (!winner) return { chancePct: 0, winnerTotalLamports: "0", potLamports };
 
   let winnerTotal = 0n;
   for (const e of entries || []) {
     if (e?.player === winner) {
       try {
-        winnerTotal += BigInt(e.amount_yocto || "0");
+        winnerTotal += BigInt(e.amount_lamports || "0");
       } catch {}
     }
   }
 
-  const pct = pctFromYocto(winnerTotal.toString(), potYocto);
+  const pct = pctFromLamports(winnerTotal.toString(), potLamports);
   return {
     chancePct: clampPct(pct),
-    winnerTotalYocto: winnerTotal.toString(),
-    potYocto,
+    winnerTotalLamports: winnerTotal.toString(),
+    potLamports,
   };
 }
 
 // ✅ UPDATED: supports smooth slow-spin (CSS marquee) WITHOUT per-tile React state updates (no flashing)
+const DRIP_SHAPES = [
+  "M0 0H120V16Q114 7 108 16C102 24 110 33 103 34S100 12 92 13Q83 10 79 19T70 18Q63 5 54 14C46 22 52 38 44 38S41 13 30 14Q20 9 17 23T9 23L0 16Z",
+  "M0 0H120V12Q108 8 96 19T72 23Q61 23 53 15T29 13Q14 22 0 18Z",
+  "M0 0H120V20Q111 7 106 18T97 22Q90 7 81 14C72 20 78 39 69 39S68 13 57 13Q47 8 42 20T32 23Q25 8 17 16T8 30L0 17Z",
+  "M0 0H120V16Q112 9 106 19T94 21Q86 10 78 20T64 29Q57 29 56 19T39 15Q32 23 24 19T12 14L0 23Z",
+  "M0 0H120V24Q112 10 104 20T90 28Q83 28 81 18T64 16Q54 33 43 22T25 15Q13 33 6 21L0 17Z M13 6a6 4 0 1 0 12 0a6 4 0 1 0 -12 0 M70 6a7 4 0 1 0 14 0a7 4 0 1 0 -14 0"
+] as const;
+function dripShapeIndex(key:string) {let h=2166136261;for(let i=0;i<key.length;i++)h=Math.imul(h^key.charCodeAt(i),16777619);return (h>>>0)%5;}
+const NEON_FX_MS = 2500;
+const WHEEL_PULLBACK_TILES = 3;
+const WHEEL_PULLBACK_MS = 4000;
+const WHEEL_WAIT_POP_MS = 180;
+
 function JackpotWheel(props: {
   titleLeft: string;
   titleRight: string;
+  verifyControl: React.ReactNode;
   list: WheelEntryUI[];
   reel: WheelEntryUI[];
   translateX: number;
@@ -915,14 +753,16 @@ function JackpotWheel(props: {
 
   winnerFxActive: boolean;
   winnerFxAccountId: string;
-  winnerFxMult: number;
+  winnerFxMult: number | null;
   formatMult: (x: number) => string;
   settlingBlurActive: boolean;
+  launchStage: "idle" | "pullback" | "pop";
 
 }) {
   const {
     titleLeft,
     titleRight,
+    verifyControl,
     list,
     reel,
     translateX,
@@ -939,21 +779,40 @@ function JackpotWheel(props: {
     winnerFxMult,
     formatMult,
     settlingBlurActive,
+    launchStage,
 
   } = props;
+
+  const liquidId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  // The original reel remains the authoritative animation and measurement track.
+  // Owner-controlled deployment setting; default to 3D, fail safely to 2D on invalid values.
+  const [wheel3D, setWheel3D] = useState(() =>
+    String(import.meta.env.VITE_JP_SPINNER_MODE ?? "3d").trim().toLowerCase() === "3d"
+  );
+  const wheel3DLayer = useRef<HTMLDivElement>(null);
 
   // In SPIN mode, show the long reel. Otherwise show base list.
   const base = reel.length > 0 ? reel : list;
 
-  // ✅ Slow mode: render a duplicated strip and move across full length.
+  // ✅ Slow mode: render a bounded duplicated strip and move across full length.
   // No onAnimationIteration, no state rotation → no flashing.
   const slowMode = slowSpin && reel.length === 0;
+  useReelAudio(wrapRef, !slowMode && reel.length > 0 && !winnerFxActive && launchStage !== "pop" ? (launchStage === "pullback" ? "pullback" : transition !== "none" ? "spin" : "off") : "off", base);
 
   const baseLen = Math.max(1, base.length);
-  const distPx = baseLen * WHEEL_STEP; // move exactly one full base strip
+  const [renderedStep,setRenderedStep]=useState(WHEEL_STEP);
+  useLayoutEffect(()=>{
+    const wrap=wrapRef.current;if(!wrap)return;
+    const measure=()=>{const el=wrap.querySelector(".jpWheelReel");const first=el?.children[0] as HTMLElement|undefined,second=el?.children[1] as HTMLElement|undefined;
+      if(first&&second){const step=second.offsetLeft-first.offsetLeft;if(step>0)setRenderedStep(old=>old===step?old:step);}};
+    measure();const observer=typeof ResizeObserver!=="undefined"?new ResizeObserver(measure):null;
+    observer?.observe(wrap);const first=wrap.querySelector(".jpWheelItem");if(first)observer?.observe(first);
+    window.addEventListener("resize",measure);return()=>{observer?.disconnect();window.removeEventListener("resize",measure);};
+  },[wrapRef,slowMode,baseLen]);
+  const distPx = baseLen * renderedStep; // exact rendered width, including mobile gap
   const durationMs = Math.max(1600, slowMs * baseLen);
 
-  const showing = slowMode ? [...base, ...base] : base;
+  const showing = useMemo(() => slowMode ? [...base, ...base] : base, [slowMode, base]);
 
   const reelStyle: any = useMemo(() => {
     if (slowMode) {
@@ -961,7 +820,7 @@ function JackpotWheel(props: {
         transform: `translate3d(0px,0,0)`,
         transition: "none",
         animation: `jpSlowMarquee ${durationMs}ms linear infinite`,
-        ["--jpMarqueeDist" as any]: `${distPx}px`,
+        ["--jpMarqueeDist" as any]: `-${distPx}px`,
       };
     }
     return {
@@ -970,35 +829,8 @@ function JackpotWheel(props: {
     };
   }, [slowMode, durationMs, distPx, translateX, transition]);
 
-  return (
-    <div className="jpWheelOuter">
-      <div className="jpWheelHeader">
-        <div className="jpWheelTitleLeft">{titleLeft}</div>
-        <div className="jpWheelTitleRight">{titleRight}</div>
-      </div>
-
-      <div
-        className={`jpWheelWrap ${settlingBlurActive ? "jpWheelWrapSettling" : ""}`}
-        ref={wrapRef}
-      >
-        <div className="jpWheelMarkerArrow" aria-hidden="true" />
-        {settlingBlurActive ? (
-          <div className="jpWheelSettlingFx" aria-hidden="true">
-            <div className="jpWheelSettlingGlow" />
-            <div className="jpWheelSettlingLabel">Settling…</div>
-          </div>
-        ) : null}
-
-        <div
-          className="jpWheelReel"
-          style={reelStyle}
-          onTransitionEnd={(e) => {
-            if (e.currentTarget !== e.target) return;
-            if (e.propertyName && e.propertyName !== "transform") return;
-            onTransitionEnd();
-          }}
-        >
-          {showing.map((it, idx) => {
+  // Countdown/multiplier ticks must not rebuild the tile tree.
+  const tileNodes = useMemo(() => showing.map((it, idx) => {
             const waiting = isWaitingAccountId(it.accountId);
 
             // ✅ IMPORTANT (mobile Safari stability):
@@ -1027,84 +859,250 @@ function JackpotWheel(props: {
             const isOptimistic = !!it.isOptimistic;
 
             const effectivePfp =
-              waiting ? DRIPZ_SRC : it.pfpUrl ? it.pfpUrl : "";
+              waiting ? DRIPZ_SRC : normalizePfpUrl(it.pfpUrl || "");
 
             const displayName = waiting
               ? WAITING_LABEL
               : it.username || shortenAccount(it.accountId);
 
-            // ✅ NEW: glow per-ticket amount (spinner)
             const glow =
-              waiting || (isSpin && !winnerFxActive && highlightAccountId && it.accountId === highlightAccountId)
-                ? ""
-                : ticketGlowClass(it.amountYocto);
+              waiting ? "jpGlowGray" : ticketGlowClass(it.amountLamports);
 
             return (
               <div
-                key={slowMode ? `${it.key}__dup_${idx}` : it.key}
-                                className={`jpWheelItem ${glow} ${
-                  isWinner ? "jpWheelItemWinner" : ""
+                key={slowMode ? `idle_slot_${idx}` : it.key}
+                className={`jpWheelItem ${glow} ${
+                  isWinner ? "jpWheelWinnerExpand" : ""
                 } ${isOptimistic ? "jpWheelItemOptimistic" : ""}`}
-                title={it.accountId}
               >
-
+                <svg className="jpSignatureDrip" viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true">
+                  <path d={DRIP_SHAPES[dripShapeIndex(it.key)]} fill="currentColor" fillRule="evenodd" stroke="#060510" strokeOpacity=".8" strokeWidth="3" transform="translate(0 1.6)" />
+                  <path d={DRIP_SHAPES[dripShapeIndex(it.key)]} fill="currentColor" fillRule="evenodd" />
+                  <path d={DRIP_SHAPES[dripShapeIndex(it.key)]} fill={`url(#${liquidId}-shade)`} fillRule="evenodd" stroke={`url(#${liquidId}-rim)`} strokeWidth="1.5" strokeLinejoin="round" />
+                  <path d={DRIP_SHAPES[dripShapeIndex(it.key)]} fill="none" fillRule="evenodd" stroke="#fff" strokeOpacity=".42" strokeWidth=".65" transform="translate(0 -.65)" />
+                  <path d="M4 5C15 1 24 5 36 3S60 1 74 4 101 1 116 5" stroke="#fff" strokeOpacity=".87" strokeWidth="2.2" fill="none" strokeLinecap="round" />
+                  <path d="M8 8Q21 4 32 7M82 7Q98 4 110 8" stroke="#fff" strokeOpacity=".35" strokeWidth="1.5" fill="none" strokeLinecap="round" />
+                  {dripShapeIndex(it.key)===3 && <g fill="#fff" opacity=".42"><circle cx="23" cy="8" r="3"/><circle cx="85" cy="7" r="2.5"/></g>}
+                </svg>
+                <img className="jpSignatureWatermark" src={DRIPZ_SRC} alt="" draggable={false} aria-hidden="true" />
 
                 <div className="jpWheelPfpWrap">
-                  {effectivePfp ? (
-                    <img
-                      src={effectivePfp}
-                      alt=""
-                      className="jpWheelPfp"
-                      draggable={false}
-                      loading="lazy"
-                      decoding="async"
-                      onError={(e) => {
-                        (e.currentTarget as HTMLImageElement).style.display =
-                          "none";
-                      }}
-                    />
-                  ) : (
-                    <div className="jpWheelPfpFallback" />
-                  )}
+                  <div className="jpWheelPfpInner">
+                    {effectivePfp ? (
+                      <img
+                        key={effectivePfp}
+                        src={effectivePfp}
+                        referrerPolicy="no-referrer"
+                        alt=""
+                        className="jpWheelPfp"
+                        draggable={false}
+                        loading="eager"
+                        decoding="async"
+                        onError={(e) => {
+                          if (e.currentTarget.getAttribute("src") !== DRIPZ_SRC) e.currentTarget.src = DRIPZ_SRC;
+                        }}
+                      />
+                    ) : (
+                      <div className="jpWheelPfpFallback">
+                        {!waiting ? displayName.slice(0, 1).toUpperCase() : ""}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="jpWheelMeta">
-                  <div className="jpWheelName">{displayName}</div>
+                  <div className="jpWheelTopRow">
+                    <div className="jpWheelName">{displayName}</div>
+
+                  </div>
 
                   {!waiting ? (
-                    <div className="jpWheelAmt">
-  <span className="jpNearInline">
-    <img
-      src={NEAR2_SRC}
-      className="jpNearInlineIcon"
-      alt="NEAR"
-      draggable={false}
-      onError={(e) => {
-        (e.currentTarget as HTMLImageElement).style.display = "none";
-      }}
-    />
-    <span>{yoctoToNear(it.amountYocto, 4)}</span>
-  </span>{" "}
-  {isOptimistic ? <span style={{ opacity: 0.65 }}>• pending</span> : null}
-</div>
+                    <div className="jpSignatureWager">
+                      {(it.visualTotal || it.aggregate) && <span className="jpWheelTotalLabel"></span>}
+                      <div className="jpWheelAmt"><span className="jpSolInline">
+                        <img
+                          src={SOLANA_SRC}
+                          className="jpSolInlineIcon"
+                          alt="SOL"
+                          draggable={false}
+                          onError={(e) => {
+                            (e.currentTarget as HTMLImageElement).style.display = "none";
+                          }}
+                        />
+                        <span>{lamportsToSol(it.amountLamports, 4)}</span>
+                      </span></div>
 
+                    </div>
                   ) : (
-                    <div className="jpWheelAmt" style={{ opacity: 0 }} />
+                    <div className="jpSignatureWager jpSignatureWaiting" aria-hidden="true" />
                   )}
                 </div>
               </div>
             );
-          })}
-        </div>
+          }), [showing, slowMode, reel.length, winnerStopIndex, winnerFxActive, staticWinnerGlowEnabled, highlightAccountId, liquidId]);
 
-        {/* ✅ Winner multiplier overlay (anchored to center marker) */}
-        {reel.length > 0 && winnerStopIndex >= 0 && winnerFxActive && winnerFxAccountId ? (
-          <div
-            className={`jpWheelMultPill jpWheelMultPillOverlay ${multTierClass(
-              winnerFxMult
-            )}`}
-          >
-            {formatMult(winnerFxMult)}x
+  // Keep the authoritative CSS track for audio, carry offsets and settlement.
+  // The cylinder is a persistent pool of presentation-only cards.
+  useLayoutEffect(() => {
+    const wrap = wrapRef.current, layer = wheel3DLayer.current;
+    if (!wheel3D || !wrap || !layer) return;
+    const track = wrap.querySelector<HTMLElement>(".jpWheelReel");
+    if (!track) return;
+    type Slot = { card: HTMLDivElement; index: number; markup: string; classes: string; active: boolean };
+    const pool: Slot[] = [];
+    let frame = 0, stopped = false, dirty = true, measureDirty = true;
+    let geom: { w: number; h: number; step: number; width: number; height: number; center: number; firstCenter: number; radius: number; camera: number; left: number } | null = null;
+    let previousLeft = NaN;
+    const arc = 1.20;
+    const invalidateGeometry = () => { measureDirty = true; dirty = true; };
+    const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(invalidateGeometry) : null;
+    resize?.observe(wrap);
+    resize?.observe(track);
+    // Ignore the track's animated style. React changes to ticket contents are
+    // synchronized in place, without tearing down the cylinder or its frame loop.
+    const mutations = new MutationObserver(records => {
+      for (const record of records) {
+        if (record.target === track && record.type === "attributes") continue;
+        dirty = true;
+        if (record.target === track && record.type === "childList") measureDirty = true;
+      }
+    });
+    mutations.observe(track, { subtree: true, childList: true, characterData: true, attributes: true });
+    window.addEventListener("resize", invalidateGeometry);
+    window.addEventListener("scroll", invalidateGeometry, true);
+    const makeSlot = (): Slot => {
+      const card = document.createElement("div");
+      card.style.visibility = "hidden";
+      card.addEventListener("error", event => {
+        const img = event.target;
+        if (img instanceof HTMLImageElement && img.classList.contains("jpWheelPfp") && img.getAttribute("src") !== DRIPZ_SRC) img.src = DRIPZ_SRC;
+      }, true);
+      layer.appendChild(card);
+      return { card, index: -1, markup: "", classes: "", active: false };
+    };
+    const paint = () => {
+      if (stopped) return;
+      try {
+        const first = track.children[0] as HTMLElement | undefined;
+        if (!first) { dirty = true; measureDirty = true; delete wrap.dataset.cylinderReady; for (const slot of pool) { slot.card.style.visibility = "hidden"; slot.active = false; } frame = requestAnimationFrame(paint); return; }
+        // Read layout before any DOM writes; dimensions only change on resize
+        // or a structural update. Only the animated track position is sampled per frame.
+        if (measureDirty || !geom) {
+          const second = track.children[1] as HTMLElement | undefined;
+          const w = wrap.clientWidth, h = wrap.clientHeight;
+          const step = second ? second.offsetLeft - first.offsetLeft : WHEEL_STEP;
+          if (!w || step <= 0) { frame = requestAnimationFrame(paint); return; }
+          const width = first.offsetWidth, height = first.offsetHeight;
+          const rect = wrap.getBoundingClientRect();
+          const marker = wrap.querySelector(".jpWheelMarkerArrow")?.getBoundingClientRect();
+          const left = rect.left + wrap.clientLeft;
+          geom = { w, h, step, width, height, center: marker ? marker.left + marker.width / 2 - left : w / 2,
+            firstCenter: first.offsetLeft + width / 2, radius: Math.max(step * 1.9, w * .64), camera: Math.max(480, w * 1.35), left };
+          measureDirty = false; dirty = true;
+        }
+        const g = geom;
+        const trackLeft = track.getBoundingClientRect().left;
+        if (!dirty && trackLeft === previousLeft) { frame = requestAnimationFrame(paint); return; }
+        previousLeft = trackLeft;
+        const origin = trackLeft - g.left + g.firstCenter;
+        const middle = (g.center - origin) / g.step;
+        const reach = g.radius * arc / g.step;
+        const start = Math.max(0, Math.ceil(middle - reach));
+        const end = Math.min(track.children.length - 1, Math.floor(middle + reach));
+        // Fixed modulo slots avoid moving existing cards in the DOM. Grow only
+        // when the viewport needs more cards; never allocate per passing ticket.
+        const capacity = Math.ceil(2 * reach) + 3;
+        while (pool.length < capacity) pool.push(makeSlot());
+        const used = new Set<number>();
+        for (let index = start; index <= end; index++) {
+          const source = track.children[index] as HTMLElement;
+          const theta = (origin + index * g.step - g.center) / g.radius;
+          const n = index % pool.length, slot = pool[n], card = slot.card;
+          used.add(n);
+          if (dirty || slot.index !== index) {
+            const classes = source.className + " jpCylinderCard";
+            const markup = source.innerHTML;
+            if (slot.classes !== classes) { card.className = classes; slot.classes = classes; }
+            if (slot.markup !== markup) { card.innerHTML = markup; slot.markup = markup; }
+            slot.index = index;
+          }
+          if (!slot.active || dirty) {
+            card.style.left = `${g.center - g.width / 2}px`;
+            card.style.top = `${(g.h - g.height) / 2}px`;
+            card.style.visibility = "visible";
+            slot.active = true;
+          }
+          const winner = source.classList.contains("jpWheelWinnerExpand");
+          card.style.setProperty("--jp-cylinder-transform", `perspective(${g.camera}px) translate3d(${g.radius * Math.sin(theta)}px,0,${g.radius * (Math.cos(theta) - 1)}px) rotateY(${theta}rad) scale(${winner ? 1.16 : 1})`);
+          card.style.zIndex = String(1000 - Math.round(Math.abs(theta) * 100));
+          card.style.opacity = String(Math.max(0, Math.min(1, (arc - Math.abs(theta)) / .16)));
+        }
+        for (let i = 0; i < pool.length; i++) if (!used.has(i) && pool[i].active) {
+          pool[i].card.style.visibility = "hidden"; pool[i].active = false;
+        }
+        if (used.size) { if (wrap.dataset.cylinderReady !== "true") wrap.dataset.cylinderReady = "true"; }
+        else delete wrap.dataset.cylinderReady;
+        dirty = false;
+        frame = requestAnimationFrame(paint);
+      } catch {
+        delete wrap.dataset.cylinderReady;
+        layer.replaceChildren();
+        setWheel3D(false);
+      }
+    };
+    paint();
+    return () => {
+      stopped = true; cancelAnimationFrame(frame); resize?.disconnect(); mutations.disconnect();
+      window.removeEventListener("resize", invalidateGeometry);
+      window.removeEventListener("scroll", invalidateGeometry, true);
+      delete wrap.dataset.cylinderReady; layer.replaceChildren();
+    };
+  }, [wheel3D, wrapRef]);
+
+  return (
+    <div data-dripz-weather-surface="jackpot-spinner" className="jpWheelOuter">
+      <svg width="0" height="0" style={{position:"absolute"}} aria-hidden="true"><defs>
+        <linearGradient id={`${liquidId}-shade`} x1="0" y1="0" x2="0" y2="1"><stop stopColor="#fff" stopOpacity=".76"/><stop offset=".09" stopColor="#fff" stopOpacity=".22"/><stop offset=".24" stopColor="#000" stopOpacity=".36"/><stop offset=".44" stopColor="#fff" stopOpacity=".08"/><stop offset=".78" stopColor="#000" stopOpacity=".48"/><stop offset=".94" stopColor="#fff" stopOpacity=".2"/><stop offset="1" stopColor="#fff" stopOpacity=".65"/></linearGradient>
+        <linearGradient id={`${liquidId}-rim`} x1="0" y1="0" x2="0" y2="1"><stop stopColor="#fff"/><stop offset=".35" stopColor="#fff" stopOpacity=".25"/><stop offset=".8" stopColor="#fff" stopOpacity=".65"/><stop offset="1" stopColor="#fff"/></linearGradient>
+      </defs></svg>
+      <div className="jpWheelHeader">
+        <div className="jpWheelTitleLeft">{titleLeft}</div>
+        <div className="jpWheelHeaderActions"><div className="jpWheelTitleRight">{titleRight}</div>{verifyControl}</div>
+      </div>
+
+      <div
+        className={`jpWheelWrap ${settlingBlurActive ? "jpWheelWrapSettling" : ""} ${slowMode || (reel.length > 0 && !winnerFxActive) ? "jpWheelMoving" : ""}`}
+        ref={wrapRef}
+      >
+        <div className="jpWheelMarkerArrow" aria-hidden="true" />
+        {settlingBlurActive ? (
+          <div className="jpWheelSettlingFx" aria-hidden="true">
+            <div className="jpWheelSettlingGlow" />
+            <div className="jpWheelSettlingLabel">Waiting...</div>
+          </div>
+        ) : null}
+
+        <div
+          className="jpWheelReel"
+          style={reelStyle}
+          onTransitionEnd={(e) => {
+            if (e.currentTarget !== e.target) return;
+            if (e.propertyName && e.propertyName !== "transform") return;
+            onTransitionEnd();
+          }}
+        >
+          {tileNodes}
+        </div>
+        {wheel3D && <div ref={wheel3DLayer} className="jpCylinderLayer" aria-hidden="true" />}
+
+        {launchStage !== "idle" && (
+          <div className="jpWheelLaunchOverlay" aria-hidden="true">
+            <div className={`jpWheelSettlingLabel ${launchStage === "pop" ? "jpWheelWaitPop" : ""}`}>Waiting...</div>
+          </div>
+        )}
+        {reel.length > 0 && winnerStopIndex >= 0 && winnerFxActive && winnerFxAccountId && winnerFxMult !== null ? (
+          <div className="jpNeonImpact" aria-label="Winner multiplier">
+            <div className="jpMultiplierType"><span>{formatMult(winnerFxMult)}x</span></div>
           </div>
         ) : null}
       </div>
@@ -1112,19 +1110,196 @@ function JackpotWheel(props: {
   );
 }
 
-export function Home() {
-  const { signedAccountId, viewFunction, callFunction } =
-    useWalletSelector() as any;
+// UI feedback is scoped to Jackpot; do not also install a global click listener.
+function playJackpotClick() {
+  const started = performance.now();
+  void unlockAudio().then(() => {
+    if (performance.now() - started < 150) playSound("uiClick");
+  });
+}
 
-  const [nearUsd, setNearUsd] = useState<number>(0);
+// Keep the result verification separate from the visual reel. It only runs
+// when explicitly requested after the round is revealed.
+function RoundProofCheck({connection, round}: {connection: ReturnType<typeof useConnection>["connection"]; round: Round}) {
+  const [result,setResult]=useState<ProofResult|null>(null);
+  const [busy,setBusy]=useState(false);
+  async function check(){
+    setBusy(true);setResult(null);
+    playJackpotClick();
+    try {
+      const next = await verifyJackpotResult(connection,round);
+      setResult(next);
+      playSound(next.status === "match" ? "uiSuccess" : "uiError");
+      if (next.status === "match") notify.success(next.message);
+      else notify.error(next.message);
+    } catch (e) {
+      playSound("uiError");
+      const message = e instanceof Error ? e.message : String(e);
+      setResult({status:"unavailable", message});
+      notify.error(message);
+    } finally {setBusy(false);}
+  }
+  return <div style={{marginTop:12}}>
+    <button type="button" className="jpVerifyTrigger" disabled={busy} onClick={()=>void check()}>{busy?"Checking finalized result…":result?"Check again":"Recompute result"}</button>
+    {result&&<div aria-live="polite" style={{marginTop:8}}>
+      <div className="jpProofHeading">{result.status==="match"?"Result matches finalized state":result.status==="mismatch"?"Result mismatch":"Verification unavailable"}</div>
+      <div style={{fontSize:12,overflowWrap:"anywhere"}}>{result.message}</div>
+      {([["ORAO account",result.oraoAddress],["ORAO randomness",result.oraoHex],["Quicknet signature",result.signature],["Recomputed combined randomness",result.combinedHex],["Recomputed ticket",result.ticket],["Recomputed winner",result.winner]] as const).filter(([,value])=>value!==undefined).map(([label,value])=><div key={label} className="jpProofRow"><span>{label}</span><code>{value}</code></div>)}
+    </div>}
+  </div>;
+}
+
+// Display-only countdown reel. The original timeLabel remains authoritative
+// for phase transitions, sound effects, and the held-result presentation.
+function JackpotTimerDigit({ digit }: { digit: string }) {
+  const [reel, setReel] = useState(() => ({ current: digit, previous: digit, revision: 0 }));
+  if (reel.current !== digit) {
+    setReel({ current: digit, previous: reel.current, revision: reel.revision + 1 });
+  }
+  return (
+    <span className="jpTimerDigit" aria-hidden="true">
+      {reel.revision === 0 ? (
+        <span className="jpTimerDigitFace">{reel.current}</span>
+      ) : (
+        <span key={reel.revision} className="jpTimerDigitReel">
+          <span className="jpTimerDigitFace">{reel.previous}</span>
+          <span className="jpTimerDigitFace">{reel.current}</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
+function JackpotRollingTime({ label }: { label: string }) {
+  const match = /^(?:(\d+)m )?(\d+)s$/.exec(label);
+  if (!match) return <span>{label}</span>;
+  const minutes = match[1];
+  const seconds = match[2];
+  return (
+    <span className="jpRollingTimer" role="timer" aria-live="off" aria-label={label}>
+      {minutes !== undefined && (
+        <span className="jpTimerMinuteGroup" aria-hidden="true">
+          {Array.from(minutes).map((digit, index) =>
+            <JackpotTimerDigit key={`minute-${minutes.length - index}`} digit={digit} />)}
+          <span className="jpTimerSuffix">m</span>
+        </span>
+      )}
+      <span className="jpTimerSecondGroup" aria-hidden="true">
+        {Array.from(seconds).map((digit, index) =>
+          <JackpotTimerDigit key={`second-${seconds.length - index}`} digit={digit} />)}
+        <span className="jpTimerSuffix">s</span>
+      </span>
+    </span>
+  );
+}
+
+export function Home() {
+  useEffect(() => installAudioUnlock(), []);
+  const { connection } = useConnection();
+  const { publicKey, sendTransaction } = useWallet();
+  const walletAddress = publicKey?.toBase58() || "";
+  const liveContext = useRef({connection,wallet:walletAddress});
+  liveContext.current={connection,wallet:walletAddress};
+  const mounted = useRef(false);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const stillCurrent=()=>mounted.current&&liveContext.current.connection===connection;
+  const checkWallet=()=> {
+    if(!stillCurrent()||liveContext.current.wallet!==walletAddress)throw new WalletContextChangedError("Wallet or connection changed. Try again.");
+  };
+  const roundHealthRef=useRef<{connection:typeof connection;id:string;at:number;paused:boolean}|null>(null);
+  const [roundHealth,setRoundHealth]=useState<typeof roundHealthRef.current>(null);
+  const txLock=useRef(false);
+  const [checkingPending,setCheckingPending]=useState(false);
+
+  const gameView = useCallback(async ({
+    programId,
+    method,
+    args = {},
+  }: {
+    programId: string;
+    method: string;
+    args?: Record<string, any>;
+  }) => {
+    if (method === "get_player_xp") return readNewXp(connection, String(args.player ?? args.account_id));
+    return jackpotView(connection, programId, method, args);
+  }, [connection]);
+
+  const gameCall = useCallback(async ({
+    programId,
+    method,
+    args = {},
+    lamports = "0",
+  }: {
+    programId: string;
+    method: string;
+    args?: Record<string, any>;
+    lamports?: string;
+  }) => {
+    if (!publicKey) throw new Error("Connect your Solana wallet first.");
+    const started=performance.now();
+    const tx = await buildJackpotTransaction(connection, programId, publicKey, method, args, lamports);
+    checkWallet();
+    const built=performance.now();
+    if(JP_DEBUG)console.info("[DRIPZ jackpot] transaction built", {method, buildMs:Math.round(built-started)});
+    const sig = await sendChecked(connection, publicKey, tx, (transaction,c,opts)=>{checkWallet();return sendTransaction(transaction,c,opts);});
+    if(JP_DEBUG)console.info("[DRIPZ jackpot] transaction confirmed", {method, walletAndConfirmationMs:Math.round(performance.now()-built), signature:sig});
+    invalidateJackpot(connection);
+    invalidateRounds(connection);
+    return sig;
+  }, [connection, publicKey, sendTransaction]);
+
+  const [priceSnapshot, setPriceSnapshot] = useState<{connection:typeof connection;price:SolPrice}|null>(null);
 
   const [paused, setPaused] = useState<boolean>(false);
   const [round, setRound] = useState<Round | null>(null);
-  const [prevRound, setPrevRound] = useState<Round | null>(null);
+  const roundRef = useRef<Round | null>(null);
+  const [revealedRound, setRevealedRound] = useState<Round | null>(null);
+  const [spinningRound, setSpinningRound] = useState<Round | null>(null);
+  const [rolloverStatsRound, setRolloverStatsRound] = useState<Round | null>(null);
+  const [proofOpen, setProofOpen] = useState(false);
+  const proofDialogRef = useRef<HTMLDialogElement>(null);
+  const proofButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const dialog=proofDialogRef.current;
+    if(proofOpen && dialog && !dialog.open)dialog.showModal();
+    else if(!proofOpen && dialog?.open)dialog.close();
+  },[proofOpen]);
+  const refreshLatestRef = useRef<() => Promise<void>>(async()=>{});
+  const confirmedResultRef = useRef<(r:Round)=>void>(()=>{});
+  const refreshQueued = useRef(false);
+  const refreshEventTimer = useRef<ReturnType<typeof setTimeout>|null>(null);
+  const spinFrameRef = useRef<number|null>(null);
+  const spinGeneration = useRef(0);
+  const activeSpinRoundRef = useRef("");
+  const entryPublishBusy = useRef<string|null>(null);
+  const ticketLogsDirty = useRef(false);
+  const ticketRecoveryAt=useRef<{roundId:string;at:number}>({roundId:"",at:0});
+  const [ticketRoundId, setTicketRoundId] = useState("");
+  const [entryTicketCount, setEntryTicketCount] = useState("0");
+  const [ticketTick, setTicketTick] = useState(0);
+  const refreshBusy = useRef(false);
+  const previousBusy = useRef(false);
+  const lastPreviousCheck = useRef({id:"",at:0});
+  const previousSnapshot = useRef<Round|null>(null);
+  const previousWanted = useRef("0");
+  const entryStartedAt = useRef<number|null>(null);
+  const historyBusy = useRef(false);
+  const lastHistoryAt = useRef(0);
+  const visibleThrough = useRef(0n);
+  const spinWatchdog = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finishSpinRef = useRef<(force?:boolean) => void>(() => {});
+  const spinPhaseUntil = useRef(0);
+  const idleRoundRef = useRef("");
+  const idleConfirmedRef = useRef<{rid:string; count:number; totals:Map<string,string>; keys:Set<string>}>({rid:"",count:0,totals:new Map(),keys:new Set()});
+  const walletNow = useRef(walletAddress);
+  walletNow.current = walletAddress;
+  const roundRows = useRef<Map<string, Round>>(new Map());
 
-  const [balanceYocto, setBalanceYocto] = useState<string>("0");
-  const [amountNear, setAmountNear] = useState<string>("0.1");
-  const [txBusy, setTxBusy] = useState<"" | "enter" | "refund">("");
+  const [walletBalance, setWalletBalance] = useState<{ wallet: string; rpc: string; lamports: string }>({ wallet: "", rpc: "", lamports: "0" });
+  const balanceLamports = walletBalance.wallet === walletAddress && walletBalance.rpc === connection.rpcEndpoint ? walletBalance.lamports : "0";
+  const refreshBalanceRef = useRef<() => Promise<void>>(async () => {});
+  const [amountSol, setAmountSol] = useState<string>("0.1");
+  const [txBusy, setTxBusy] = useState<"" | "enter">("");
 
 
 
@@ -1150,53 +1325,161 @@ export function Home() {
   }, [cumInfoOpen]);
 
 
-  const [myTotalYocto, setMyTotalYocto] = useState<string>("0");
-  const [refundTotalYocto, setRefundTotalYocto] = useState<string>("0");
-  const [refundClaimed, setRefundClaimed] = useState<boolean>(false);
-
-  const [err, setErr] = useState<string>("");
+  // All refund claims are handled by Transactions, never on Jackpot.
 
   const [winOpen, setWinOpen] = useState(false);
   const [winRoundId, setWinRoundId] = useState<string>("");
-  const [winPrizeYocto, setWinPrizeYocto] = useState<string>("0");
+  const [winPrizeLamports, setWinPrizeLamports] = useState<string>("0");
   const [winBonusLabel, setWinBonusLabel] = useState<string>("");
-  const [winBonusYocto, setWinBonusYocto] = useState<string>("0");
+  const [winBonusLamports, setWinBonusLamports] = useState<string>("0");
 
   const [winWinner, setWinWinner] = useState<string>("");
+  const [winIdentity, setWinIdentity] = useState<{wallet:string; name:string; avatar:string; level:number | null} | null>(null);
+  useEffect(() => {
+    if (!winOpen || !winWinner) return;
+    let cancelled = false;
+    const cached = profileCacheRef.current.get(winWinner);
+    setWinIdentity({wallet:winWinner, name:cached?.username || shortenAccount(winWinner), avatar:cached?.pfp_url || DRIPZ_SRC, level:xpLevelCacheRef.current.get(winWinner) ?? null});
+    void Promise.allSettled([getProfile(winWinner), getLevelFromXp(winWinner)]).then(([p,x]) => {
+      if (cancelled) return;
+      const profile = p.status === "fulfilled" && p.value?.account_id === winWinner ? p.value : cached;
+      const level = x.status === "fulfilled" ? Number(x.value) : NaN;
+      setWinIdentity({wallet:winWinner, name:profile?.username || shortenAccount(winWinner), avatar:profile?.pfp_url || DRIPZ_SRC, level:Number.isFinite(level) && level >= 1 && level <= 100 ? Math.trunc(level) : xpLevelCacheRef.current.get(winWinner) ?? null});
+    });
+    return () => { cancelled = true; };
+  }, [connection, winOpen, winWinner]);
+
 
   const [lastWinner, setLastWinner] = useState<LastWinner | null>(null);
+  const [miniWinner, setMiniWinner] = useState<LastWinner | null>(null);
+  const [megaWinner, setMegaWinner] = useState<LastWinner | null>(null);
 
   // ✅ Entries card (each ticket)
   const [entriesBoxUi, setEntriesBoxUi] = useState<WheelEntryUI[]>([]);
 
-  // ✅ Degen of the day (lowest *win chance%* winner in last 24h)
+  // Degen of the day (lowest combined wallet win chance within the configured calendar day)
   const [degenOfDay, setDegenOfDay] = useState<DegenOfDay | null>(null);
   const [degenDbHint, setDegenDbHint] = useState<string>("");
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [idleTick, setIdleTick] = useState<number>(0);
+  const solUsd=priceSnapshot?.connection===connection && nowMs<priceSnapshot.price.expiresAt ? priceSnapshot.price.usd : 0;
+  const pending=walletAddress ? pendingSubmission(walletAddress) : null;
+  const reviewingPending=!!pending&&!submissionInFlight(walletAddress);
+  const roundFresh=roundHealth?.connection===connection&&roundHealth.id===round?.id&&freshness(roundHealth.at,Date.now());
+  const [reducedMotion,setReducedMotion]=useState(()=>window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  useEffect(()=>{
+    const mq=window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update=()=>setReducedMotion(mq.matches);
+    mq.addEventListener("change",update);return()=>mq.removeEventListener("change",update);
+  },[]);
+  const winDialogRef=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if(!winOpen||winWinner!==walletAddress)return;
+    const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
+    winDialogRef.current?.querySelector<HTMLButtonElement>(".jpVictoryClose")?.focus();
+    const onKey=(e:KeyboardEvent)=>{
+      if(e.key==="Escape"){e.preventDefault();closeWinModal();}
+      else if(e.key==="Tab"){e.preventDefault();winDialogRef.current?.querySelector<HTMLButtonElement>(".jpVictoryClose")?.focus();}
+    };
+    document.addEventListener("keydown",onKey);
+    return()=>{document.removeEventListener("keydown",onKey);if(previous?.isConnected)previous.focus();};
+  },[winOpen,winWinner,walletAddress]);
 
-  // ✅ Chatbar-style profile modal state
-  const [profileModalOpen, setProfileModalOpen] = useState(false);
-  const [profileModalAccountId, setProfileModalAccountId] =
-    useState<string>("");
-  const [profileModalLoading, setProfileModalLoading] = useState(false);
-  const [profileModalProfile, setProfileModalProfile] =
-    useState<Profile | null>(null);
-  const [profileModalLevel, setProfileModalLevel] = useState<number>(1);
-  const [profileModalName, setProfileModalName] = useState<string>("");
-    const [profileModalStats, setProfileModalStats] =
-    useState<ProfileStatsState | null>(null);
-
+  const [profileModalAccountId, setProfileModalAccountId] = useState<string>("");
 
   // caches
   const entriesCacheRef = useRef<Map<string, Entry[]>>(new Map());
   const entriesUiCacheRef = useRef<Map<string, WheelEntryUI[]>>(new Map());
   const entriesFullUiCacheRef = useRef<Map<string, WheelEntryUI[]>>(new Map());
   const profileCacheRef = useRef<Map<string, Profile | null | undefined>>(
-    new Map()
+    new ExpiringMap<string, Profile | null | undefined>(512, 5*60_000, 30_000)
   );
-  const xpLevelCacheRef = useRef<Map<string, number>>(new Map());
+  const xpLevelCacheRef = useRef<Map<string, number>>(new ExpiringMap<string, number>(512, 2*60_000));
+  const profileAttemptRef = useRef(new ExpiringMap<string,number>(512,30_000));
+  const xpAttemptRef = useRef(new ExpiringMap<string,number>(512,30_000));
+  const profileInFlightRef = useRef(new Map<string,Promise<Profile | null>>());
+  const xpInFlightRef = useRef(new Map<string,Promise<number | undefined>>());
+  useEffect(()=>{
+    profileCacheRef.current.clear();xpLevelCacheRef.current.clear();
+    profileAttemptRef.current.clear();xpAttemptRef.current.clear();
+    profileInFlightRef.current.clear();xpInFlightRef.current.clear();
+    lastHistoryAt.current=0;previousSnapshot.current=null;lastPreviousCheck.current={id:"",at:0};
+    roundRows.current.clear();
+  },[connection]);
+
+
+  useEffect(() => {
+    function onProfileUpdated(event: Event) {
+      const detail = (event as CustomEvent<any>)?.detail;
+      const accountId = String(detail?.accountId || "").trim();
+      if (!accountId) return;
+
+      const username = String(detail?.username || "").trim();
+      const pfpUrl = normalizePfpUrl(String(detail?.pfp_url || ""));
+
+      const existing = profileCacheRef.current.get(accountId);
+
+      const nextProfile: Profile = {
+        account_id: accountId,
+        username:
+          username ||
+          (existing && existing !== null ? existing.username : "") ||
+          accountId,
+        pfp_url:
+          pfpUrl ||
+          (existing && existing !== null ? existing.pfp_url : ""),
+        updated_at_ms: String(detail?.updated_at_ms || Date.now()),
+      };
+
+      profileCacheRef.current.set(accountId, nextProfile);
+
+      const applyProfile = (it: WheelEntryUI): WheelEntryUI => {
+        if (it.accountId !== accountId) return it;
+
+        return {
+          ...it,
+          username: nextProfile.username || it.username,
+          pfpUrl: normalizePfpUrl(nextProfile.pfp_url || it.pfpUrl || ""),
+        };
+      };
+
+      setEntriesBoxUi((prev) => (prev || []).map(applyProfile));
+      setWheelList((prev) => (prev || []).map(applyProfile));
+      setWheelSlowList((prev) => (prev || []).map(applyProfile));
+      setWheelReel((prev) => (prev || []).map(applyProfile));
+
+      setLastWinner((prev) =>
+        prev && prev.accountId === accountId
+          ? {
+              ...prev,
+              username: nextProfile.username || prev.username,
+              pfpUrl: normalizePfpUrl(
+                nextProfile.pfp_url || prev.pfpUrl || "",
+              ),
+            }
+          : prev,
+      );
+
+      setMiniWinner(prev=>prev?.accountId===accountId?{...prev,username:nextProfile.username,pfpUrl:nextProfile.pfp_url}:prev);
+      setMegaWinner(prev=>prev?.accountId===accountId?{...prev,username:nextProfile.username,pfpUrl:nextProfile.pfp_url}:prev);
+      setDegenOfDay((prev) =>
+        prev && prev.accountId === accountId
+          ? {
+              ...prev,
+              username: nextProfile.username || prev.username,
+              pfpUrl: normalizePfpUrl(
+                nextProfile.pfp_url || prev.pfpUrl || "",
+              ),
+            }
+          : prev,
+      );
+
+    }
+
+    window.addEventListener("dripz-profile-updated", onProfileUpdated);
+    return () =>
+      window.removeEventListener("dripz-profile-updated", onProfileUpdated);
+  }, []);
 
   // prevent refresh showing old win popup/spin
   const initialLoadRef = useRef(true);
@@ -1219,6 +1502,8 @@ useEffect(() => {
   const [wheelList, setWheelList] = useState<WheelEntryUI[]>([]);
   const [wheelSlowList, setWheelSlowList] = useState<WheelEntryUI[]>([]);
   const [wheelReel, setWheelReel] = useState<WheelEntryUI[]>([]);
+  const presentationRef=useRef({roundId:"",list:[] as WheelEntryUI[],slow:[] as WheelEntryUI[]});
+  useLayoutEffect(()=>{presentationRef.current={roundId:wheelRoundId,list:wheelList,slow:wheelSlowList};},[wheelRoundId,wheelList,wheelSlowList]);
   // ✅ keep latest reel + stop index in refs (avoids stale closures + lets us compact safely)
   const wheelReelRef = useRef<WheelEntryUI[]>([]);
   useEffect(() => {
@@ -1247,6 +1532,7 @@ const wheelStopIndexRef = useRef<number>(-1);
   const [wheelTranslate, setWheelTranslate] = useState<number>(0);
   const [wheelTransition, setWheelTransition] = useState<string>("none");
   const [wheelTitleRight, setWheelTitleRight] = useState<string>("");
+  const [launchStage, setLaunchStage] = useState<"idle" | "pullback" | "pop">("idle");
   const [wheelHighlightAccount, setWheelHighlightAccount] =
     useState<string>("");
   const [winnerFxActive, setWinnerFxActive] = useState<boolean>(false);
@@ -1254,12 +1540,15 @@ const wheelStopIndexRef = useRef<number>(-1);
   const [winnerFxMult, setWinnerFxMult] = useState<number>(1);
 
   const winnerFxRafRef = useRef<number | null>(null);
+  const winPopupTimerRef=useRef<ReturnType<typeof setTimeout>|null>(null);
+  const compactFrameRef=useRef<number|null>(null);
   const winnerFxTargetRef = useRef<number>(1);
 
   const pendingWinnerFxRef = useRef<{
     roundId: string;
     accountId: string;
     targetX: number;
+    winnerStakeLamports: string | null;
   } | null>(null);
 
   function cancelWinnerFx() {
@@ -1281,10 +1570,10 @@ const wheelStopIndexRef = useRef<number>(-1);
 
 
 
-  function startWinnerMultiplierFx(accountId: string, targetX: number) {
+  function startWinnerMultiplierFx(accountId: string, targetX: number, audible: boolean) {
   // target in x100 (2 decimals)
   const tgtX100 = Math.max(
-  100,
+  0,
   Math.round((Number.isFinite(targetX) ? targetX : 1) * 100)
 );
 
@@ -1302,12 +1591,15 @@ const wheelStopIndexRef = useRef<number>(-1);
   let lastX100 = 100;
   setWinnerFxMult(1);
 
-  const start = performance.now();
+  const start = performance.now() + 350;
   const dur = 1400;
+  let lastCounterSoundAt = -Infinity;
 
   const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
 
+  if(reducedMotion){setWinnerFxMult(tgtX100/100);return;}
   const step = (now: number) => {
+    if(!mounted.current)return;
     const t = Math.min(1, Math.max(0, (now - start) / dur));
     const e = easeOutCubic(t);
 
@@ -1317,6 +1609,14 @@ const wheelStopIndexRef = useRef<number>(-1);
     if (curX100 !== lastX100) {
       lastX100 = curX100;
       setWinnerFxMult(curX100 / 100);
+    }
+
+    // Follow the active count-up window, not individual rounded decimal changes.
+    // Never play during the initial slam, after the final value, or for hidden FX.
+    if (!document.hidden && audible && tgtX100 > 100 && now >= start && t < 1 &&
+        curX100 < tgtX100 && now - lastCounterSoundAt >= 90) {
+      playSound("jpCounter");
+      lastCounterSoundAt = now;
     }
 
     if (t < 1) {
@@ -1343,35 +1643,32 @@ const wheelStopIndexRef = useRef<number>(-1);
   const pendingWinAfterSpinRef = useRef<{
     roundId: string;
     winner: string;
-    prizeYocto: string;
+    prizeLamports: string;
   } | null>(null);
 
   const wheelWrapRef = useRef<HTMLDivElement>(null);
-  const lastPrevRoundJsonRef = useRef<string>("");
 
-  // ✅ degen record window ref
-  const degenRef = useRef<DegenRecord24h | null>(null);
-  const processingPaidRoundRef = useRef<boolean>(false);
-  const processedPaidDbRef = useRef<Set<string>>(new Set());
+
 
   // ✅ Delay winner/degen card updates until the spinner visually finishes.
   // This prevents Last Winner / Degen of the Day from revealing the winner
   // before the reel lands on the winning ticket.
   const pendingPaidUiAfterSpinRef = useRef<Round | null>(null);
-  const lastAppliedPaidUiRoundIdRef = useRef<string>("");
 
   /* ------------------------------------------
    * ✅ TIMER FIX:
-   * Do NOT rely on started_at_ns to determine countdown.
-   * Use ends_at_ns whenever it is present (ends_at_ns > 0).
+   * Do NOT rely on started_at_ms to determine countdown.
+   * Use ends_at_ms whenever it is present (ends_at_ms > 0).
    * ------------------------------------------ */
   const phase = useMemo(() => {
     if (!round) return "LOADING";
-    if (round.status === "PAID") return "PAID";
+    if (resolved(round)) return "PAID";
+    if (round.status === "LOCKED" || (round.status === "OPEN" && round.frozen)) return "ENDED";
     if (round.status === "CANCELLED") return "CANCELLED";
-    if (paused) return "PAUSED";
+    if (isHybridVersion(round.version) && round.unmatched_expires_at_ms && nowMs>=timestampToMs(round.unmatched_expires_at_ms)) return "EXPIRED";
+    if (paused && !(isHybridVersion(round.version) && Number(round.distinct_players_count)>=2 && nowMs>=timestampToMs(round.ends_at_ms))) return "PAUSED";
 
-    const endsMs = nsToMs(round.ends_at_ns);
+    const endsMs = timestampToMs(round.ends_at_ms);
     if (endsMs > 0) {
       if (nowMs < endsMs) return "RUNNING";
       return "ENDED";
@@ -1379,12 +1676,15 @@ const wheelStopIndexRef = useRef<number>(-1);
     return "WAITING";
   }, [round, paused, nowMs]);
 
-  const timeLabel = useMemo(() => {
+  const liveTimeLabel = useMemo(() => {
     if (!round) return "—";
+    if (round.status === "LOCKED" && isHybridVersion(round.version)) return "Verified";
     if (round.status !== "OPEN") return "—";
+    if (phase==="EXPIRED") return "Expired";
+    if (phase==="ENDED") return "Closed";
     if (paused) return "Paused";
 
-    const ends = nsToMs(round.ends_at_ns);
+    const ends = timestampToMs(round.ends_at_ms);
     if (ends <= 0) return "Waiting...";
 
     const d = Math.max(0, ends - nowMs);
@@ -1394,82 +1694,87 @@ const wheelStopIndexRef = useRef<number>(-1);
     const ss = s % 60;
     if (mm <= 0) return `${ss}s`;
     return `${mm}m ${ss}s`;
-  }, [round, paused, nowMs]);
+  }, [round, paused, nowMs, phase]);
 
     // ✅ cumulative jackpots (2 internal pools)
-  const [cumJp1Yocto, setCumJp1Yocto] = useState<string>("0");
-  const [cumJp2Yocto, setCumJp2Yocto] = useState<string>("0");
+  const [cumJp1Lamports, setCumJp1Lamports] = useState<string>("0");
+  const [cumJp2Lamports, setCumJp2Lamports] = useState<string>("0");
   const [cumJp1Odds, setCumJp1Odds] = useState<string>("475");
   const [cumJp2Odds, setCumJp2Odds] = useState<string>("765");
 
 
-  const balanceNear = useMemo(
-    () => formatUsableNearBalance(balanceYocto),
-    [balanceYocto]
+  const balanceSol = useMemo(
+    () => formatUsableSolBalance(balanceLamports),
+    [balanceLamports]
   );
 
-  const minNear = useMemo(() => {
-    if (!round?.min_entry_yocto) return "0.01";
-    return yoctoToNear(round.min_entry_yocto, 4);
-  }, [round?.min_entry_yocto]);
+  const minSol = useMemo(() => {
+    if (!round?.min_entry_lamports) return "0.00";
+    try { return formatWagerLamports(BigInt(round.min_entry_lamports)); }
+    catch { return "0.00"; }
+  }, [round?.min_entry_lamports]);
 
-  const potNear = useMemo(() => {
-    if (!round?.total_pot_yocto) return "0.0000";
-    return yoctoToNear(round.total_pot_yocto, 4);
-  }, [round?.total_pot_yocto]);
-
-  const potUsdText = useMemo(() => {
-    const usd = yoctoToNearNumber4(round?.total_pot_yocto || "0") * (nearUsd || 0);
-    return `~$${usd.toFixed(2)}`;
-  }, [round?.total_pot_yocto, nearUsd]);
-
-  const yourWagerNear = useMemo(
-    () => yoctoToNear(myTotalYocto, 4),
-    [myTotalYocto]
-  );
-
-  const yourWagerUsdText = useMemo(() => {
-    const usd = yoctoToNearNumber4(myTotalYocto || "0") * (nearUsd || 0);
-    return `~$${usd.toFixed(2)}`;
-  }, [myTotalYocto, nearUsd]);
-
-  const yourChancePct = useMemo(() => {
-    if (!round?.total_pot_yocto) return "0.00";
-    const pct = pctFromYocto(myTotalYocto, round.total_pot_yocto);
-    return pct.toFixed(2);
-  }, [myTotalYocto, round?.total_pot_yocto]);
-
-  const enterDisabled = useMemo(() => {
-    if (txBusy !== "") return true;
-    if (!signedAccountId) return true;
-    if (paused) return true;
-    if (!round) return true;
-    if (round.status !== "OPEN") return true;
-
-    const n = Number(amountNear || "0");
-    if (!Number.isFinite(n) || n <= 0) return true;
-    try {
-      const dep = BigInt(parseNearToYocto(amountNear));
-      const min = BigInt(round.min_entry_yocto || "0");
-      if (dep < min) return true;
-    } catch {
-      return true;
+  // Display the round on the wheel, not the next lobby opened by the keeper.
+  // Hold through both the landing animation and its result/multiplier display.
+  const heldStatsRound = (wheelMode === "SPIN" || wheelMode === "RESULT") && spinningRound
+    ? spinningRound
+    : !initialLoadRef.current && rolloverStatsRound &&
+      rolloverStatsRound.id !== round?.id && BigInt(rolloverStatsRound.id) > visibleThrough.current
+      ? rolloverStatsRound : null;
+  const statsRound = heldStatsRound ?? round;
+  const statsPotLamports = statsRound?.total_pot_lamports || "0";
+  const statsWagerLamports = (() => {
+    if (!statsRound || !walletAddress) return "0";
+    const rows = statsRound.wallet_totals;
+    if (rows?.length) return rows.filter(e => e.player === walletAddress)
+      .reduce((sum, e) => sum + biLamports(e.amount_lamports), 0n).toString();
+    const cached = entriesCacheRef.current.get(statsRound.id);
+    if (cached && cached.length === Number(statsRound.entries_count) && !cached.some(e => e.aggregate) &&
+        cached.reduce((sum, e) => sum + biLamports(e.amount_lamports), 0n) === biLamports(statsPotLamports)) {
+      return cached.filter(e => e.player === walletAddress)
+        .reduce((sum, e) => sum + biLamports(e.amount_lamports), 0n).toString();
     }
-    return false;
-  }, [txBusy, signedAccountId, paused, round, amountNear]);
+    return "0";
+  })();
+  const potSol = lamportsToSol(statsPotLamports, 4);
+  const potUsdText = solUsd ? `~$${(lamportsToSolNumber4(statsPotLamports) * solUsd).toFixed(2)}` : "~$—";
+  const yourWagerSol = lamportsToSol(statsWagerLamports, 4);
+  const yourWagerUsdText = solUsd ? `~$${(lamportsToSolNumber4(statsWagerLamports) * solUsd).toFixed(2)}` : "~$—";
+  const yourChancePct = pctFromLamports(statsWagerLamports, statsPotLamports).toFixed(2);
+  const timeLabel = heldStatsRound || resolved(round) ? "Closed" : liveTimeLabel;
 
-    const cumJp1Near = useMemo(() => yoctoToNear(cumJp1Yocto, 4), [cumJp1Yocto]);
-  const cumJp2Near = useMemo(() => yoctoToNear(cumJp2Yocto, 4), [cumJp2Yocto]);
+  // Presentation gate only: never submit for a new lobby while the previous
+  // result is awaiting reveal or its winner animation is still on screen.
+  function resultPresentationPending() {
+    return wheelModeRef.current === "SPIN" || wheelModeRef.current === "RESULT" ||
+      !!pendingPaidUiAfterSpinRef.current ||
+      (!initialLoadRef.current && BigInt(previousWanted.current || "0") > visibleThrough.current);
+  }
+  const presentationPending = resultPresentationPending();
+  function roundWagerProblem(current:Round|null, health:typeof roundHealthRef.current, now:number):string {
+    if(!health||health.connection!==connection||health.id!==current?.id||!freshness(health.at,now))return "Refreshing live round data…";
+    if(health.paused || paused)return "Game is paused.";
+    if(!current||current.frozen||current.status!=="OPEN")return "Betting is closed.";
+    const deadline=timestampToMs(current.ends_at_ms||"0")||timestampToMs(current.unmatched_expires_at_ms||"0");
+    if(deadline>0&&now>=deadline)return "Betting is closed.";
+    return "";
+  }
+  const amountInvalid=(()=>{if(!amountSol)return false;try{parseWagerLamports(amountSol);return false;}catch{return true;}})();
+  const wagerIssue=roundWagerProblem(round,roundHealth,Date.now());
+  const enterDisabled=!!wagerIssue||!roundFresh||presentationPending||!hasPrice||!walletAddress||txBusy!==""||!!pending||submissionInFlight(walletAddress);
+
+    const cumJp1Sol = useMemo(() => lamportsToSol(cumJp1Lamports, 4), [cumJp1Lamports]);
+  const cumJp2Sol = useMemo(() => lamportsToSol(cumJp2Lamports, 4), [cumJp2Lamports]);
 
   const cumJp1UsdText = useMemo(() => {
-    const usd = yoctoToNearNumber4(cumJp1Yocto || "0") * (nearUsd || 0);
-    return `~$${usd.toFixed(2)}`;
-  }, [cumJp1Yocto, nearUsd]);
+    const usd = lamportsToSolNumber4(cumJp1Lamports || "0") * (solUsd || 0);
+    return solUsd ? `~$${usd.toFixed(2)}` : "~$—";
+  }, [cumJp1Lamports, solUsd]);
 
   const cumJp2UsdText = useMemo(() => {
-    const usd = yoctoToNearNumber4(cumJp2Yocto || "0") * (nearUsd || 0);
-    return `~$${usd.toFixed(2)}`;
-  }, [cumJp2Yocto, nearUsd]);
+    const usd = lamportsToSolNumber4(cumJp2Lamports || "0") * (solUsd || 0);
+    return solUsd ? `~$${usd.toFixed(2)}` : "~$—";
+  }, [cumJp2Lamports, solUsd]);
 
   const cumJp1OddsText = useMemo(() => {
     const n = String(cumJp1Odds || "475").trim() || "475";
@@ -1485,270 +1790,70 @@ const wheelStopIndexRef = useRef<number>(-1);
    * ✅ DEGEN OF THE DAY logic
    * --------------------------- */
 
-  async function fetchDegenFromDb(dayStr: string) {
-    if (!supabase) {
-      setDegenOfDay(null);
-      setDegenDbHint("DB not configured (missing VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY)");
-      return false;
+  // Use retained on-chain rounds, independent of browser storage and payout claims.
+  function rememberResult(r: Round) {
+    if (!resolved(r) || !r.winner || biLamports(r.prize_lamports) <= 0n) return;
+    const old = roundRows.current.get(r.id);
+    if (old?.paid && !r.paid) return;
+    roundRows.current.set(r.id, r);
+  }
+
+  function updateWinnerCards() {
+    const rows = [...roundRows.current.values()].filter(r => resolved(r) && BigInt(r.id) <= visibleThrough.current)
+      .sort((a,b) => BigInt(a.id) > BigInt(b.id) ? -1 : BigInt(a.id) < BigInt(b.id) ? 1 : 0);
+    for (const tier of [1,2] as const) {
+      const record = latestProgressiveWinner(rows,tier);
+      if(!record)continue;
+      const setter=tier===1?setMiniWinner:setMegaWinner;
+      const acct=record.accountId;
+      setter(prev=>prev&&BigInt(prev.roundId)>BigInt(record.roundId)?prev:{...record,
+        level:xpLevelCacheRef.current.get(acct)??(prev?.accountId===acct?prev.level:1),
+        username:profileCacheRef.current.get(acct)?.username??(prev?.accountId===acct?prev.username:undefined),
+        pfpUrl:profileCacheRef.current.get(acct)?.pfp_url??(prev?.accountId===acct?prev.pfpUrl:undefined)});
+      hydratePodiumIdentity(acct);
     }
+    const latest = rows[0];
+    if (latest?.winner && latest.prize_lamports) {
+      const acct = latest.winner;
+      const chance = computeWinnerChancePct(latest, latest.wallet_totals ?? []);
+      setLastWinner(prev => ({roundId:latest.id, accountId:acct, prizeLamports:latest.prize_lamports!, paid:latest.paid,
+        level:xpLevelCacheRef.current.get(acct) ?? (prev?.accountId === acct ? prev.level : 1),
+        username:profileCacheRef.current.get(acct)?.username ?? (prev?.accountId === acct ? prev.username : undefined),
+        pfpUrl:profileCacheRef.current.get(acct)?.pfp_url ?? (prev?.accountId === acct ? prev.pfpUrl : undefined),
+        chancePct:biLamports(chance.winnerTotalLamports)>0n ? chance.chancePct : undefined}));
+      setRevealedRound(latest);
+      hydratePodiumIdentity(acct);
+    }
+    const record = dailyRecord(rows, Date.now(), DEGEN_TZ);
+    setDegenOfDay(prev=>record?{...record,username:profileCacheRef.current.get(record.accountId)?.username??(prev?.accountId===record.accountId?prev.username:undefined),pfpUrl:profileCacheRef.current.get(record.accountId)?.pfp_url??(prev?.accountId===record.accountId?prev.pfpUrl:undefined),level:xpLevelCacheRef.current.get(record.accountId)??(prev?.accountId===record.accountId?prev.level:1)}:null);
+    if(record)hydratePodiumIdentity(record.accountId);
+  }
 
-    setDegenDbHint("");
-
+  async function refreshHistory(force = false) {
+    if(document.hidden||!stillCurrent()||historyBusy.current || (!force && Date.now()-lastHistoryAt.current<60000))return;
+    historyBusy.current=true;
+    lastHistoryAt.current=Date.now();
     try {
-      const { data, error } = await supabase
-        .from("jp_degen_daily")
-        .select(
-          "network,contract_id,day,round_id,winner_account,chance_bps,paid_at,payout_yocto,multiplier,meta,updated_at"
-        )
-        .eq("network", DEGEN_NETWORK)
-        .eq("contract_id", CONTRACT)
-        .eq("day", dayStr)
-        .limit(1)
-        .maybeSingle();
-
-      if (error) {
-        setDegenOfDay(null);
-        setDegenDbHint(String((error as any)?.message || "DB error"));
-        return false;
-      }
-
-      if (!data) {
-        setDegenOfDay(null);
-        setDegenDbHint(`No active degen for ${dayStr}`);
-        return false;
-      }
-
-      const chancePct = Number((data as any).chance_bps || 0) / 100;
-      const acct = String((data as any).winner_account || "");
-
-      setDegenOfDay({
-        roundId: String((data as any).round_id || ""),
-        accountId: acct,
-        chancePct,
-        winnerTotalYocto: String((data as any)?.meta?.winner_total_yocto ?? "0"),
-        potYocto: String((data as any)?.meta?.pot_yocto ?? "0"),
-        prizeYocto: normalizePayoutToYoctoString((data as any).payout_yocto, (data as any).meta),
-        setAtMs: Date.now(),
-        windowEndMs: Date.now() + 24 * 60 * 60 * 1000,
-      });
-
-      if (acct) hydrateDegenWinner(acct).catch(() => {});
-      return true;
-    } catch (e) {
-      setDegenOfDay(null);
-      setDegenDbHint(String((e as any)?.message || "DB fetch failed"));
-      return false;
-    }
+      const history=await jackpotHistory(connection);if(!stillCurrent())return;
+      for(const r of history)rememberResult(r as Round);
+      setDegenDbHint(""); updateWinnerCards();
+      // Keep the recent history plus the latest settled winner.
+      const cutoff=Date.now()-3*86400000;
+      const last=[...roundRows.current.keys()].sort((a,b)=>BigInt(a)>BigInt(b)?-1:1)[0];
+      const visibleRows=[...roundRows.current.values()].filter(r=>BigInt(r.id)<=visibleThrough.current);
+      const keep=new Set([last,latestProgressiveWinner(visibleRows,1)?.roundId,latestProgressiveWinner(visibleRows,2)?.roundId]);
+      for(const [id,r] of roundRows.current)if(!keep.has(id) && BigInt(id)<=visibleThrough.current && timestampToMs(r.settled_at_ms||"0")<cutoff)roundRows.current.delete(id);
+    } catch {setDegenDbHint("History temporarily unavailable — retrying.");lastHistoryAt.current=Date.now()-45000;}
+    finally {historyBusy.current=false;}
   }
 
-  function ensureDegenFresh() {
-    if (USE_DB_DEGEN) return;
-    const now = Date.now();
-    if (!degenRef.current) degenRef.current = loadDegenWindow();
-
-    const end = Number(degenRef.current?.windowEndMs || 0);
-    const start = Number(degenRef.current?.windowStartMs || 0);
-    const invalid =
-      !Number.isFinite(start) || !Number.isFinite(end) || end <= start;
-
-    if (invalid || now >= end) {
-      const fresh = newDegenWindow(now);
-      degenRef.current = fresh;
-      saveDegenWindow(fresh);
-      setDegenOfDay(null);
-    }
+  function applyPaidRoundUiAfterSpin(r: Round | null) {
+    if(!resolved(r))return;
+    rememberResult(r);
+    if(BigInt(r.id)>visibleThrough.current)visibleThrough.current=BigInt(r.id);
+    updateWinnerCards();
   }
 
-  function syncDegenUI() {
-    if (USE_DB_DEGEN) return;
-    const s = degenRef.current;
-    if (!s || !s.record) {
-      setDegenOfDay(null);
-      return;
-    }
-
-    setDegenOfDay((prev) => {
-      const keep = prev && prev.accountId === s.record!.accountId ? prev : null;
-      return {
-        roundId: s.record!.roundId,
-        accountId: s.record!.accountId,
-        chancePct: s.record!.chancePct,
-        winnerTotalYocto: s.record!.winnerTotalYocto,
-        potYocto: s.record!.potYocto,
-        prizeYocto: s.record!.prizeYocto,
-        setAtMs: s.record!.setAtMs,
-        windowEndMs: s.windowEndMs,
-        username: keep?.username,
-        pfpUrl: keep?.pfpUrl,
-        level: keep?.level,
-      };
-    });
-  }
-
-  async function hydrateDegenWinner(acct: string) {
-    if (!acct) return;
-    const p = await getProfile(acct);
-    const lvl = await getLevelFromXp(acct);
-
-    setDegenOfDay((prev) => {
-      if (!prev || prev.accountId !== acct) return prev;
-      return {
-        ...prev,
-        username: p?.username || prev.username,
-        pfpUrl: normalizePfpUrl(p?.pfp_url || prev.pfpUrl || ""),
-        level: lvl || prev.level,
-      };
-    });
-  }
-
-  async function processPaidRoundForDegen(roundPaid: Round) {
-    if (!roundPaid?.id || roundPaid.status !== "PAID" || !roundPaid.winner) return;
-
-    const rid = String(roundPaid.id);
-
-    // prevent repeated writes for the same PAID round in this session
-    if (processedPaidDbRef.current.has(rid)) return;
-
-    if (processingPaidRoundRef.current) return;
-    processingPaidRoundRef.current = true;
-
-    try {
-      // compute chance% from entries (same logic you already use)
-      const expected = Number((roundPaid as any).entries_count || "0");
-      const entries = await fetchEntriesForRound(rid, expected);
-
-      const { chancePct, winnerTotalYocto, potYocto } = computeWinnerChancePct(
-        roundPaid,
-        entries
-      );
-
-      // paid timestamp (prefer chain ns timestamp)
-      const paidAtMs = roundPaid.paid_at_ns ? nsToMs(roundPaid.paid_at_ns) : Date.now();
-      const paidAtIso = new Date(paidAtMs).toISOString();
-      const dayStr = dayKeyInTz(paidAtMs, DEGEN_TZ);
-
-      const chanceBps = Math.max(0, Math.round(Number(chancePct || 0) * 100));
-
-      // ✅ DB mode is authoritative (no localStorage fallback)
-      if (!supabase) {
-        setDegenDbHint("DB not configured (missing VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY)");
-        return;
-      }
-
-      const meta: any = {
-        pot_yocto: String(potYocto || "0"),
-        winner_total_yocto: String(winnerTotalYocto || "0"),
-        prize_yocto: String((roundPaid as any).prize_yocto ?? "0"),
-      };
-
-      // optional multiplier (payout / winner_total)
-      try {
-        const denom = BigInt(String(winnerTotalYocto || "0"));
-        const payout = BigInt(String((roundPaid as any).prize_yocto ?? "0"));
-        if (denom > 0n) {
-          // store as a number with 4 decimals (string-safe in jsonb)
-          const x10000 = (payout * 10000n) / denom;
-          meta.multiplier_x10000 = x10000.toString();
-        }
-      } catch {}
-
-      const { error } = await supabase.rpc("jp_set_degen_daily", {
-        p_network: DEGEN_NETWORK,
-        p_contract_id: CONTRACT,
-        p_day: dayStr, // YYYY-MM-DD
-        p_round_id: rid,
-        p_winner_account: String(roundPaid.winner),
-        p_chance_bps: chanceBps,
-        p_paid_at: paidAtIso,
-        p_payout_yocto:
-          (roundPaid as any).prize_yocto != null ? String((roundPaid as any).prize_yocto) : null,
-        p_multiplier: null,
-        p_meta: meta,
-      });
-
-      if (error) {
-        setDegenDbHint(String((error as any)?.message || "DB write failed"));
-        return;
-      }
-
-      processedPaidDbRef.current.add(rid);
-
-      // re-read today's record so UI matches DB (and manual overrides)
-      await fetchDegenFromDb(dayStr);
-    } finally {
-      processingPaidRoundRef.current = false;
-    }
-  }
-
-
-  function applyPaidRoundUiAfterSpin(roundPaid: Round | null) {
-    if (!roundPaid || roundPaid.status !== "PAID") return;
-
-    const paidRound = roundPaid;
-    const paidRoundId = String(paidRound.id || "").trim();
-    const paidWinner = String(paidRound.winner || "").trim();
-    const paidPrizeYocto = String(paidRound.prize_yocto || "0").trim();
-
-    if (!paidRoundId || !paidWinner || paidPrizeYocto === "0") return;
-
-    // Prevent the same paid round from being applied multiple times by poll + transition events.
-    if (lastAppliedPaidUiRoundIdRef.current === paidRoundId) return;
-    lastAppliedPaidUiRoundIdRef.current = paidRoundId;
-
-    const base: LastWinner = {
-      roundId: paidRoundId,
-      accountId: paidWinner,
-      prizeYocto: paidPrizeYocto,
-      level: 1,
-    };
-
-    setLastWinner((prev) =>
-      prev && prev.roundId === base.roundId ? prev : base
-    );
-
-    getProfile(paidWinner).then((profile) => {
-      if (!profile) return;
-      setLastWinner((prev) => {
-        if (
-          !prev ||
-          prev.roundId !== paidRoundId ||
-          prev.accountId !== paidWinner
-        ) {
-          return prev;
-        }
-
-        return {
-          ...prev,
-          username: profile.username || prev.username,
-          pfpUrl: normalizePfpUrl(profile.pfp_url || ""),
-        };
-      });
-    });
-
-    getLevelFromXp(paidWinner).then((lvl) => {
-      setLastWinner((prev) =>
-        !prev || prev.roundId !== paidRoundId ? prev : { ...prev, level: lvl }
-      );
-    });
-
-    // ✅ Compute winner chance% for Last Winner pill (winner_total / pot)
-    try {
-      const expectedCnt = Number(paidRound?.entries_count || "0");
-      fetchEntriesForRound(paidRoundId, expectedCnt)
-        .then((ents) => {
-          const cc = computeWinnerChancePct(paidRound, ents || []);
-          setLastWinner((prev) =>
-            !prev || prev.roundId !== paidRoundId
-              ? prev
-              : { ...prev, chancePct: cc.chancePct }
-          );
-        })
-        .catch(() => {});
-    } catch {}
-
-    // ✅ Degen of the Day updates only after the wheel finished landing.
-    processPaidRoundForDegen(paidRound).catch(() => {});
-  }
 
   /* ---------------------------
    * misc helpers
@@ -1774,194 +1879,107 @@ const wheelStopIndexRef = useRef<number>(-1);
     return;
   }
 
-  async function getProfile(accountId: string): Promise<Profile | null> {
-    if (!viewFunction) return null;
-    if (!accountId) return null;
-
+  // All consumers join the same pending request rather than treating it as a cache miss.
+  function getProfile(accountId: string): Promise<Profile | null> {
+    if (!accountId) return Promise.resolve(null);
     const cached = profileCacheRef.current.get(accountId);
-    if (cached !== undefined) return cached as any;
-
-    try {
-      const p = (await viewFunction({
-        contractId: PROFILE_CONTRACT,
-        method: "get_profile",
-        args: { account_id: accountId },
-      })) as Profile | null;
-
-      const val = p && p.username ? p : null;
-      profileCacheRef.current.set(accountId, val);
-      return val;
-    } catch {
-      profileCacheRef.current.set(accountId, null);
-      return null;
-    }
+    if (cached !== undefined) return Promise.resolve(cached);
+    const pending = profileInFlightRef.current.get(accountId);
+    if (pending) return pending;
+    if (Date.now()-(profileAttemptRef.current.get(accountId)??0)<3000) return Promise.resolve(null);
+    const task:Promise<Profile|null> = Promise.resolve().then(async () => {
+      try {
+        const p = await getProfileDirect(connection, accountId);
+        if(!stillCurrent())return null;
+        if (p && p.account_id !== accountId) throw Error("Profile wallet mismatch");
+        const current = profileCacheRef.current.get(accountId);
+        if (current !== undefined) return current; // A profile edit may have arrived during the read.
+        const val = p && p.username ? {...p,pfp_url:normalizePfpUrl(p.pfp_url || "")} : null;
+        profileCacheRef.current.set(accountId, val);
+        return val;
+      } catch (error) {
+        profileAttemptRef.current.set(accountId,Date.now());
+        if(JP_DEBUG)console.error("[jackpot] Failed to read profile PDA:", accountId, error);
+        return profileCacheRef.current.get(accountId) ?? null;
+      } finally { if(profileInFlightRef.current.get(accountId)===task)profileInFlightRef.current.delete(accountId); }
+    });
+    profileInFlightRef.current.set(accountId,task);
+    return task;
   }
 
-  async function getLevelFromXp(accountId: string) {
-    if (!viewFunction) return 1;
+  function getLevelFromXp(accountId: string): Promise<number | undefined> {
     const cached = xpLevelCacheRef.current.get(accountId);
-    if (cached !== undefined) return cached;
-
-    try {
-      const px = (await viewFunction({
-        contractId: XP_CONTRACT,
-        method: "get_player_xp",
-        args: { player: accountId },
-      })) as PlayerXPView;
-
-      const lvl = px?.level ? Number(px.level) : 1;
-      const safe = Number.isFinite(lvl) && lvl > 0 ? lvl : 1;
-      xpLevelCacheRef.current.set(accountId, safe);
-      return safe;
-    } catch {
-      xpLevelCacheRef.current.set(accountId, 1);
-      return 1;
-    }
+    if (cached !== undefined) return Promise.resolve(cached);
+    const pending = xpInFlightRef.current.get(accountId);
+    if (pending) return pending;
+    if (Date.now()-(xpAttemptRef.current.get(accountId)??0)<3000) return Promise.resolve(undefined);
+    const task:Promise<number|undefined> = Promise.resolve().then(async () => {
+      try {
+        const px = (await gameView({programId: XP_PROGRAM_ID,method:"get_player_xp",args:{player:accountId}})) as PlayerXPView | null;
+        if(!stillCurrent())return undefined;
+        const lvl = Number(px?.level);
+        if (!Number.isInteger(lvl) || lvl<1 || lvl>100) throw Error("XP level unavailable");
+        xpLevelCacheRef.current.set(accountId,lvl);
+        return lvl;
+      } catch {
+        xpAttemptRef.current.set(accountId,Date.now());
+        return xpLevelCacheRef.current.get(accountId);
+      } finally { if(xpInFlightRef.current.get(accountId)===task)xpInFlightRef.current.delete(accountId); }
+    });
+    xpInFlightRef.current.set(accountId,task);
+    return task;
   }
 
-  // ✅ Chatbar-style profile modal open/close
-  // ✅ Chatbar-style profile modal open/close (NOW includes Wagered / Biggest Win / PnL)
-  async function openProfileModal(accountId: string) {
-    const acct = String(accountId || "");
-    if (!acct) return;
+  // Profile and XP complete independently. Only patch the matching wallet,
+  // never overwrite a newer winner's round, payout or odds.
+  function hydratePodiumIdentity(accountId: string) {
+    const apply = <T extends LastWinner | DegenOfDay,>(prev:T|null, patch:{username?:string;pfpUrl?:string;level?:number}):T|null =>
+      prev?.accountId === accountId ? {...prev,...patch} : prev;
+    void getProfile(accountId).then(p=>{
+      const patch = p ? {username:p.username,pfpUrl:p.pfp_url} : {};
+      setLastWinner(prev=>apply(prev,patch));
+      setDegenOfDay(prev=>apply(prev,patch));
+      setMiniWinner(prev=>apply(prev,patch));
+      setMegaWinner(prev=>apply(prev,patch));
+    });
+    void getLevelFromXp(accountId).then(level=>{
+      if(level===undefined)return;
+      setLastWinner(prev=>apply(prev,{level}));
+      setDegenOfDay(prev=>apply(prev,{level}));
+      setMiniWinner(prev=>apply(prev,{level}));
+      setMegaWinner(prev=>apply(prev,{level}));
+    });
+  }
 
+  useEffect(() => {
+    const wallets = [...new Set([lastWinner?.accountId,degenOfDay?.accountId,miniWinner?.accountId,megaWinner?.accountId].filter((x):x is string=>!!x))];
+    const retry = () => { if(document.hidden)return; for(const acct of wallets) if(!profileCacheRef.current.has(acct)||!xpLevelCacheRef.current.has(acct)) hydratePodiumIdentity(acct); };
+    retry();
+    const timer = window.setInterval(retry,4000);
+    return () => window.clearInterval(timer);
+  }, [connection,lastWinner?.accountId,degenOfDay?.accountId,miniWinner?.accountId,megaWinner?.accountId]);
+
+  function openProfileModal(accountId: string) {
+    const acct = String(accountId || "").trim();
+    if (!acct || isWaitingAccountId(acct)) return;
+    try { if (new PublicKey(acct).toBase58() !== acct) return; } catch { return; }
+    playJackpotClick();
     setProfileModalAccountId(acct);
-    setProfileModalOpen(true);
-    setProfileModalLoading(true);
-    setProfileModalProfile(null);
-    setProfileModalName("");
-    setProfileModalStats(null);
-
-    try {
-      if (!viewFunction) {
-        setProfileModalProfile(null);
-        setProfileModalName(acct);
-        setProfileModalLevel(1);
-        setProfileModalStats(null);
-        return;
-      }
-
-      // profile + xp first
-      const [profRes, xpRes] = await Promise.allSettled([
-        viewFunction({
-          contractId: PROFILE_CONTRACT,
-          method: "get_profile",
-          args: { account_id: acct },
-        }) as Promise<Profile | null>,
-        viewFunction({
-          contractId: XP_CONTRACT,
-          method: "get_player_xp",
-          args: { player: acct },
-        }) as Promise<PlayerXPView>,
-      ]);
-
-      const prof =
-        profRes.status === "fulfilled" ? (profRes.value as any) : null;
-      const xp = xpRes.status === "fulfilled" ? (xpRes.value as any) : null;
-
-      const lvlRaw = xp?.level ? Number(xp.level) : 1;
-      const lvl = Number.isFinite(lvlRaw) && lvlRaw > 0 ? lvlRaw : 1;
-
-      setProfileModalProfile(prof && prof.username ? prof : null);
-      setProfileModalName(prof?.username || acct);
-      setProfileModalLevel(lvl);
-
-      // ✅ stats (same as ChatSidebar): coinflip + jackpot
-      let coin: PlayerStatsView | null = null;
-      let jack: PlayerStatsView | null = null;
-
-      try {
-        coin = (await viewFunction({
-          contractId: COINFLIP_CONTRACT,
-          method: "get_player_stats",
-          args: { player: acct },
-        })) as PlayerStatsView;
-      } catch {
-        coin = null;
-      }
-
-      // jackpot stats: try account_id first, then player fallback
-      try {
-        jack = (await viewFunction({
-          contractId: CONTRACT,
-          method: "get_player_stats",
-          args: { account_id: acct },
-        })) as PlayerStatsView;
-      } catch {
-        try {
-          jack = (await viewFunction({
-            contractId: CONTRACT,
-            method: "get_player_stats",
-            args: { player: acct },
-          })) as PlayerStatsView;
-        } catch {
-          jack = null;
-        }
-      }
-
-      const totalWagerYocto = sumYoctoStr(
-        coin?.total_wagered_yocto ?? "0",
-        jack?.total_wagered_yocto ?? "0"
-      );
-
-      const pnlYocto = sumYoctoStr(
-        coin?.pnl_yocto ?? "0",
-        jack?.pnl_yocto ?? "0"
-      );
-
-      const highestPayoutYocto = maxYoctoStr(
-        coin?.highest_payout_yocto ?? "0",
-        jack?.highest_payout_yocto ?? "0"
-      );
-
-      setProfileModalStats({
-        totalWager: yoctoToNearNumber4(totalWagerYocto),
-        highestWin: yoctoToNearNumber4(highestPayoutYocto),
-        pnl: yoctoToNearNumber4(pnlYocto),
-      });
-    } catch {
-      setProfileModalProfile(null);
-      setProfileModalName(acct);
-      setProfileModalLevel(1);
-      setProfileModalStats(null);
-    } finally {
-      setProfileModalLoading(false);
-    }
   }
-
 
   function closeProfileModal() {
-    setProfileModalOpen(false);
+    playJackpotClick();
+    setProfileModalAccountId("");
   }
 
   async function fetchEntriesForRound(roundId: string, expectedCount?: number) {
-    if (!viewFunction) return [];
-    if (!roundId || roundId === "0") return [];
-
     const cached = entriesCacheRef.current.get(roundId);
-    if (cached && cached.length > 0) {
-      if (expectedCount === undefined || cached.length === expectedCount)
-        return cached;
-    }
-
-    try {
-      const entries = (await viewFunction({
-        contractId: CONTRACT,
-        method: "list_entries",
-        args: {
-          round_id: roundId,
-          from_index: "0",
-          limit: String(MAX_ENTRIES_FETCH),
-        },
-      })) as Entry[];
-
-      const arr = Array.isArray(entries) ? entries : [];
-      entriesCacheRef.current.set(roundId, arr);
-      return arr;
-    } catch {
-      return cached || [];
-    }
+    if(cached && cached.length===expectedCount && !cached.some(e=>e.aggregate))return cached;
+    const entries = await gameView({programId:JACKPOT_PROGRAM_ID,method:"list_entries",args:{round_id:roundId,from_index:"0",limit:String(MAX_ENTRIES_FETCH)}}) as Entry[];
+    if(Array.isArray(entries) && entries.length===expectedCount && !entries.some(e=>e.aggregate))entriesCacheRef.current.set(roundId,entries);
+    return Array.isArray(entries)?entries:[];
   }
+
 
 async function hydrateProfiles(
   items: WheelEntryUI[],
@@ -1973,7 +1991,7 @@ async function hydrateProfiles(
       return {
         ...it,
         pfpUrl: DRIPZ_SRC,
-        amountYocto: "0",
+        amountLamports: "0",
         username: WAITING_LABEL,
         level: undefined,
       };
@@ -2002,8 +2020,8 @@ async function hydrateProfiles(
   if (roundIdForCache) entriesUiCacheRef.current.set(roundIdForCache, base);
 
   const uniq = Array.from(new Set(base.map((x) => x.accountId)))
-    .filter((x) => !!x && !x.startsWith("waiting_"))
-    .slice(0, 160);
+    .filter((x) => !!x && !x.startsWith("waiting_") && (profileCacheRef.current.get(x)===undefined || xpLevelCacheRef.current.get(x)===undefined))
+    .slice(0, 4);
 
   // ✅ Fetch BOTH profile + level for unknown accounts
   await Promise.all(
@@ -2011,8 +2029,7 @@ async function hydrateProfiles(
       const hasProfile = profileCacheRef.current.get(acct) !== undefined;
       const hasLevel = xpLevelCacheRef.current.get(acct) !== undefined;
 
-      if (!hasProfile) await getProfile(acct);
-      if (!hasLevel) await getLevelFromXp(acct);
+      await Promise.all([!hasProfile ? getProfile(acct) : undefined, !hasLevel ? getLevelFromXp(acct) : undefined]);
     })
   );
 
@@ -2021,7 +2038,7 @@ async function hydrateProfiles(
       return {
         ...it,
         pfpUrl: DRIPZ_SRC,
-        amountYocto: "0",
+        amountLamports: "0",
         username: WAITING_LABEL,
         level: undefined,
       };
@@ -2051,7 +2068,7 @@ async function hydrateProfiles(
   function wrapWidthPx() {
     const w = wheelWrapRef.current?.getBoundingClientRect()?.width || 520;
     // Do not cap desktop width here. The reel must center against the real rendered wheel width.
-    return Math.max(280, w);
+    return Math.max(1, w);
   }
 
   function getWheelMetrics() {
@@ -2059,7 +2076,7 @@ async function hydrateProfiles(
     const reelEl = wrap?.querySelector(".jpWheelReel") as HTMLElement | null;
     const itemEl = wrap?.querySelector(".jpWheelItem") as HTMLElement | null;
 
-    const itemW = itemEl?.getBoundingClientRect?.().width || WHEEL_ITEM_W;
+    const itemW = itemEl?.offsetWidth || WHEEL_ITEM_W;
 
     let gap = WHEEL_GAP;
     let padLeft = WHEEL_PAD_LEFT;
@@ -2090,15 +2107,19 @@ async function hydrateProfiles(
     // Prefer real DOM offsets. This avoids drift when CSS changes tile size,
     // mobile overrides apply, or flex gap/left positioning differs from constants.
     if (wrap && reelEl && tileEl) {
-      const reelLeft = reelEl.offsetLeft || 0;
-      const tileLeft = tileEl.offsetLeft || 0;
-      const tileW = tileEl.offsetWidth || tileEl.getBoundingClientRect?.().width || WHEEL_ITEM_W;
+      const tileW = tileEl.offsetWidth || WHEEL_ITEM_W;
+      const marker=wrap.querySelector(".jpWheelMarkerArrow");
+      const markerRect=marker?.getBoundingClientRect();
+      const wrapRect=wrap.getBoundingClientRect();
+      const markerX=markerRect?markerRect.left+markerRect.width/2:wrapRect.left+wrapRect.width/2;
+      let currentX=0;
+      try{const t=getComputedStyle(reelEl).transform;if(t!=="none")currentX=new DOMMatrixReadOnly(t).m41;}catch{}
+      const tileRect=tileEl.getBoundingClientRect();
       const clampedOffset = Math.max(
         -Math.max(0, tileW / 2 - 10),
         Math.min(Math.max(0, tileW / 2 - 10), offsetInsideTile)
       );
-      const tilePoint = reelLeft + tileLeft + tileW / 2 + clampedOffset;
-      return Math.round(wrapW / 2 - tilePoint);
+      return currentX+markerX-(tileRect.left+tileRect.width/2+clampedOffset);
     }
 
     const m = getWheelMetrics();
@@ -2125,318 +2146,215 @@ async function hydrateProfiles(
     return translateToTilePoint(index, wrapW, offsetInsideTile);
   }
 
-  function buildWheelBaseFromEntries(entries: Entry[]): WheelEntryUI[] {
-    const base = entries.slice(0, MAX_WHEEL_BASE).map((e) => ({
-      key: `${e.round_id}_${e.index}`,
-      accountId: e.player,
-      amountYocto: e.amount_yocto || "0",
-    }));
-    return clampWheelBase(base);
+  function ticketUi(entries: Entry[], pot: string): WheelEntryUI[] {
+    return entries.map(e=>({key:`${e.round_id}_${e.aggregate?"wallet":"ticket"}_${e.index}`,accountId:e.player,amountLamports:e.amount_lamports||"0",ticketNo:e.aggregate?undefined:String(Number(e.index)+1),aggregate:!!e.aggregate,chancePct:pctFromLamports(e.amount_lamports,pot),username:profileCacheRef.current.get(e.player)?.username,pfpUrl:profileCacheRef.current.get(e.player)?.pfp_url,level:xpLevelCacheRef.current.get(e.player)}));
   }
 
-  // ✅ Final-spin cleanup: keep live/open rounds ticket-based, but when the
-  // paid round spins, merge repeated entries from the same wallet into one
-  // bigger visual slot. This keeps odds/payouts unchanged while avoiding
-  // a spammy final reel like 0.01 + 0.01 + 0.01 + ...
-  function combineWheelEntriesByUser(items: WheelEntryUI[]): WheelEntryUI[] {
-    const byAccount = new Map<string, WheelEntryUI>();
-    const waiting: WheelEntryUI[] = [];
-
-    for (const item of items || []) {
-      const accountId = String(item?.accountId || "").trim();
-      if (!accountId) continue;
-
-      if (isWaitingAccountId(accountId)) {
-        waiting.push(item);
-        continue;
-      }
-
-      const existing = byAccount.get(accountId);
-      if (!existing) {
-        byAccount.set(accountId, {
-          ...item,
-          key: `combined_${accountId}`,
-          amountYocto: String(item.amountYocto || "0"),
-        });
-        continue;
-      }
-
-      byAccount.set(accountId, {
-        ...existing,
-        amountYocto: sumYoctoStr(existing.amountYocto || "0", item.amountYocto || "0"),
-        isOptimistic: !!existing.isOptimistic || !!item.isOptimistic,
-        isSyntheticWinner: !!existing.isSyntheticWinner || !!item.isSyntheticWinner,
-        username: existing.username || item.username,
-        pfpUrl: existing.pfpUrl || item.pfpUrl,
-        level: existing.level ?? item.level,
-      });
-    }
-
-    const combined = Array.from(byAccount.values());
-    return clampWheelBase(combined.length ? combined : waiting);
-  }
-
-  function countRealTickets(list: WheelEntryUI[]) {
-    return (list || []).filter(
-      (x) => x && !x.accountId.startsWith("waiting_") && !x.isOptimistic
-    ).length;
-  }
+  // The program stores wallet totals; individual bets are recovered from confirmed logs.
+  // Retain previously recovered tickets while newer transaction history is catching up.
+  const waitingTicketHistoryRef = useRef<{rid:string; rows:Entry[]}>({rid:"",rows:[]});
 
   async function showWheelForActiveRound() {
-    if (!round) return;
-    const rid = round.id;
-
-    if (wheelMode === "SPIN") return;
-    if (wheelMode === "RESULT" && wheelRoundId && wheelRoundId !== rid) return;
-
-    setWheelRoundId(rid);
-
-    const expected = Number(round.entries_count || "0");
-
-    const cachedUi = entriesUiCacheRef.current.get(rid);
-    if (cachedUi && cachedUi.length > 0) {
-      const realCount = countRealTickets(cachedUi);
-      if (realCount === expected) {
-        const clamped = clampWheelBase(cachedUi);
-        setWheelList(clamped);
-
-        const mixed = buildMixedSpinList(
-          clamped.filter((x) => !x.accountId.startsWith("waiting_")),
-          rid,
-          idleTick
-        );
-        setWheelSlowList(mixed);
-      } else {
-        entriesUiCacheRef.current.delete(rid);
-      }
-    }
-
-    const cachedFull = entriesFullUiCacheRef.current.get(rid);
-    if (cachedFull) {
-      const realFull = countRealTickets(cachedFull);
-      if (realFull === expected) {
-        setEntriesBoxUi(cachedFull);
-      } else {
-        entriesFullUiCacheRef.current.delete(rid);
-      }
-    }
-
-    const cachedUi2 = entriesUiCacheRef.current.get(rid);
-    if (
-      cachedUi2 &&
-      cachedUi2.length > 0 &&
-      countRealTickets(cachedUi2) === expected
-    )
-      return;
-
-    const entries = await fetchEntriesForRound(rid, expected);
-
-    let base = buildWheelBaseFromEntries(entries);
-    base = await hydrateProfiles(base, rid);
-    base = clampWheelBase(base);
-
-    setWheelList(base);
-
-    const mixed = buildMixedSpinList(
-      base.filter((x) => !x.accountId.startsWith("waiting_")),
-      rid,
-      idleTick
-    );
-    setWheelSlowList(mixed);
-
+    const r=roundRef.current;if(!stillCurrent()||!r || resultPresentationPending())return;
+    const rid=r.id,expected=Number(r.entries_count),pot=r.total_pot_lamports;
+    const job=`${rid}:${expected}:${pot}`;
+    if(entryPublishBusy.current===job)return;
+    entryPublishBusy.current=job;
     try {
-      let fullUi: WheelEntryUI[] = (entries || []).map((e) => ({
-        key: `${e.round_id}_${e.index}`,
-        accountId: e.player,
-        amountYocto: e.amount_yocto || "0",
-      }));
-      fullUi = await hydrateProfiles(fullUi);
-      entriesFullUiCacheRef.current.set(rid, fullUi);
-      setEntriesBoxUi(fullUi);
-    } catch {}
+    const stillCurrent=()=>mounted.current&&liveContext.current.connection===connection&&roundRef.current?.id===rid && roundRef.current?.entries_count===r.entries_count && roundRef.current?.total_pot_lamports===pot;
+    const canUpdateWheel=()=>stillCurrent() && wheelModeRef.current!=="SPIN" && wheelModeRef.current!=="RESULT" && !pendingPaidUiAfterSpinRef.current && !(previousWanted.current!=="0" && previousWanted.current!==rid && BigInt(previousWanted.current)>visibleThrough.current && wheelModeRef.current==="SLOW" && presentationRef.current.roundId && presentationRef.current.roundId!==rid);
+    const publish=(entries:Entry[])=>{
+      if(!stillCurrent() || resultPresentationPending())return;
+      const ui=ticketUi(entries,pot);setTicketRoundId(rid);setEntryTicketCount(r.entries_count);setEntriesBoxUi(ui);
+      if(canUpdateWheel()) {
+        setWheelRoundId(rid);
+        const stable=(old:WheelEntryUI[],next:WheelEntryUI[])=>old.length===next.length&&old.every((x,i)=>x.key===next[i].key&&x.amountLamports===next[i].amountLamports&&x.username===next[i].username&&x.pfpUrl===next[i].pfpUrl&&x.level===next[i].level&&x.visualTotal===next[i].visualTotal&&x.aggregate===next[i].aggregate)?old:next;
+        const walletTotals = new Map<string,bigint>();
+        for (const e of r.wallet_totals ?? []) walletTotals.set(e.player,(walletTotals.get(e.player)??0n)+biLamports(e.amount_lamports));
+        const validTickets = (rows:Entry[]) => {
+          const sums = new Map<string,bigint>();
+          if (rows.length > expected || new Set(rows.map(e=>e.index)).size !== rows.length) return false;
+          for (const e of rows) {
+            if (e.round_id!==rid || e.aggregate || !/^\d+$/.test(e.index) || Number(e.index)>=expected || !/^\d+$/.test(e.amount_lamports) || biLamports(e.amount_lamports)<=0n) return false;
+            sums.set(e.player,(sums.get(e.player)??0n)+biLamports(e.amount_lamports));
+          }
+          return [...sums].every(([wallet,total])=>total<=(walletTotals.get(wallet)??0n));
+        };
+        const complete = entries.length===expected && validTickets(entries) && entries.reduce((sum,e)=>sum+biLamports(e.amount_lamports),0n)===biLamports(pot);
+        if (waitingTicketHistoryRef.current.rid!==rid) waitingTicketHistoryRef.current={rid,rows:[]};
+        const retained = waitingTicketHistoryRef.current.rows;
+        const merged = new Map<string,Entry>();
+        for (const e of [...retained,...entries.filter(e=>!e.aggregate)]) merged.set(e.index,e);
+        const recovered = [...merged.values()].sort((a,b)=>Number(a.index)-Number(b.index));
+        const known = complete ? entries.slice() : validTickets(recovered) ? recovered : validTickets(retained) ? retained : [];
+        waitingTicketHistoryRef.current={rid,rows:known};
+        // Use program-owned wallet totals directly, independently of whether
+        // individual log recovery has finished. Avoid duplicating single bets.
+        const confirmedTotals=r.wallet_totals??[];
+        const totalsValid=confirmedTotals.length>0 && new Set(confirmedTotals.map(e=>e.player)).size===confirmedTotals.length && confirmedTotals.every(e=>e.round_id===rid && /^\d+$/.test(e.amount_lamports) && biLamports(e.amount_lamports)>0n) && confirmedTotals.reduce((sum,e)=>sum+biLamports(e.amount_lamports),0n)===biLamports(pot);
+        const individual=ticketUi(known,pot);
+        const summary=totalsValid ? ticketUi(confirmedTotals,pot).filter(item=>{
+          const bets=individual.filter(e=>e.accountId===item.accountId);
+          return bets.length!==1 || bets[0].amountLamports!==item.amountLamports;
+        }).map(item=>({...item,key:`${rid}_visual_total_${item.accountId}`,ticketNo:undefined,visualTotal:true})) : [];
+        const visualUi=totalsValid ? [...individual,...summary] : complete ? withVisualWalletTotals(ui,rid,pot,expected) : individual;
+        setWheelList(old=>stable(old,visualUi.length ? visualUi : clampWheelBase([])));
+        // Retain slots and marquee length; prioritize replacing an on-screen empty slot.
+        const sameRound=idleRoundRef.current===rid;idleRoundRef.current=rid;
+        let x=0;const el=wheelWrapRef.current?.querySelector(".jpWheelReel");
+        if(el)try{const t=getComputedStyle(el).transform;if(t!=="none")x=new DOMMatrixReadOnly(t).m41;}catch{}
+        const metrics=getWheelMetrics(), step=metrics.step;
+        // Prefer fully visible slots, not the partially clipped leading/trailing cards.
+        const left=metrics.padLeft+x;
+        const first=Math.ceil(-left/step), last=Math.floor((wrapWidthPx()-left-metrics.itemW)/step);
+        const visible=last>=first?first:Math.round((wrapWidthPx()/2-left-metrics.itemW/2)/step);
+        const count=Math.max(1,last-first+1);
+        const previous=idleConfirmedRef.current;
+        const totals=new Map<string,string>();
+        for(const item of ui)totals.set(item.accountId,((BigInt(totals.get(item.accountId)??"0"))+BigInt(item.amountLamports)).toString());
+        const arrivals:WheelEntryUI[]=[];
+        if(previous.rid!==rid||expected>previous.count){
+          for(const [account,total] of totals){
+            const oldTotal=previous.rid===rid?BigInt(previous.totals.get(account)??"0"):0n;
+            if(BigInt(total)<=oldTotal)continue;
+            const candidates=ui.filter(item=>item.accountId===account);
+            const fresh=candidates.filter(item=>previous.rid!==rid||!previous.keys.has(item.key));
+            arrivals.push(...(fresh.length?fresh:[candidates[candidates.length-1]]));
+          }
+        }
+        // Show the connected player's newly confirmed ticket first if several arrive together.
+        arrivals.sort((a,b)=>Number(b.accountId===walletNow.current)-Number(a.accountId===walletNow.current));
+        idleConfirmedRef.current={rid,count:expected,totals,keys:new Set(ui.map(item=>item.key))};
+        setWheelSlowList(old=>{
+          // A profile/ticket refresh must not immediately reshuffle an already visible entry.
+          const byKey=new Map(visualUi.map(item=>[item.key,item]));
+          const represented=new Set(old.filter(item=>!isWaitingAccountId(item.accountId)).map(item=>item.key.split("__idle_")[0]));
+          const sameSources=represented.size===byKey.size && [...byKey.keys()].every(key=>represented.has(key));
+          if(sameRound&&!arrivals.length&&old.length===idleStripSize(visualUi.length)&&sameSources){
+            return stable(old,old.map(item=>{const base=byKey.get(item.key.split("__idle_")[0]);return base?{...base,key:item.key}:item;}));
+          }
+          const visualArrivals=arrivals.filter(item=>byKey.has(item.key));
+          return stable(old,buildMixedSpinList(visualUi,rid,sameRound?old:[],visible,count,visualArrivals));
+        });
+      }
+      void hydrateProfiles(ui).then(hydrated=>{
+        if(!stillCurrent())return;
+        setEntriesBoxUi(prev=>prev.map(item=>{const h=hydrated.find(x=>x.key===item.key);return h?{...item,username:h.username,pfpUrl:h.pfpUrl,level:h.level}:item;}));
+        const profiles=new Map(hydrated.map(h=>[h.accountId,h]));
+        const update=(prev:WheelEntryUI[])=>{let changed=false;const next=prev.map(item=>{const h=profiles.get(item.accountId);if(!h||(item.username===h.username&&item.pfpUrl===h.pfpUrl&&item.level===h.level))return item;changed=true;return {...item,username:h.username,pfpUrl:h.pfpUrl,level:h.level};});return changed?next:prev;};
+        if(canUpdateWheel()){setWheelList(update);setWheelSlowList(update);}
+      });
+    };
+    const cached=entriesCacheRef.current.get(rid);
+    if(cached?.length===expected){publish(cached);return;}
+    if(!expected || (r.wallet_totals?.length===expected && !r.wallet_totals.some(e=>e.aggregate))){publish(r.wallet_totals??[]);return;}
+    // Try the in-memory confirmed events immediately. Expensive RPC history recovery
+    // runs sparingly, only outside wallet submission and the closing window.
+    publish(r.wallet_totals??[]);
+    const memory=await gameView({programId:JACKPOT_PROGRAM_ID,method:"list_entries_cached",args:{round_id:rid,round_address:r.round_address}}).catch(()=>[]) as Entry[];
+    if(memory.length===expected&&!memory.some(e=>e.aggregate)){entriesCacheRef.current.set(rid,memory);publish(memory);return;}
+    if(entryStartedAt.current || (ticketRecoveryAt.current.roundId===rid && Date.now()-ticketRecoveryAt.current.at<5000))return;
+    ticketRecoveryAt.current={roundId:rid,at:Date.now()};
+    try{const entries=await fetchEntriesForRound(rid,expected);if(entries.length===expected&&!entries.some(e=>e.aggregate))publish(entries);}catch{/* retry next pass */}
+    } finally {if(entryPublishBusy.current===job)entryPublishBusy.current=null;}
   }
+
 
   async function startWinnerSpin(roundPaid: Round) {
-    if (!roundPaid?.id || !roundPaid.winner) return;
-
-    stopSlowSpin();
-    clearWheelResultTimer();
-
-    const spinRoundId = roundPaid.id;
-    const winner = roundPaid.winner;
-
-    // Keep the current settling/slow reel visible while we build the final reel.
-    // Switching to SPIN before the reel is mounted causes the wheel to disappear
-    // and then come back, which feels like a startup glitch.
-    compactedResultRoundRef.current = "";
-    wheelLandingPhaseRef.current = "idle";
-    wheelFinalTranslateRef.current = 0;
-    setWheelRoundId(spinRoundId);
-    setWheelTitleRight("");
-    setWheelHighlightAccount("");
-
-    const expected = Number(roundPaid.entries_count || "0");
-    entriesCacheRef.current.delete(spinRoundId);
-    const entries = await fetchEntriesForRound(spinRoundId, expected);
-
-        // ✅ compute multiplier target (total payout / winner total wager)
-    // ✅ winner total wager (RELIABLE): ask contract directly
-// ✅ winner total WAGER (authoritative): sum their ticket amounts from entries
-// ✅ pick the SAME ticket the wheel will land on: first winner entry
-let winnerTicketYocto = 0n;
-for (const e of entries || []) {
-  if (String(e?.player || "") === String(winner)) {
-    try {
-      const amt = BigInt(e.amount_yocto || "0");
-      if (amt > 0n) {
-        winnerTicketYocto = amt;
-        break;
-      }
-    } catch {}
-  }
-}
-
-// still keep total spend if you want (optional)
-let winnerWagerYocto = 0n;
-for (const e of entries || []) {
-  if (String(e?.player || "") === String(winner)) {
-    try {
-      winnerWagerYocto += BigInt(e.amount_yocto || "0");
-    } catch {}
-  }
-}
-
-
-
-
-    // default payout = prize
-    // default payout = prize (+ bonuses)
-let totalPayoutYocto = BigInt(roundPaid.prize_yocto || "0");
-
-if (viewFunction) {
-  try {
-    const v: any = await viewFunction({
-      contractId: CONTRACT,
-      method: "get_round_verify",
-      args: { round_id: spinRoundId },
+    if(!stillCurrent()||!roundPaid.winner || !resolved(roundPaid))return;
+    const spinRoundId=roundPaid.id,winner=roundPaid.winner;
+    const totals=roundPaid.wallet_totals??[], cached=entriesCacheRef.current.get(spinRoundId);
+    const tickets=cached?.length===Number(roundPaid.entries_count)&&!cached.some(e=>e.aggregate)?cached:totals;
+    const winnerEntry=winningTicket(roundPaid,tickets);
+    const base=ticketUi(tickets,roundPaid.total_pot_lamports);
+    const target=base.find(x=>winnerEntry&&x.key===`${winnerEntry.round_id}_${winnerEntry.aggregate?"wallet":"ticket"}_${winnerEntry.index}`);
+    if(!target){pendingPaidUiAfterSpinRef.current=null;applyPaidRoundUiAfterSpin(roundPaid);void showWheelForActiveRound();return;}
+    // Pin the settled round entries (full cached tickets when available).
+    setTicketRoundId(spinRoundId);setEntryTicketCount(roundPaid.entries_count);setEntriesBoxUi(base);
+    void hydrateProfiles(base).then(hydrated=>{if(!stillCurrent())return;setEntriesBoxUi(old=>old.map(item=>{const h=hydrated.find(x=>x.key===item.key);return h?{...item,username:h.username,pfpUrl:h.pfpUrl,level:h.level}:item;}));}).catch(()=>{});
+    // Read the current marquee position before replacing the strip. Keep visible
+    // tiles in order, including the partial first tile, rather than jumping to zero.
+    const el=wheelWrapRef.current?.querySelector(".jpWheelReel") as HTMLElement|null;
+    let currentX=0;
+    if(el){try{const transform=getComputedStyle(el).transform;if(transform!=="none")currentX=new DOMMatrixReadOnly(transform).m41;}catch{}}
+    const displayed=presentationRef.current;
+    const oldBase=displayed.roundId===spinRoundId?(wheelModeRef.current==="SLOW"?displayed.slow:displayed.list):[];
+    const step=getWheelMetrics().step;
+    const carry=carryReelOffset(currentX,step);
+    const viewportTiles=Math.max(3,Math.ceil(wrapWidthPx()/step)+2);
+    const prefix=oldBase.length?Array.from({length:viewportTiles},(_,i)=>oldBase[(carry.index+i)%oldBase.length]):base.slice(0,viewportTiles);
+    const wager = settledWinnerStake(roundPaid, cached);
+    const visualBase=withVisualWalletTotals(base,spinRoundId,roundPaid.total_pot_lamports,Number(roundPaid.entries_count));
+    const landingTile: WheelEntryUI = wager !== null && (wager !== biLamports(target.amountLamports) || target.aggregate)
+      ? {...target, amountLamports:wager.toString(), chancePct:pctFromLamports(wager.toString(),roundPaid.total_pot_lamports), visualTotal:true}
+      : target;
+    const built=buildVisualReel(base,target,prefix,viewportTiles);
+    const originalStopIndex=built.stop;
+    const stopIndex=originalStopIndex+WHEEL_PULLBACK_TILES;
+    // Keep the carried visible prefix and exact authenticated landing ticket fixed.
+    // Only reorder the decorative slots around them; length and stop index stay unchanged.
+    const protectedCount=Math.min(prefix.length,originalStopIndex);
+    const fixedPrefix=built.items.slice(0,protectedCount);
+    const middle=balancedSpinSlots(visualBase,originalStopIndex-protectedCount,`${spinRoundId}:spin`,fixedPrefix[fixedPrefix.length-1]?.accountId,built.items[originalStopIndex].accountId);
+    const tail=balancedSpinSlots(visualBase,built.items.length-originalStopIndex-1,`${spinRoundId}:tail`,built.items[originalStopIndex].accountId);
+    // Prepend the three previous tiles so reversing never exposes a blank strip.
+    const pullbackSource=oldBase.length?oldBase:base;
+    const pullbackPrefix=Array.from({length:WHEEL_PULLBACK_TILES},(_,i)=>{
+      const index=(oldBase.length?carry.index:0)-WHEEL_PULLBACK_TILES+i;
+      return pullbackSource[((index%pullbackSource.length)+pullbackSource.length)%pullbackSource.length];
     });
-
-    const jp1 = BigInt(v?.cum_jp1_payout_yocto || "0");
-    const jp2 = BigInt(v?.cum_jp2_payout_yocto || "0");
-    const bonus = jp1 + jp2;
-    if (bonus > 0n) totalPayoutYocto += bonus;
-  } catch {}
-}
-
-// ✅ denominator matches the final visual slot. Since the final spin combines
-// all of a user's entries into one tile, the multiplier should use the
-// winner's total wagered amount, not just their first 0.01 ticket.
-const denomYocto = winnerWagerYocto > 0n ? winnerWagerYocto : winnerTicketYocto;
-
-// x100 multiplier
-const CAP_X100 = 999999n; // 9999.99x
-let mulX100 = 100n;
-
-if (denomYocto > 0n) {
-  mulX100 = (totalPayoutYocto * 100n) / denomYocto;
-  if (mulX100 < 100n) mulX100 = 100n;
-  if (mulX100 > CAP_X100) mulX100 = CAP_X100;
-}
-
-const targetX = Number(mulX100) / 100;
-
-pendingWinnerFxRef.current = {
-  roundId: spinRoundId,
-  accountId: winner,
-  targetX,
-};
-
-
-
-    // ✅ Do NOT update Degen/Last Winner here. The reel has not landed yet.
-    // Those cards are updated inside onWheelTransitionEnd() after the spinner is over.
-
-    let base = combineWheelEntriesByUser(buildWheelBaseFromEntries(entries));
-
-    if (!base.some((x) => x.accountId === winner)) {
-      base.push({
-        key: `winner_${spinRoundId}`,
-        accountId: winner,
-        amountYocto: String(roundPaid.prize_yocto || "0"),
-        isSyntheticWinner: true,
-      });
-    }
-
-    base = await hydrateProfiles(base, spinRoundId);
-    base = clampWheelBase(base);
-
-    const targetIdxInBase = Math.max(
-      0,
-      base.findIndex((x) => x.accountId === winner)
-    );
-
-    const baseLen = Math.max(1, base.length);
-    const repeats = Math.max(10, Math.min(18, Math.floor(900 / baseLen)));
-
-    const reel: WheelEntryUI[] = [];
-    for (let rep = 0; rep < repeats; rep++) {
-      for (let j = 0; j < base.length; j++) {
-        const it = base[j];
-        reel.push({
-          ...it,
-          key: `${it.key}__reel_${rep}_${j}`,
-        });
-      }
-    }
-
-    const stopIndex = baseLen * (repeats - 1) + targetIdxInBase;
-
-        setWheelStopIndex(stopIndex);
-
-
-    const wrapWNow = wrapWidthPx();
-const tailMetrics = getWheelMetrics();
-const tailCount = Math.ceil(wrapWNow / Math.max(1, tailMetrics.step)) + 10;
-
-for (let k = 0; k < tailCount; k++) {
-  const it = base[k % base.length];
-  reel.push({
-    ...it,
-    key: `${it.key}__tail_${k}`,
-  });
-}
-
-    setWheelList(base);
-
-    // Mount the final reel while the settling overlay is still visible. It starts
-    // frozen at 0 with no transition, so the browser can layout/paint it before
-    // the actual spin begins.
-    setWheelReel(reel);
-    setWheelTransition("none");
-    setWheelTranslate(0);
-
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        // Measure AFTER React has rendered the reel. Mobile overrides change tile width,
-        // so using constants here can land between tiles.
-        const wrapW = wrapWidthPx();
-        const edgeTranslate = translateToRandomSpotInsideTile(stopIndex, wrapW);
-        const centerTranslate = translateToCenter(stopIndex, wrapW);
-
-        // First stop is a random point INSIDE the winning tile for the edge feel.
-        // The snap-back target is always the exact center of the same winner tile.
-        wheelFinalTranslateRef.current = centerTranslate;
-        wheelLandingPhaseRef.current = "overshoot";
-
-        // Now reveal the prepared reel as SPIN. Start the transform one frame later
-        // so the transition is applied cleanly instead of jumping/re-rendering.
-        setWheelHighlightAccount(winner);
-        setWheelMode("SPIN");
-
-        requestAnimationFrame(() => {
-          setWheelTransition("transform 9.2s cubic-bezier(0.08, 0.78, 0.10, 1)");
-          setWheelTranslate(edgeTranslate);
-        });
+    const reel=[...pullbackPrefix,...fixedPrefix,...middle,landingTile,...tail].map((it,i)=>({...it,key:`${it.key}__visual_${i}`}));
+    const generation=++spinGeneration.current;
+    activeSpinRoundRef.current=spinRoundId;
+    stopSlowSpin();clearWheelResultTimer();
+    cancelWinnerFx();
+    compactedResultRoundRef.current=spinRoundId;
+    wheelLandingPhaseRef.current="idle";
+    wheelModeRef.current="SPIN";setWheelMode("SPIN");setSpinningRound(roundPaid);setWheelRoundId(spinRoundId);setWheelTitleRight("Waiting...");setLaunchStage("pullback");setWheelHighlightAccount("");
+    const prize = biLamports(roundPaid.prize_lamports);
+    // Round the actual gross payout / total stake ratio to two decimals.
+    pendingWinnerFxRef.current={roundId:spinRoundId,accountId:winner,
+      winnerStakeLamports:wager?.toString() ?? null,
+      targetX:wager !== null && prize > 0n ? Number((prize*100n+wager/2n)/wager)/100 : 1};
+    setWheelStopIndex(stopIndex);wheelStopIndexRef.current=stopIndex;
+    setWheelReel(reel);wheelReelRef.current=reel;
+    const initialTranslate=(oldBase.length?carry.offset:0)-WHEEL_PULLBACK_TILES*step;
+    setWheelTransition("none");setWheelTranslate(initialTranslate);
+    const current=()=>stillCurrent()&&spinGeneration.current===generation&&wheelModeRef.current==="SPIN";
+    const profile=landingProfile(spinRoundId);
+    if(JP_DEBUG)console.info("[DRIPZ jackpot] settled result observed",{round:spinRoundId,settledAt:roundPaid.settled_at_ms,requestSlot:roundPaid.request_slot,observedAt:new Date().toISOString(),observedLagMs:Date.now()-Number(roundPaid.settled_at_ms||0)});
+    const advance=()=>{if(current())finishSpinRef.current(true);};
+    if(spinWatchdog.current)clearTimeout(spinWatchdog.current);
+    // A backgrounded tab can suppress requestAnimationFrame; recover to center.
+    spinWatchdog.current=setTimeout(()=>{if(!current())return;wheelLandingPhaseRef.current="snap";advance();},profile.duration+SNAP_MS+WHEEL_PULLBACK_MS+WHEEL_WAIT_POP_MS+1600);
+    spinFrameRef.current=requestAnimationFrame(()=>{
+      spinFrameRef.current=requestAnimationFrame(()=>{
+        spinFrameRef.current=null;if(!current())return;
+        const strip=wheelWrapRef.current?.querySelector(".jpWheelReel") as HTMLElement|null;
+        if(strip)void strip.offsetWidth; // commit the carried position before transitioning
+        wheelFinalTranslateRef.current=translateToCenter(stopIndex,wrapWidthPx());
+        if(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches){wheelLandingPhaseRef.current="snap";advance();return;}
+        // Hold the waiting pill, reverse exactly three measured tile steps,
+        // pop the pill, then launch the original authenticated landing animation.
+        setWheelTransition(`transform ${WHEEL_PULLBACK_MS}ms cubic-bezier(.25,.20,.75,.80)`);
+        setWheelTranslate(initialTranslate+WHEEL_PULLBACK_TILES*step);
+        if(spinWatchdog.current)clearTimeout(spinWatchdog.current);
+        spinWatchdog.current=setTimeout(()=>{
+          if(!current())return;
+          setLaunchStage("pop");
+          playSound("jpStarting");
+          spinWatchdog.current=setTimeout(()=>{
+            if(!current())return;
+            setLaunchStage("idle");setWheelTitleRight("Spinning");
+            const offset=getWheelMetrics().itemW*profile.edgeFraction;
+            const edge=translateToTilePoint(stopIndex,wrapWidthPx(),offset);
+            wheelLandingPhaseRef.current="overshoot";
+            spinPhaseUntil.current=performance.now()+profile.duration;
+            setWheelTransition(`transform ${profile.duration}ms ${profile.easing}`);
+            setWheelTranslate(edge);
+            spinWatchdog.current=setTimeout(advance,profile.duration+350);
+          },WHEEL_WAIT_POP_MS);
+        },WHEEL_PULLBACK_MS);
       });
     });
   }
@@ -2488,7 +2406,9 @@ for (let k = 0; k < tailCount; k++) {
     wheelFinalTranslateRef.current = immediateTranslate;
     setWheelTranslate(immediateTranslate);
 
-    requestAnimationFrame(() => {
+    if(compactFrameRef.current!==null)cancelAnimationFrame(compactFrameRef.current);
+    compactFrameRef.current=requestAnimationFrame(() => {
+      compactFrameRef.current=null;if(!mounted.current)return;
       const exactWrapW = wrapWidthPx();
       const exactTranslate = translateToCenter(newStop, exactWrapW);
       wheelFinalTranslateRef.current = exactTranslate;
@@ -2497,7 +2417,7 @@ for (let k = 0; k < tailCount; k++) {
     });
   }
 
-  function onWheelTransitionEnd() {
+  function onWheelTransitionEnd(force=false) {
   if (wheelMode === "SLOW" && slowStepPendingRef.current) {
     slowStepPendingRef.current = false;
 
@@ -2512,29 +2432,40 @@ for (let k = 0; k < tailCount; k++) {
     return;
   }
 
-  if (wheelMode !== "SPIN") return;
+  if (wheelModeRef.current !== "SPIN") return;
+  if(!force&&performance.now()<spinPhaseUntil.current-90)return;
 
   // First transition ends on the intentional overshoot. Do NOT settle the round yet.
   // Snap back to the exact centered winner tile, then let the second transition finish.
   if (wheelLandingPhaseRef.current === "overshoot") {
     wheelLandingPhaseRef.current = "snap";
-    setWheelTransition("transform 560ms cubic-bezier(0.18, 1.28, 0.28, 1)");
+    wheelFinalTranslateRef.current=translateToCenter(wheelStopIndexRef.current,wrapWidthPx());
+    spinPhaseUntil.current=performance.now()+SNAP_MS;
+    setWheelTransition(`transform ${SNAP_MS}ms cubic-bezier(.20,.75,.25,1)`);
     setWheelTranslate(wheelFinalTranslateRef.current);
+    if(spinWatchdog.current)clearTimeout(spinWatchdog.current);
+    spinWatchdog.current=setTimeout(()=>finishSpinRef.current(true),SNAP_MS+300);
     return;
   }
 
   if (wheelLandingPhaseRef.current !== "snap") return;
   wheelLandingPhaseRef.current = "idle";
+  if(spinWatchdog.current)clearTimeout(spinWatchdog.current);
+  spinWatchdog.current=null;
+  wheelModeRef.current="RESULT";
 
-  const finishedRoundId = wheelRoundId;
+  const finishedRoundId = activeSpinRoundRef.current || wheelRoundId;
+  wheelFinalTranslateRef.current=translateToCenter(wheelStopIndexRef.current,wrapWidthPx());
 
   setWheelTransition("none");
   setWheelTranslate(wheelFinalTranslateRef.current);
   setWheelMode("RESULT");
+  setLaunchStage("idle");
   setWheelTitleRight("Winner");
+  playSound("jpLanding");
 
   // ✅ compact huge reel before winner FX (prevents mobile Safari "tiles disappear")
-  compactReelForResult(finishedRoundId);
+  compactedResultRoundRef.current=finishedRoundId;
 
   // ✅ Now that the spinner has actually finished, reveal/update the side cards.
   const paidUiRound = pendingPaidUiAfterSpinRef.current;
@@ -2545,29 +2476,33 @@ for (let k = 0; k < tailCount; k++) {
 
 
   // ✅ REPLACE your immediate win popup block with this delayed block:
-  const MULT_DUR_MS = 1400; // must match startWinnerMultiplierFx dur
+  const MULT_DUR_MS = reducedMotion ? 0 : NEON_FX_MS; // slam + count + final burst
   const AFTER_MS = 120;     // optional small beat after it finishes
 
-  setTimeout(() => {
+  if(winPopupTimerRef.current!==null)clearTimeout(winPopupTimerRef.current);
+  const popupGeneration=spinGeneration.current;
+  winPopupTimerRef.current=setTimeout(() => {
+    winPopupTimerRef.current=null;if(!mounted.current||popupGeneration!==spinGeneration.current)return;
     // ✅ re-check conditions before showing (important)
     const pending = pendingWinAfterSpinRef.current;
     if (!pending) return;
-    if (!signedAccountId) return;
-    if (pending.winner !== signedAccountId) return;
+    if (!walletNow.current) return;
+    if (pending.winner !== walletNow.current) return;
     if (wheelModeRef.current !== "RESULT") return; // don't show if wheel reset
     if (lastShownWinRoundIdRef.current === pending.roundId) return;
     if (dismissedWinRoundIdRef.current === pending.roundId) return;
 
     lastShownWinRoundIdRef.current = pending.roundId;
     setWinRoundId(pending.roundId);
-    setWinPrizeYocto(pending.prizeYocto);
+    setWinPrizeLamports(pending.prizeLamports);
     setWinWinner(pending.winner);
     setWinOpen(true);
+    playSound("jpWinner");
 
     // (optional) move your bonus fetch block here if you want it delayed too
 
     pendingWinAfterSpinRef.current = null;
-  }, MULT_DUR_MS + AFTER_MS);
+  }, reducedMotion ? 0 : MULT_DUR_MS + AFTER_MS);
 
   // ❌ IMPORTANT:
   // Delete/REMOVE the old immediate block below (the one that calls setWinOpen(true) right away)
@@ -2578,7 +2513,10 @@ for (let k = 0; k < tailCount; k++) {
     setWheelReel([]);
     setWheelTranslate(0);
     setWheelTransition("none");
+    wheelModeRef.current="ACTIVE";
     setWheelMode("ACTIVE");
+    setSpinningRound(null);
+    activeSpinRoundRef.current="";
     setWheelTitleRight("");
     setWheelHighlightAccount("");
     setWheelStopIndex(-1);
@@ -2587,6 +2525,7 @@ for (let k = 0; k < tailCount; k++) {
     wheelLandingPhaseRef.current = "idle";
     wheelFinalTranslateRef.current = 0;
 
+    idleRoundRef.current="";
     setWheelList([]);
     setWheelSlowList([]);
 
@@ -2596,9 +2535,12 @@ for (let k = 0; k < tailCount; k++) {
       entriesFullUiCacheRef.current.delete(finishedRoundId);
     }
 
+    if (!roundRef.current && !resultPresentationPending()) {setTicketRoundId("");setEntryTicketCount("0");setEntriesBoxUi([]);}
     showWheelForActiveRound().catch(() => {});
-  }, WHEEL_RESET_MS);
+  }, Math.max(WHEEL_RESET_MS, MULT_DUR_MS + AFTER_MS));
 }
+
+  finishSpinRef.current = onWheelTransitionEnd;
 
   // ✅ Start winner multiplier FX only AFTER reel is compacted (mobile-safe).
   // This avoids re-rendering thousands of nodes while the multiplier counts up.
@@ -2615,7 +2557,7 @@ for (let k = 0; k < tailCount; k++) {
     // run once per round
     if (fx.roundId && compactedResultRoundRef.current !== fx.roundId) return;
 
-    startWinnerMultiplierFx(fx.accountId, fx.targetX);
+    startWinnerMultiplierFx(fx.accountId, fx.targetX, Boolean(fx.winnerStakeLamports && biLamports(spinningRound?.prize_lamports)>0n));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wheelMode, winnerFxActive, wheelReel.length]);
 
@@ -2639,273 +2581,204 @@ for (let k = 0; k < tailCount; k++) {
   }
 
   function closeWinModal() {
+    playJackpotClick();
     setWinOpen(false);
-    if (signedAccountId && winRoundId) {
-      const key = winDismissKey(signedAccountId);
+    if (walletAddress && winRoundId) {
+      const key = winDismissKey(walletAddress);
       safeSetLocalStorage(key, winRoundId);
       dismissedWinRoundIdRef.current = winRoundId;
     }
   }
 
   function addAmount(add: number) {
+    playJackpotClick();
     try {
-      const curYocto = BigInt(parseNearToYocto(amountNear || "0"));
-      const addYocto = BigInt(parseNearToYocto(String(add)));
-      const next = curYocto + addYocto;
-      setAmountNear(sanitizeNearInput(yoctoToNear(next.toString(), 6)));
-    } catch {
-      setAmountNear(sanitizeNearInput(String(add)));
-    }
+      const current=parseWagerLamports(amountSol || "0",true);
+      setAmountSol(formatWagerLamports(current+parseWagerLamports(String(add))));
+    } catch(e){reportJackpotUiError(e instanceof Error?e.message:"Invalid SOL amount.");}
   }
 
-  async function refreshAll({ showErrors }: { showErrors: boolean }) {
-    if (!viewFunction) return;
-
-    // ✅ DB-authoritative Degen of the Day (so all devices match)
-    fetchDegenFromDb(dayKeyInTz(Date.now(), DEGEN_TZ)).catch(() => {});
-
-    // localStorage degen stays as fallback when DB env is missing
-    if (!USE_DB_DEGEN) {
-      ensureDegenFresh();
-      syncDegenUI();
-    }
-
+  async function refreshAll({showErrors}:{showErrors:boolean}) {
+    if(refreshBusy.current){refreshQueued.current=true;return;}refreshBusy.current=true;
     try {
-      const [rid, r, p, cj] = await Promise.all([
-        viewFunction({
-          contractId: CONTRACT,
-          method: "get_active_round_id",
-          args: {},
-        }),
-        viewFunction({
-          contractId: CONTRACT,
-          method: "get_active_round",
-          args: {},
-        }),
-        viewFunction({ contractId: CONTRACT, method: "get_paused", args: {} }),
-        viewFunction({
-          contractId: CONTRACT,
-          method: "get_cumulative_jackpots",
-          args: {},
-        }),
-      ]);
-
-      const ridStr = String(rid || "0");
-      const rr = (r || null) as Round | null;
-      const pausedVal = !!p;
-
-      setPaused(pausedVal);
-      setRound(rr);
-
-            // ✅ NEW: cumulative jackpot pools
-      try {
-        const v = (cj || null) as CumulativeJackpotsView | null;
-        if (v) {
-          setCumJp1Yocto(String(v.jp1_pool_yocto || "0"));
-          setCumJp2Yocto(String(v.jp2_pool_yocto || "0"));
-          setCumJp1Odds(String(v.jp1_odds || "475"));
-          setCumJp2Odds(String(v.jp2_odds || "765"));
-        }
-      } catch {}
-
-
-      if (signedAccountId) {
-        try {
-          const amt = await fetchAccountBalanceYocto(signedAccountId);
-          setBalanceYocto(amt);
-        } catch {}
-      } else {
-        setBalanceYocto("0");
+      const snapshot=await jackpotSnapshot(connection);
+      if(!stillCurrent())return;
+      const rr=snapshot.round as Round|null, ridBig=BigInt(snapshot.id);
+      const p=snapshot.paused;
+      const health={connection,id:rr?.id??"",at:Date.now(),paused:p};
+      roundHealthRef.current=health;setRoundHealth(health);
+      // Keep the last known round while the keeper is between lobbies, but disable bets.
+      const previous=roundRef.current;
+      const prevId=ridBig>1n?(ridBig-1n).toString():"0";
+      previousWanted.current=prevId;
+      if (previous && previous.id !== rr?.id) setRolloverStatsRound(previous);
+      // Confirmed entry count only: no optimistic, historical or rollover sounds.
+      if (!document.hidden && rr && previous?.id === rr.id && rr.status === "OPEN" && Number(rr.entries_count) > Number(previous.entries_count)) playSound("jpEntry");
+      roundRef.current=rr;setRound(rr);setPaused(!!p);
+      // A missing lobby during rollover must not erase the last round's tickets.
+      // The next publish (or result reset) replaces the snapshot instead.
+      if(resolved(rr))observeSettled(rr);
+      if(rr && (ticketLogsDirty.current || previous?.id!==rr.id || previous?.entries_count!==rr.entries_count || previous?.total_pot_lamports!==rr.total_pot_lamports)){
+        ticketLogsDirty.current=false;void showWheelForActiveRound();
       }
-
-      if (signedAccountId && rr?.id) {
-        try {
-          const tot = await viewFunction({
-            contractId: CONTRACT,
-            method: "get_player_total",
-            args: { round_id: rr.id, account_id: signedAccountId },
-          });
-          setMyTotalYocto(String(tot || "0"));
-        } catch {
-          setMyTotalYocto("0");
-        }
-      } else {
-        setMyTotalYocto("0");
-      }
-
-      let pr: Round | null = null;
-
-      const ridBig = BigInt(ridStr);
-      if (ridBig > 1n) {
-        const prevId = (ridBig - 1n).toString();
-        pr = (await viewFunction({
-          contractId: CONTRACT,
-          method: "get_round",
-          args: { round_id: prevId },
-        })) as Round | null;
-
-        const prj = JSON.stringify(pr);
-        if (lastPrevRoundJsonRef.current !== prj) {
-          lastPrevRoundJsonRef.current = prj;
-          setPrevRound(pr);
-        }
-
-        if (signedAccountId && pr && pr.status === "CANCELLED") {
-          const [tot, claimed] = await Promise.all([
-            viewFunction({
-              contractId: CONTRACT,
-              method: "get_player_total",
-              args: { round_id: prevId, account_id: signedAccountId },
-            }),
-            viewFunction({
-              contractId: CONTRACT,
-              method: "get_refund_claimed",
-              args: { round_id: prevId, account_id: signedAccountId },
-            }),
-          ]);
-
-          setRefundTotalYocto(String(tot || "0"));
-          setRefundClaimed(!!claimed);
-        } else {
-          setRefundTotalYocto("0");
-          setRefundClaimed(false);
-        }
-
-        if (pr && pr.status === "PAID" && pr.winner && pr.prize_yocto) {
-          const shouldDelayPaidUi =
-            !initialLoadRef.current &&
-            pr.id !== lastSeenPaidRoundIdRef.current &&
-            pr.id !== lastSpunRoundIdRef.current;
-
-          if (shouldDelayPaidUi) {
-            // ✅ A new paid round was detected and the reel is about to spin.
-            // Keep the previous Last Winner / Degen visible until the spinner lands.
-            pendingPaidUiAfterSpinRef.current = pr;
-          } else {
-            // ✅ Initial page load / already-seen round: safe to show immediately.
-            applyPaidRoundUiAfterSpin(pr);
-          }
-        }
-      } else {
-        setPrevRound(null);
-        setRefundTotalYocto("0");
-        setRefundClaimed(false);
-      }
-
-      if (initialLoadRef.current) {
-        if (pr && pr.status === "PAID" && pr.id) {
-          lastSeenPaidRoundIdRef.current = pr.id;
-          lastSpunRoundIdRef.current = pr.id;
-        }
-        initialLoadRef.current = false;
-      }
-
-// ✅ IMPORTANT: do NOT overwrite wheelRoundId while a spin/result is in progress
-if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
-  setWheelRoundId(ridStr);
-}
-
-
-    } catch (e: any) {
-      if (showErrors) setErr(e?.message ? String(e.message) : "Refresh failed");
+      void refreshPrevious(prevId,ridBig);
+      // Keep history on a low-priority path, away from the wager/settlement window.
+      const deadline=timestampToMs(rr?.ends_at_ms||"0");
+      if(!entryStartedAt.current && rr?.status==="OPEN" && (deadline===0||deadline-Date.now()>20000))void refreshHistory();
+    }catch(e:any){if(stillCurrent()){roundHealthRef.current=null;setRoundHealth(null);if(showErrors)notify.error(e?.message ? String(e.message) : "Refresh failed");}}
+    finally{
+      refreshBusy.current=false;
+      if(refreshQueued.current){refreshQueued.current=false;if(stillCurrent())scheduleLiveRefresh();else if(mounted.current)void refreshLatestRef.current();}
     }
+  }
+  // Both confirmed subscriptions and polling share the same one-shot reveal path.
+  function observeSettled(pr:Round){
+    if(!resolved(pr)||initialLoadRef.current||!pr.winner)return;
+        rememberResult(pr);
+        // Warm identity during the spin without revealing the new winner.
+        void getProfile(pr.winner); void getLevelFromXp(pr.winner);
+        if(pendingPaidUiAfterSpinRef.current?.id===pr.id&&pr.paid)pendingPaidUiAfterSpinRef.current=pr;
+        if(BigInt(pr.id)<=visibleThrough.current){updateWinnerCards();}
+        else if(pr.id!==lastSpunRoundIdRef.current && wheelModeRef.current!=="SPIN" && wheelModeRef.current!=="RESULT"){
+          lastSpunRoundIdRef.current=pr.id;lastSeenPaidRoundIdRef.current=pr.id;
+          pendingPaidUiAfterSpinRef.current=pr;
+          pendingWinAfterSpinRef.current=pr.winner===walletNow.current&&safeGetLocalStorage(winDismissKey(walletNow.current))!==pr.id?{roundId:pr.id,winner:pr.winner!,prizeLamports:pr.prize_lamports!}:null;
+          void startWinnerSpin(pr).catch(()=>{pendingPaidUiAfterSpinRef.current=null;applyPaidRoundUiAfterSpin(pr);wheelModeRef.current="ACTIVE";setWheelMode("ACTIVE");setSpinningRound(null);setLaunchStage("idle");void showWheelForActiveRound();});
+        }
+  }
+  confirmedResultRef.current=(pr)=>{
+    // Ignore stale subscriptions after a lobby changes; polling recovers missed rounds.
+    if(initialLoadRef.current||(roundRef.current?.id!==pr.id&&previousWanted.current!==pr.id))return;
+    observeSettled(pr);
+  };
+  async function refreshPrevious(prevId:string,ridBig:bigint){
+    if(previousBusy.current)return;
+    const prior=previousSnapshot.current;
+    const last=lastPreviousCheck.current;
+    const gap=prior?.id===prevId && (prior.paid||prior.status==="CANCELLED")?15000:prior?.id===prevId&&resolved(prior)?6000:1500;
+    // A known settled result can still need its deferred animation after the old reel resets.
+    const deferred=prior?.id===prevId&&resolved(prior)&&BigInt(prior.id)>visibleThrough.current&&wheelModeRef.current!=="SPIN"&&wheelModeRef.current!=="RESULT";
+    if(!deferred&&last.id===prevId&&Date.now()-last.at<gap)return;
+    previousBusy.current=true;lastPreviousCheck.current={id:prevId,at:Date.now()};
+    try{
+      const retained=roundRows.current.get(prevId);
+      let pr:Round|null=prevId==="0"?null:retained?.paid?retained:deferred?prior:await gameView({programId:JACKPOT_PROGRAM_ID,method:"get_round",args:{round_id:prevId}}) as Round|null;
+      if(!stillCurrent()||previousWanted.current!==prevId)return;
+      previousSnapshot.current=pr;
+      // If several rounds passed while the tab was offline, the history scan recovers them.
+      if(initialLoadRef.current){
+        visibleThrough.current=ridBig>0n?ridBig-1n:0n;
+        if(resolved(pr)){lastSeenPaidRoundIdRef.current=pr.id;lastSpunRoundIdRef.current=pr.id;applyPaidRoundUiAfterSpin(pr);}
+        initialLoadRef.current=false;
+        void showWheelForActiveRound();
+      }else if(resolved(pr)){
+        observeSettled(pr);
+      }else if(pr?.status==="CANCELLED" && !pendingPaidUiAfterSpinRef.current){visibleThrough.current=BigInt(pr.id)>visibleThrough.current?BigInt(pr.id):visibleThrough.current;void showWheelForActiveRound();}
+      else if(!pr && prevId!=="0" && !pendingPaidUiAfterSpinRef.current && wheelModeRef.current!=="SPIN" && wheelModeRef.current!=="RESULT") {
+        // A successful history lookup with no adjacent record cannot fabricate a winner.
+        // Allow the fresh active lobby to proceed; historical proof stays on Verify.
+        if(BigInt(prevId)>visibleThrough.current)visibleThrough.current=BigInt(prevId);
+        void showWheelForActiveRound();
+      }
+    }catch(e){if(JP_DEBUG)console.debug("[DRIPZ jackpot] previous round retry",e);}
+    finally{previousBusy.current=false;}
+  }
+  refreshLatestRef.current=()=>refreshAll({showErrors:false});
+  function scheduleLiveRefresh(){
+    if(document.hidden||!stillCurrent()||refreshEventTimer.current!==null)return;
+    refreshEventTimer.current=setTimeout(()=>{
+      refreshEventTimer.current=null;
+      if(refreshBusy.current){refreshQueued.current=true;return;}
+      invalidateJackpot(connection,true);
+      void refreshLatestRef.current();
+    },250);
+  }
+
+
+  function reportJackpotUiError(message: string) {
+    notify.error(message);
+    // Unlock may still be pending on the first interaction.
+    const started = performance.now();
+    void unlockAudio().then(() => {
+      if (performance.now() - started < 150) playSound("uiError");
+    });
   }
 
   async function onEnter() {
-    setErr("");
-    if (!signedAccountId) return setErr("Connect your wallet to enter.");
-    if (paused) return setErr("Game is paused.");
-    if (!round) return setErr("Round not loaded yet.");
-
+    playJackpotClick();
+    if (resultPresentationPending()) return reportJackpotUiError("Wait for the previous round’s spin and result to finish.");
+    if (!walletAddress) return reportJackpotUiError("Connect your wallet to enter.");
+    if(txLock.current||pendingSubmission(walletAddress)||submissionInFlight(walletAddress))return reportJackpotUiError("A transaction is in progress or needs review.");
+    if(!hasPrice)return reportJackpotUiError("A configured Pyth SOL/USD price is required.");
+    const current=roundRef.current;
+    const issue=roundWagerProblem(current,roundHealthRef.current,Date.now());
+    if(issue||!current||current.id!==round?.id)return reportJackpotUiError(issue||"Round changed. Refresh before wagering.");
+    // Amount errors must be notifications after a click, not disabled buttons.
+    // Use this round's exact lamport bounds captured from its program-owned account.
+    let depositLamports: string;
     try {
-      const depositYocto = parseNearToYocto(amountNear);
-      const minYocto = round?.min_entry_yocto
-        ? BigInt(round.min_entry_yocto)
-        : 0n;
-
-      if (BigInt(depositYocto) < minYocto) {
-        return setErr(
-          `Min entry is ${yoctoToNear(round.min_entry_yocto, 4)} NEAR.`
-        );
-      }
-
-      const optimistic: WheelEntryUI = {
-        key: `opt_${Date.now()}`,
-        accountId: signedAccountId,
-        amountYocto: depositYocto,
-        username: "You",
-        pfpUrl: "",
-        isOptimistic: true,
-      };
-
-      setEntriesBoxUi((prev) => [optimistic, ...(prev || [])].slice(0, 600));
-
-      // add instantly to wheel tickets
-      setWheelList((prev) => {
-        const real = (prev || []).filter(
-          (x) => x && !x.accountId.startsWith("waiting_")
-        );
-        const next = clampWheelBase([optimistic, ...real]);
-
-        // ✅ FIX: rebuild slow list immediately (no flashing)
-        const rid = round?.id || "0";
-        const mixed = buildMixedSpinList(
-          next.filter((x) => !x.accountId.startsWith("waiting_")),
-          rid,
-          idleTick
-        );
-        setWheelSlowList(mixed);
-
-        return next;
-      });
-
+      const amount=parseWagerLamports(amountSol,true);
+      if (!/^\d+$/.test(current.min_entry_lamports) ||
+          !current.max_entry_lamports || !/^\d+$/.test(current.max_entry_lamports))
+        throw Error("Wager limits are unavailable. Refresh before wagering.");
+      assertWagerBounds(amount,BigInt(current.min_entry_lamports),BigInt(current.max_entry_lamports));
+      // Validate the bounds first, even when the wallet cannot afford the amount.
+      if(walletBalance.wallet===walletAddress&&walletBalance.rpc===connection.rpcEndpoint&&amount>BigInt(walletBalance.lamports))
+        throw Error("Insufficient SOL balance.");
+      depositLamports=amount.toString();
+    } catch(e) {
+      return reportJackpotUiError(e instanceof Error?e.message:"Invalid SOL amount.");
+    }
+    txLock.current=true;
+    try {
       setTxBusy("enter");
+      entryStartedAt.current=performance.now();
 
-      await callFunction({
-        contractId: CONTRACT,
+      const entrySignature = await gameCall({
+        programId: JACKPOT_PROGRAM_ID,
         method: "enter",
-        args: { entropy_hex: randomHex(16) },
-        deposit: depositYocto,
-        gas: GAS_ENTER,
+        args: { round_id: current.id },
+        lamports: depositLamports,
       });
 
+      if(!stillCurrent()||walletNow.current!==walletAddress)return;
+      notify.success(`Bet confirmed: ${formatWagerLamports(BigInt(depositLamports))} SOL.`);
+      // Confirmed entry audio is handled by refreshAll; avoid duplicate success feedback.
+
+      if (round?.round_address && round.round_creator) {
+        const enteredRound = round;
+        // The first entrant can miss the subscription event while mounting the lobby.
+        // Recover the confirmed transaction's own logs without delaying balance refresh.
+        void (async()=>{
+          for (let attempt=0;attempt<3&&stillCurrent();attempt++) {
+            try {
+              const tx=await connection.getTransaction(entrySignature,{commitment:"confirmed",maxSupportedTransactionVersion:0});
+              if(!stillCurrent())return;
+              if(tx?.meta && !tx.meta.err && tx.meta.logMessages){
+                recordJackpotLogs(connection,new PublicKey(enteredRound.round_address!),new PublicKey(enteredRound.round_creator!),BigInt(enteredRound.id)-1n,entrySignature,tx.meta.logMessages);
+                ticketLogsDirty.current=true;scheduleLiveRefresh();return;
+              }
+            } catch {/* history retry remains available */}
+            await new Promise(resolve=>setTimeout(resolve,400));
+          }
+        })();
+      }
       if (round?.id) {
-        entriesCacheRef.current.delete(round.id);
         entriesUiCacheRef.current.delete(round.id);
         entriesFullUiCacheRef.current.delete(round.id);
       }
 
-      await refreshAll({ showErrors: true });
-      showWheelForActiveRound().catch(() => {});
+      // Read the actual confirmed wallet balance independently of round/history reads.
+      void refreshBalanceRef.current();
+      // Confirmation is authoritative. Refresh the active PDA immediately;
+      // do not wait for the periodic poll or historical ticket recovery.
+      void refreshLatestRef.current();
     } catch (e: any) {
-      setErr(e?.message ? String(e.message) : "Enter failed");
+      if(stillCurrent()&&walletNow.current===walletAddress)reportJackpotUiError(e?.message ? String(e.message) : "Enter failed");
     } finally {
-      setTxBusy("");
-    }
-  }
-
-  async function onClaimRefund() {
-    setErr("");
-    if (!signedAccountId) return setErr("Connect your wallet to claim.");
-    const pr = prevRound;
-    if (!pr) return setErr("No previous round found.");
-    if (pr.status !== "CANCELLED")
-      return setErr("Previous round is not cancelled.");
-
-    try {
-      setTxBusy("refund");
-      await callFunction({
-        contractId: CONTRACT,
-        method: "claim_refund",
-        args: { round_id: pr.id },
-        deposit: "0",
-        gas: GAS_REFUND,
-      });
-      await refreshAll({ showErrors: true });
-    } catch (e: any) {
-      setErr(e?.message ? String(e.message) : "Refund failed");
-    } finally {
-      setTxBusy("");
+      entryStartedAt.current=null;
+      txLock.current=false;
+      if(mounted.current)setTxBusy("");
     }
   }
 
@@ -2913,84 +2786,186 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
    * timers / init
    * --------------------------- */
   useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 250);
+    const t = setInterval(() => setNowMs(Date.now()), 500);
     return () => clearInterval(t);
   }, []);
 
-  // ✅ FIX (NO FLASHING): stop idleTick updates (they were causing periodic re-mixes)
-  useEffect(() => {
-    // intentionally disabled to keep tiles stable (no periodic list changes)
-    return;
-  }, [round?.id, round?.status, paused]);
+  async function reviewPending() {
+    if(!walletAddress||checkingPending)return;
+    setCheckingPending(true);
+    try{
+      const result=await checkPendingSubmission(connection,walletAddress);
+      if(!stillCurrent()||walletNow.current!==walletAddress)return;
+      if(result==="confirmed"){notify.success("Transaction confirmed.");invalidateJackpot(connection);invalidateRounds(connection);lastPreviousCheck.current={id:"",at:0};void refreshBalanceRef.current();void refreshLatestRef.current();}
+      else if(result==="failed"){notify.error("Transaction failed on-chain.");void refreshLatestRef.current();}
+      else if(result==="pending")notify.error("Confirmation is still unavailable. Check your wallet history.");
+    }catch{notify.error("Unable to check transaction status. Try again.");}
+    finally{if(mounted.current)setCheckingPending(false);}
+  }
+  function dismissPending() {
+    if(!walletAddress||!window.confirm("Only continue if you have checked your wallet history. This does not prove the previous transaction failed and will allow a new transaction."))return;
+    try{acknowledgePendingSubmission(walletAddress);void refreshLatestRef.current();}catch(e){reportJackpotUiError(String(e));}
+  }
 
-  // polling
+  // Critical round polling is fast near the deadline; slow auxiliary reads are separate.
+  useEffect(()=>{
+    let alive=true,busy=false;let timer:ReturnType<typeof setTimeout>;
+    async function poll(){
+      if(!alive||busy)return;busy=true;clearTimeout(timer);
+      try{await refreshAll({showErrors:false});}finally{busy=false;}
+      if(!alive)return;
+      const r=roundRef.current,deadline=timestampToMs(r?.ends_at_ms||"0");
+      const fast=!r||r.status==="LOCKED"||(deadline>0&&deadline-Date.now()<12000);
+      timer=setTimeout(poll,document.hidden?30000:fast?2000:Math.min(POLL_MS,5000));
+    }
+    const resume=()=>{if(!document.hidden){invalidateJackpot(connection,true);void poll();}};
+    document.addEventListener("visibilitychange",resume);
+    void poll();return()=>{alive=false;clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+  },[gameView,connection]);
+  useEffect(()=>{
+    let alive=true,busy=false;let timer:ReturnType<typeof setTimeout>;
+    async function auxiliary(){
+      if(!alive||busy)return;busy=true;clearTimeout(timer);
+      try{
+        if(!document.hidden){
+          const v=await gameView({programId:JACKPOT_PROGRAM_ID,method:"get_cumulative_jackpots"});
+          if(alive&&v){const c=v as CumulativeJackpotsView;setCumJp1Lamports(c.jp1_pool_lamports);setCumJp2Lamports(c.jp2_pool_lamports);setCumJp1Odds(c.jp1_odds);setCumJp2Odds(c.jp2_odds);}
+        }
+      }catch{/* retry without replacing the last values */}
+      finally{busy=false;if(alive)timer=setTimeout(auxiliary,document.hidden?60000:POLL_MS);}
+    }
+    const resume=()=>{if(!document.hidden)void auxiliary();};
+    document.addEventListener("visibilitychange",resume);
+    void auxiliary();return()=>{alive=false;clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+  },[gameView,connection]);
+  // Wallet balance updates are independent of jackpot pool polling. Older RPC
+  // responses cannot overwrite a newer account notification or a switched wallet.
   useEffect(() => {
-    if (!viewFunction) return;
-
+    if (!walletAddress) {
+      refreshBalanceRef.current = async () => {};
+      setWalletBalance({ wallet: "", rpc: connection.rpcEndpoint, lamports: "0" });
+      return;
+    }
+    const wallet = walletAddress;
+    const rpc = connection.rpcEndpoint;
+    const key = new PublicKey(wallet);
     let alive = true;
-    (async () => {
-      await refreshAll({ showErrors: false });
-      if (!alive) return;
-      showWheelForActiveRound().catch(() => {});
-    })();
-
-    const id = setInterval(() => {
-      refreshAll({ showErrors: false }).catch(() => {});
-    }, POLL_MS);
-
+    let latestSlot = -1;
+    let revision = 0;
+    let subscription: number | undefined;
+    const accept = (lamports: number, slot: number) => {
+      if (!alive || walletNow.current !== wallet || slot < latestSlot) return;
+      if (!Number.isSafeInteger(lamports) || lamports < 0) return;
+      latestSlot = slot;
+      revision++;
+      setWalletBalance({ wallet, rpc, lamports: String(lamports) });
+    };
+    let balanceBusy=false;
+    const refresh = async () => {
+      if(balanceBusy||!alive)return;balanceBusy=true;
+      const startedRevision = revision;
+      try {
+        const result = await connection.getBalanceAndContext(key, "confirmed");
+        if (result.context.slot === latestSlot && revision !== startedRevision) return;
+        accept(result.value, result.context.slot);
+      } catch { /* Retain the last confirmed balance; retry on the next poll. */ } finally{balanceBusy=false;}
+    };
+    refreshBalanceRef.current = refresh;
+    try {
+      subscription = connection.onAccountChange(key, (info, context) => {
+        accept(info.lamports, context.slot);
+      }, "confirmed");
+    } catch { /* Independent RPC polling remains available. */ }
+    void refresh();
+    const resume=()=>{if(!document.hidden)void refresh();};
+    document.addEventListener("visibilitychange",resume);
+    const timer = window.setInterval(() => {if(!document.hidden)void refresh();}, 10000);
     return () => {
       alive = false;
-      clearInterval(id);
+      window.clearInterval(timer);document.removeEventListener("visibilitychange",resume);
+      if (refreshBalanceRef.current === refresh) refreshBalanceRef.current = async () => {};
+      if (subscription !== undefined) void connection.removeAccountChangeListener(subscription).catch(() => {});
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewFunction, signedAccountId]);
-
-  // init / keep degen window alive
-  useEffect(() => {
-    // ✅ DB-authoritative Degen of the Day (so all devices match)
-    fetchDegenFromDb(dayKeyInTz(Date.now(), DEGEN_TZ)).catch(() => {});
-
-    // localStorage degen stays as fallback when DB env is missing
-    if (!USE_DB_DEGEN) {
-      ensureDegenFresh();
-      syncDegenUI();
+  }, [connection, walletAddress]);
+  useEffect(()=>{const id=setInterval(()=>{if(!document.hidden){setTicketTick(v=>v+1);updateWinnerCards();}},15000);return()=>clearInterval(id);},[]);
+  useEffect(()=>{void showWheelForActiveRound();},[ticketTick]);
+  // Retry independently of round changes and keep the settled reel immutable.
+  const entriesNeedRecovery=entriesBoxUi.some(e=>e.aggregate);
+  useEffect(()=>{
+    if(!ticketRoundId || !entriesNeedRecovery)return;
+    let alive=true,busy=false;
+    const rid=ticketRoundId,expected=Number(entryTicketCount);
+    async function retry(){
+      if(document.hidden||!alive||busy||entryStartedAt.current||!Number.isSafeInteger(expected)||expected<=0)return;
+      busy=true;
+      try {
+        if(roundRef.current?.id===rid && !resultPresentationPending()){
+          await showWheelForActiveRound();return;
+        }
+        // Recover only the displayed ledger, never change an in-flight landing.
+        const rows=await fetchEntriesForRound(rid,expected);
+        if(!alive||rows.length!==expected||rows.some(e=>e.aggregate||e.round_id!==rid))return;
+        const pot=rows.reduce((sum,e)=>sum+BigInt(e.amount_lamports),0n).toString();
+        const ui=ticketUi(rows,pot);
+        setEntriesBoxUi(old=>old.some(e=>e.aggregate)&&old.every(e=>e.key.startsWith(`${rid}_`))&&old.reduce((sum,e)=>sum+BigInt(e.amountLamports),0n).toString()===pot?ui:old);
+        void hydrateProfiles(ui).then(hydrated=>{if(alive)setEntriesBoxUi(old=>old.map(item=>hydrated.find(h=>h.key===item.key)??item));}).catch(()=>{});
+      }catch{/* retain verified totals and retry */}finally{busy=false;}
     }
+    const timer=window.setInterval(()=>void retry(),5000);
+    void retry();return()=>{alive=false;window.clearInterval(timer);};
+  },[ticketRoundId,entryTicketCount,entriesNeedRecovery,gameView]);
+  // Websocket is an optimization; missed or disconnected events are recovered via RPC history.
+  useEffect(()=>{
+    if(!round?.round_address || !round.round_creator)return;
+    let sub:number|undefined;
+    try {
+      const key=new PublicKey(round.round_address), creator=new PublicKey(round.round_creator), nonce=BigInt(round.id)-1n;
+      sub=connection.onLogs(key,event=>{
+        if(event.err)return;
+        if(recordJackpotLogs(connection,key,creator,nonce,event.signature,event.logs)>0){ticketLogsDirty.current=true;scheduleLiveRefresh();}
+      },"confirmed");
+    } catch {/* polling fallback remains active */}
+    return()=>{if(sub!==undefined)void connection.removeOnLogsListener(sub).catch(()=>{});};
+  },[connection,round?.id,round?.round_address,round?.round_creator]);
+  useEffect(()=>{
+    const ids:number[]=[];let alive=true;
+    try {ids.push(connection.onAccountChange(pda(GAMES,"config"),()=>{if(alive)scheduleLiveRefresh();},"confirmed"));}catch{}
+    if(round?.round_address)try {
+      const key=new PublicKey(round.round_address), expectedId=round.id;
+      ids.push(connection.onAccountChange(key,(info)=>{
+        if(!alive)return;
+        try {
+          const result=confirmedJackpotResult(connection,key,info);
+          if(result?.id===expectedId)confirmedResultRef.current(result as Round);
+        }catch{/* normal RPC polling remains authoritative fallback */}
+        scheduleLiveRefresh();
+      },"confirmed"));
+    }catch{}
+    return()=>{alive=false;for(const id of ids)void connection.removeAccountChangeListener(id).catch(()=>{});};
+  },[connection,round?.round_address,round?.id]);
 
-    const id = setInterval(() => {
-      ensureDegenFresh();
-      syncDegenUI();
-    }, 60_000);
-
-    const s = loadDegenWindow();
-    degenRef.current = s;
-    if (s.record?.accountId)
-      hydrateDegenWinner(s.record.accountId).catch(() => {});
-
-    return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(() => {
-    if (!signedAccountId) {
+    if (!walletAddress) {
       dismissedWinRoundIdRef.current = "";
       return;
     }
     dismissedWinRoundIdRef.current =
-      safeGetLocalStorage(winDismissKey(signedAccountId)) || "";
-  }, [signedAccountId]);
+      safeGetLocalStorage(winDismissKey(walletAddress)) || "";
+  }, [walletAddress]);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await fetch(
-          "https://api.coingecko.com/api/v3/simple/price?ids=near&vs_currencies=usd"
-        );
-        const j = await res.json();
-        const p = Number(j?.near?.usd || 0);
-        if (Number.isFinite(p) && p > 0) setNearUsd(p);
-      } catch {}
-    })();
-  }, []);
+  useEffect(()=>{
+    let alive=true,busy=false;let timer:ReturnType<typeof setTimeout>;
+    async function update(){
+      if(!alive||busy)return;busy=true;clearTimeout(timer);
+      try{if(!document.hidden){const price=await sharedSolPrice(connection);if(alive)setPriceSnapshot({connection,price});}}
+      catch{/* expiry of last valid observation is handled in render */}
+      finally{busy=false;if(alive)timer=setTimeout(update,document.hidden?60000:30000);}
+    }
+    const resume=()=>{if(!document.hidden)void update();};
+    document.addEventListener("visibilitychange",resume);void update();
+    return()=>{alive=false;clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+  },[connection]);
 
   useEffect(() => {
     return () => {
@@ -3000,26 +2975,17 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       } catch {}
       try {
         if (slowSpinTimerRef.current) clearTimeout(slowSpinTimerRef.current);
+        if (spinWatchdog.current) clearTimeout(spinWatchdog.current);
+        if(spinFrameRef.current!==null)cancelAnimationFrame(spinFrameRef.current);
+        if(refreshEventTimer.current!==null)clearTimeout(refreshEventTimer.current);
+        if(winnerFxRafRef.current!==null)cancelAnimationFrame(winnerFxRafRef.current);
+        if(compactFrameRef.current!==null)cancelAnimationFrame(compactFrameRef.current);
+        if(winPopupTimerRef.current!==null)clearTimeout(winPopupTimerRef.current);
+        refreshEventTimer.current=null;winnerFxRafRef.current=null;compactFrameRef.current=null;winPopupTimerRef.current=null;
+        spinGeneration.current++;
       } catch {}
     };
   }, []);
-
-  // ✅ close profile modal on escape
-  useEffect(() => {
-    if (!profileModalOpen) return;
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setProfileModalOpen(false);
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [profileModalOpen]);
-
-  // keep wheel list synced to active round
-  useEffect(() => {
-    if (!round) return;
-    showWheelForActiveRound().catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [round?.id, round?.entries_count, viewFunction]);
 
   /**
    * ✅ SPINNER FIX:
@@ -3030,20 +2996,22 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
    * We only rebuild when wheelList/entries_count changes (handled elsewhere).
    */
   useEffect(() => {
-    if (wheelMode === "SPIN" || wheelMode === "RESULT") {
+    if (wheelModeRef.current === "SPIN" || wheelModeRef.current === "RESULT") {
       stopSlowSpin();
       return;
     }
 
     const open =
       !!round &&
-      round.status === "OPEN" &&
+      (round.status === "OPEN" || round.status === "LOCKED") &&
       !paused &&
       (phase === "WAITING" || phase === "RUNNING" || phase === "ENDED");
 
     if (!open) {
+      // A just-cleared active PDA is normal while a result is being read.
+      if(!round && wheelModeRef.current==="SLOW" && BigInt(previousWanted.current)>visibleThrough.current)return;
       stopSlowSpin();
-      if (wheelMode !== "ACTIVE") setWheelMode("ACTIVE");
+      if (wheelMode !== "ACTIVE") {wheelModeRef.current="ACTIVE";setWheelMode("ACTIVE");}
       setWheelTitleRight("");
       return;
     }
@@ -3054,14 +3022,9 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
     if (wheelTitleRight !== nextTitle) setWheelTitleRight(nextTitle);
 
     if (wheelMode !== "SLOW") {
-      setWheelMode("SLOW");
-
-      const rid = round?.id || "0";
-      const realEntries = (wheelList || []).filter(
-        (x) => !x.accountId.startsWith("waiting_")
-      );
-
-      setWheelSlowList(buildMixedSpinList(realEntries, rid, idleTick));
+      wheelModeRef.current="SLOW";setWheelMode("SLOW");
+      const rid=round?.id||"0";
+      if(idleRoundRef.current!==rid){idleRoundRef.current=rid;setWheelSlowList(buildMixedSpinList([],rid));}
       startSlowSpin();
       return;
     }
@@ -3070,80 +3033,129 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [round?.id, round?.status, paused, phase, wheelList, wheelMode]);
 
-  // start winner spin when prev round becomes newly PAID (not on refresh)
-  useEffect(() => {
-    const pr = prevRound;
-    if (!pr || pr.status !== "PAID" || !pr.winner || !pr.prize_yocto) return;
 
-    if (
-      !initialLoadRef.current &&
-      lastSeenPaidRoundIdRef.current &&
-      pr.id === lastSeenPaidRoundIdRef.current
-    ) {
-      return;
-    }
-
-    if (lastSpunRoundIdRef.current === pr.id) return;
-
-    if (initialLoadRef.current) {
-      lastSeenPaidRoundIdRef.current = pr.id;
-      return;
-    }
-
-    lastSpunRoundIdRef.current = pr.id;
-    lastSeenPaidRoundIdRef.current = pr.id;
-
-    if (signedAccountId && pr.winner === signedAccountId) {
-      const dismissed = safeGetLocalStorage(winDismissKey(signedAccountId));
-      if (dismissed !== pr.id) {
-        pendingWinAfterSpinRef.current = {
-          roundId: pr.id,
-          winner: pr.winner,
-          prizeYocto: pr.prize_yocto,
-        };
-      }
-    }
-
-    // ✅ Store this paid round for the transition-end handler in case the earlier
-    // prev-round UI block did not run before the spin was scheduled.
-    pendingPaidUiAfterSpinRef.current = pr;
-
-    startWinnerSpin(pr).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prevRound?.id, prevRound?.status, prevRound?.winner, signedAccountId]);
 
   const wheelDisplayList = useMemo(() => {
     if (wheelMode === "SLOW")
-      return wheelSlowList.length ? wheelSlowList : clampWheelBase([]);
+      return wheelSlowList.length ? wheelSlowList : buildMixedSpinList([],round?.id||"0");
     if (wheelList.length) return wheelList;
     return clampWheelBase([]);
-  }, [wheelMode, wheelList, wheelSlowList]);
+  }, [wheelMode, wheelList, wheelSlowList, round?.id]);
 
-  const wheelDisplayReel = useMemo(() => wheelReel, [wheelReel]);
+  // Landing tile already displays the verified total before the reel moves.
+  const wheelDisplayReel = wheelReel;
+  const proofRound = spinningRound ? (wheelMode === "RESULT" && revealedRound?.id === spinningRound.id ? revealedRound : spinningRound) : round ?? revealedRound;
+  const proofRevealed = !!proofRound && resolved(proofRound) && wheelMode !== "SPIN" && visibleThrough.current >= BigInt(proofRound.id);
+  const shownEntries = entriesBoxUi;
+  const proofPanel = (r: Round | null, reveal: boolean) => {
+    const hybrid=isHybridVersion(r?.version);
+    const fields: [string,string][] = [["Round",r?formatRoundBadge(r.id):"Waiting…"],["Protocol",hybrid?`Hybrid v${r?.version} · ORAO + drand Quicknet`:r?.version===5?"Legacy v5 · ORAO":"Unknown / waiting"],["Round account",r?.round_address||"Waiting…"],["Entry entropy hash",r?.entropy_hash_hex||"Waiting…"],["ORAO request seed",r?.request_seed_hex||"Waiting…"],["Request slot",r?.request_slot||"Waiting…"]];
+    if(hybrid){
+      fields.push(["Committed Quicknet round",r?.beacon_round||(r?.version===8?"Committed at on-chain betting freeze":"Waiting for two players")],["Beacon time (UTC)",r?.beacon_at_ms?new Date(Number(r.beacon_at_ms)).toISOString():"Not committed"],["On-chain proof state",r?.status==="CANCELLED"?"Cancelled":r?.status==="LOCKED"||resolved(r)?"Accepted by contract":r?.frozen?"Bets frozen · proof pending":"Not yet accepted"]);
+    }
+    fields.push([hybrid?"Combined randomness":"ORAO randomness",reveal?r?.randomness_hex||"Unavailable":"Waiting…"],["Drawn ticket (lamport index)",reveal?r?.ticket??"Unavailable":"Waiting…"],["Winner",reveal?r?.winner||"Unavailable":"Waiting…"],["Payout",reveal?(r?.paid?"Claimed":"Awaiting payout claim"):r?.status==="CANCELLED"?"Cancelled · refund may be available":"Waiting…"]);
+    return <div className="jpProofFields">{fields.map(([label,value])=><div key={label} className="jpProofRow"><span>{label}</span><code>{value}</code></div>)}{proofOpen&&reveal&&r&&resolved(r)&&<RoundProofCheck key={`${r.round_address}-${r.randomness_hex}`} connection={connection} round={r}/>}</div>;
+  };
 
   const wheelDisplayTransition = useMemo(
     () => wheelTransition,
     [wheelTransition]
   );
-  const wheelTitleRightMemo = useMemo(() => wheelTitleRight, [wheelTitleRight]);
+  const hybridStatusText=round&&isHybridVersion(round.version)&&phase==="ENDED"?(round.status==="LOCKED"?"Proof accepted · awaiting settlement…":round.version===8&&!round.frozen?(round.oracle_overdue_at_ms&&nowMs>=timestampToMs(round.oracle_overdue_at_ms)?"Uncommitted round expired · awaiting refund cancellation…":"Awaiting on-chain betting freeze…"):nowMs<timestampToMs(round.beacon_at_ms||"0")?`Betting closed · beacon in ~${Math.max(0,Math.ceil((timestampToMs(round.beacon_at_ms||"0")-nowMs)/1000))}s`:round.oracle_overdue_at_ms&&nowMs>=timestampToMs(round.oracle_overdue_at_ms)?"Oracle delayed · waiting for original proof (no matched timeout refund)":"Awaiting ORAO + drand proof verification…"):null;
+  const wheelTitleRightMemo = wheelTitleRight || (phase === "ENDED" ? (round&&isHybridVersion(round.version)?(round.status==="LOCKED"?"Proof verified":"Hybrid proof pending"):round?.request_seed_hex ? "Oracle pending" : "Closing") : phase==="EXPIRED"?"Lobby expired":"");
   const settlingBlurActive = useMemo(
     () => phase === "ENDED" && wheelMode !== "SPIN" && wheelMode !== "RESULT",
     [phase, wheelMode]
   );
 
+  const previousAudioPhase = useRef<{ id: string; phase: string } | null>(null);
+  const roundAudioId = round?.id || "";
+  // Follow the visible countdown, not a separate interval. Never replay missed ticks.
+  const countdownTickRef = useRef<{ id: string; lastSecond: number } | null>(null);
+  useEffect(() => {
+    if (!roundAudioId) return;
+    if (countdownTickRef.current?.id !== roundAudioId) {
+      countdownTickRef.current = { id: roundAudioId, lastSecond: 11 };
+    }
+    if (phase !== "RUNNING" || wheelMode === "SPIN" || wheelMode === "RESULT") return;
+    const match = /^(10|[1-9])s$/.exec(timeLabel);
+    if (!match) return;
+    const second = Number(match[1]);
+    const tick = countdownTickRef.current;
+    if (!tick || second >= tick.lastSecond) return;
+    tick.lastSecond = second;
+    if (!document.hidden) playSound("jpCountdownTick");
+  }, [roundAudioId, phase, timeLabel, wheelMode]);
+  useEffect(() => {
+    const previous = previousAudioPhase.current;
+    previousAudioPhase.current = { id: roundAudioId, phase };
+    if (roundAudioId && previous?.id === roundAudioId && previous.phase === "RUNNING" && (phase === "ENDED" || phase === "PAID")) playSound("jpTimerEnd");
+  }, [roundAudioId, phase]);
+  useLayoutEffect(() => {
+    if (!settlingBlurActive || !roundAudioId) return;
+    const interval = window.setInterval(() => playSound("jpWaiting"), 2400);
+    return () => window.clearInterval(interval);
+  }, [settlingBlurActive, roundAudioId]);
+
   // ✅ CSS: existing CSS + NEW glow tiers (applies to BOTH wheel items + entry tiles)
   const css = useMemo(
     () => `
+      /* Slot-style countdown digits; no layout, round timing or audio changes. */
+      .jpRollingTimer {
+        display: inline-flex;
+        align-items: center;
+        gap: .26em;
+        white-space: nowrap;
+        line-height: 1.15;
+        font-variant-numeric: tabular-nums;
+      }
+      .jpTimerMinuteGroup, .jpTimerSecondGroup {
+        display: inline-flex;
+        align-items: center;
+        white-space: nowrap;
+      }
+      .jpTimerDigit {
+        display: inline-block;
+        width: .65em;
+        height: 1.15em;
+        line-height: 1.15em;
+        text-align: center;
+        overflow: hidden;
+      }
+      .jpTimerDigitFace {
+        display: block;
+        width: 100%;
+        height: 1.15em;
+        line-height: 1.15em;
+      }
+      .jpTimerDigitReel {
+        display: block;
+        animation: jpTimerDigitRoll 340ms cubic-bezier(.22,.72,.25,1) both;
+      }
+      .jpTimerSuffix { line-height: 1.15; }
+      @keyframes jpTimerDigitRoll {
+        from { transform: translateY(0); }
+        to { transform: translateY(-50%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .jpTimerDigitReel {
+          animation: none;
+          transform: translateY(-50%);
+        }
+      }
+
       /* ✅ Smooth slow-spin (CSS marquee): move across full strip length (seamless with duplicated list) */
       @keyframes jpSlowMarquee {
         from { transform: translate3d(0px,0,0); }
-        to   { transform: translate3d(calc(var(--jpMarqueeDist) * -1),0,0); }
+        to   { transform: translate3d(var(--jpMarqueeDist),0,0); }
       }
 
       /* ✅ Rainbow glow animation */
       @keyframes jpRainbowShift { 0% { filter: hue-rotate(0deg); } 100% { filter: hue-rotate(360deg); } }
 
       /* ✅ Ticket glow tiers (used on .jpWheelItem and .jpEntryBox) */
+      .jpGlowGray { border-color: rgba(156,163,175,.52) !important; box-shadow: 0 0 0 1px rgba(156,163,175,.10); }
+      .jpGlowPink { border-color: rgba(244,114,182,.68) !important; box-shadow: 0 0 12px rgba(244,114,182,.20); }
       .jpGlowBlue { border-color: rgba(70, 140, 255, 0.40) !important; box-shadow: 0 0 0 1px rgba(70, 140, 255, 0.16), 0 0 14px rgba(70, 140, 255, 0.20); }
       .jpGlowPurple { border-color: rgba(170, 95, 255, 0.42) !important; box-shadow: 0 0 0 1px rgba(170, 95, 255, 0.16), 0 0 14px rgba(170, 95, 255, 0.22); }
       .jpGlowRed { border-color: rgba(255, 80, 100, 0.40) !important; box-shadow: 0 0 0 1px rgba(255, 80, 100, 0.14), 0 0 16px rgba(255, 80, 100, 0.20); }
@@ -3163,6 +3175,8 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       .jpGlowRainbow > * { position: relative; z-index: 1; }
 
       /* ✅ Entries: edge-only glow (no big rectangle aura) */
+.jpEntryBox.jpGlowGray,
+.jpEntryBox.jpGlowPink,
 .jpEntryBox.jpGlowBlue,
 .jpEntryBox.jpGlowPurple,
 .jpEntryBox.jpGlowRed,
@@ -3279,7 +3293,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         font-weight: 1000 !important;
         font-variant-numeric: tabular-nums;
       }
-      .jpBalanceValue .jpNearInlineIcon {
+      .jpBalanceValue .jpSolInlineIcon {
         width: 15px;
         height: 15px;
       }
@@ -3641,6 +3655,16 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         filter: blur(16px);
         animation: jpSettlingShimmer 2.2s ease-in-out infinite;
       }
+      .jpWheelLaunchOverlay{
+        position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+        pointer-events:none;z-index:1100;
+      }
+      @keyframes jpWaitingPop {
+        0% { transform:scale(1);opacity:1; }
+        45% { transform:scale(1.18);opacity:1; }
+        100% { transform:scale(.72);opacity:0; }
+      }
+      .jpWheelWaitPop { animation:jpWaitingPop ${WHEEL_WAIT_POP_MS}ms ease-out both; }
       .jpWheelSettlingLabel{
         position:relative;
         z-index:1;
@@ -3787,7 +3811,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
 .jpWheelMultPillOverlay{
   right: auto !important;
   top: 10px !important;
-  left: calc(50% + 75.0px - 6px) !important;
+  left: calc(50% + ${WHEEL_ITEM_W / 2}px - 6px) !important;
   transform: translateX(-100%) translateZ(0) !important;
   animation: jpMultIn 220ms ease-out both, jpMultPulse 1050ms ease-in-out 220ms infinite !important;
 }
@@ -3888,6 +3912,25 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       .jpWheelPfpFallback { width: 100%; height: 100%; background: linear-gradient(135deg, rgba(103, 65, 255, 0.4), rgba(0, 0, 0, 0)); }
       .jpWheelMeta { min-width: 0; display: flex; flex-direction: column; gap: 2px; position: relative; z-index: 1; }
       .jpWheelName { font-size: 12px; font-weight: 1000; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 88px; }
+      .jpWheelHeaderActions { display:flex; align-items:center; gap:10px; margin-left:auto; }
+      .jpVerifyTrigger { display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 10px;border:1px solid rgba(255,255,255,.12);border-radius:9px;background:#ffffff08;color:#c9c4da;font:inherit;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap; }
+      .jpVerifyTrigger svg {width:15px;height:15px;flex:none;}
+      .jpVerifyTrigger:hover {background:#ffffff12;border-color:#b7a0ff80;color:#fff;}
+      .jpWheelHeader {align-items:center;min-height:30px;}
+      @media(max-width:520px){.jpVerifyTrigger{height:28px;padding:0 8px;}.jpWheelHeaderActions{gap:7px;}}
+      .jpProofPanel {width:min(520px,calc(100vw - 28px)); max-height:85dvh; overflow:auto; box-sizing:border-box; margin:auto; padding:18px; border:1px solid rgba(149,122,255,.35); border-radius:16px; background:#171321; color:#fff; text-align:left; min-width:0; box-shadow:0 20px 64px #0009;}
+      .jpProofPanel::backdrop {background:rgba(0,0,0,.67);}
+      .jpProofTop {display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px;}
+      .jpProofClose {border:1px solid #ffffff20;background:#ffffff0b;color:white;border-radius:8px;padding:5px 10px;cursor:pointer;font-size:18px;line-height:1;}
+      .jpProofPanel .jpProofRow {font-size:12px;padding:7px 0;border-bottom:1px solid #ffffff0a;}
+      .jpProofPanel .jpProofHeading {font-size:14px;margin:0;}
+      .jpProofPanel details {margin-top:14px;}
+      .jpProofPanel button:focus-visible,.jpVerifyTrigger:focus-visible {outline:2px solid #b7a0ff;outline-offset:3px;}
+      .jpProofHeading { font-size:12px; font-weight:900; color:#cfc8ff; margin-bottom:8px; }
+      .jpProofRow { display:grid; grid-template-columns:minmax(105px, 1fr) minmax(0, 2fr); gap:10px; padding:4px 0; color:#a2a2a2; font-size:10px; align-items:start; }
+      .jpProofRow code { overflow-wrap:anywhere; white-space:normal; font:inherit; font-family:monospace; color:#e0d9ff; user-select:text; }
+      .jpProofPanel summary { color:#cfc8ff; cursor:pointer; font-size:11px; margin-top:8px; }
+      .jpTicketOdds { color:#cfc8ff; font-weight:800; font-size:10px; }
       .jpWheelAmt { font-size: 11px; color: #cfc8ff; opacity: 0.88; font-variant-numeric: tabular-nums; }
 
       .spHint { width: 100%; max-width: 520px; margin-top: 10px; font-size: 12px; color: #a2a2a2; text-align: center; }
@@ -3953,7 +3996,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       .jpEntryName { font-size: 12px; font-weight: 1000; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
       .jpEntryAmt { font-size: 11px; color: #cfc8ff; opacity: 0.9; font-weight: 900; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-      .spRefund {
+      .jpPendingReview {
         width: 100%;
         max-width: 520px;
         margin-top: 14px;
@@ -3968,6 +4011,32 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       .jpError { width: 100%; max-width: 520px; margin-top: 14px; font-size: 13px; font-weight: 900; color: #ff4d4f; text-align: center; }
 
       /* modal (win) */
+
+      .jpModal.jpVictory{max-width:390px;isolation:isolate;border-color:rgba(167,139,250,.52);background:radial-gradient(ellipse at 50% 0%,#332052 0%,#161329 46%,#0b101e 100%);box-shadow:0 24px 80px #000b,0 0 32px #8354dd30;max-height:calc(100dvh - 28px);overflow:auto;color:#f5f1ff}
+      .jpVictoryGlow{position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(ellipse at 50% 24%,#a78bfa25,transparent 55%)}
+      .jpModal.jpVictory { --jp-winner-background-opacity: .34; }
+      .jpVictoryBackground {
+        position:absolute;inset:0;z-index:-1;width:100%;height:100%;object-fit:cover;object-position:center;
+        border-radius:inherit;opacity:var(--jp-winner-background-opacity);pointer-events:none;user-select:none;
+      }
+      .jpVictoryBackground[hidden] { display:none!important; }
+      .jpModal .jpVictoryInner{padding:22px 20px 18px;align-items:center;gap:9px;text-align:center}
+      .jpVictoryBrand{display:flex;align-items:center;gap:8px;color:#c7b5ff;font-size:10px;letter-spacing:.18em;font-weight:900}
+      .jpVictoryBrand img{width:25px;height:25px;object-fit:contain}
+      .jpVictoryAvatar{position:relative;width:82px;height:82px;padding:4px;background:#17152c;border:1px solid #b69afa;border-radius:22px;box-shadow:0 0 0 4px #a78bfa20,0 0 24px #a78bfa35;margin:6px 0 2px;box-sizing:border-box}
+      .jpVictoryAvatar>img{width:100%;height:100%;object-fit:cover;border-radius:17px;display:block}
+      .jpVictoryLevel{position:absolute;right:-8px;top:-5px;padding:3px 7px;border-radius:999px;font-size:10px;font-weight:900;white-space:nowrap;background:#17152c}
+      .jpVictoryName{font-size:20px;font-weight:900;overflow-wrap:anywhere;max-width:100%}
+      .jpVictory h2{margin:0;font-size:15px;letter-spacing:.04em;color:#cbb9ff}
+      .jpVictoryRound{font-size:11px;color:#a9a5c1}
+      .jpVictoryPrize{width:100%;box-sizing:border-box;padding:14px 8px;border:1px solid #8b75ba55;border-radius:14px;background:#090e1c99;display:grid;gap:7px;margin-top:3px}
+      .jpVictoryPrize>span{font-size:11px;font-weight:700;color:#b9b2d1}
+      .jpVictoryPrize strong{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;font-size:clamp(22px,7vw,34px);font-variant-numeric:tabular-nums;color:#f1eaff;overflow-wrap:anywhere}
+      .jpVictoryPrize img{width:25px;height:25px;object-fit:contain}.jpVictoryPrize small{font-size:12px;color:#bcb2dc}
+      .jpVictoryBreakdown{width:100%;display:grid;gap:6px;color:#b9b2d1;font-size:12px}.jpVictoryBreakdown>div{display:flex;justify-content:space-between;gap:8px;text-align:left}.jpVictoryBreakdown b{color:#f5f1ff;text-align:right;overflow-wrap:anywhere}
+      .jpVictoryStatus{font-size:11px;color:#c3bad8;line-height:1.4}.jpModalBtn.jpVictoryClose{width:100%;background:linear-gradient(120deg,#5940a5,#7852bb);margin-top:4px}.jpVictoryClose:focus-visible{outline:2px solid #ddd0ff;outline-offset:3px}
+      @media(max-height:520px){.jpModal .jpVictoryInner{padding:12px 15px;gap:5px}.jpVictoryAvatar{width:58px;height:58px;margin:1px 0}.jpVictoryPrize{padding:8px}.jpVictoryName{font-size:17px}}
+
       .jpModalOverlay {
         position: fixed;
         inset: 0;
@@ -4016,107 +4085,6 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         color: #fff;
         font-weight: 1000;
         cursor: pointer;
-      }
-
-      /* ✅ Chatbar-style Profile Modal (matches ChatSidebar modal vibe) */
-      .jpProfileOverlay {
-        position: fixed;
-        inset: 0;
-        z-index: 12000;
-        background: rgba(0,0,0,0.55);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-        touch-action: none;
-      }
-      .jpProfileCard {
-        width: min(420px, 92vw);
-        border-radius: 18px;
-        border: 1px solid rgba(148,163,184,0.18);
-        background:
-          radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.18), transparent 55%),
-          radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.18), transparent 55%),
-          rgba(7, 12, 24, 0.98);
-        box-shadow: 0 24px 60px rgba(0,0,0,0.65);
-        overflow: hidden;
-      }
-      .jpProfileHeader {
-        padding: 14px 14px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        border-bottom: 1px solid rgba(148,163,184,0.14);
-        background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(255,255,255,0.00));
-      }
-      .jpProfileTitle {
-        font-weight: 950;
-        font-size: 14px;
-        letter-spacing: 0.2px;
-        color: #e5e7eb;
-      }
-      .jpProfileClose {
-        width: 34px;
-        height: 34px;
-        border-radius: 12px;
-        border: 1px solid rgba(148,163,184,0.18);
-        background: rgba(255,255,255,0.04);
-        color: #cbd5e1;
-        font-size: 16px;
-        cursor: pointer;
-      }
-      .jpProfileBody { padding: 14px; }
-      .jpProfileMuted { color: #94a3b8; font-size: 13px; }
-      .jpProfileTopRow{
-        display:flex;
-        gap:12px;
-        align-items:center;
-        margin-bottom: 12px;
-      }
-      .jpProfileAvatar{
-        width: 64px;
-        height: 64px;
-        border-radius: 16px;
-        border: 1px solid rgba(148,163,184,0.18);
-        object-fit: cover;
-        background: rgba(255,255,255,0.04);
-        flex: 0 0 auto;
-      }
-      .jpProfileAvatarFallback{
-        width: 64px;
-        height: 64px;
-        border-radius: 16px;
-        border: 1px solid rgba(148,163,184,0.18);
-        background: radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.22), transparent 55%),
-          radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.20), transparent 55%),
-          rgba(255,255,255,0.04);
-        flex: 0 0 auto;
-      }
-      .jpProfileName{
-        font-size: 16px;
-        font-weight: 950;
-        color: #e5e7eb;
-        line-height: 1.1;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .jpProfilePills{
-        margin-top: 8px;
-        display:flex;
-        gap:8px;
-        align-items:center;
-        flex-wrap: wrap;
-      }
-      .jpProfilePill{
-        font-size: 12px;
-        font-weight: 950;
-        padding: 4px 10px;
-        border-radius: 999px;
-        border: 1px solid rgba(148,163,184,0.18);
-        background: rgba(255,255,255,0.04);
-        color: #e5e7eb;
-        white-space: nowrap;
       }
 
       @media (max-width: 520px) {
@@ -4182,46 +4150,14 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
   white-space: nowrap;
   z-index: 5;
 }
-      .jpProfileStatsGrid{
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 10px;
-        margin-top: 10px;
-      }
-      .jpProfileStatBox{
-        padding: 10px 10px;
-        border-radius: 14px;
-        border: 1px solid rgba(148,163,184,0.14);
-        background: rgba(255,255,255,0.04);
-        overflow: hidden;
-      }
-      .jpProfileStatLabel{
-        font-size: 11px;
-        font-weight: 900;
-        color: #94a3b8;
-        letter-spacing: 0.2px;
-        margin-bottom: 4px;
-      }
-      .jpProfileStatValue{
-        font-size: 13px;
-        font-weight: 950;
-        color: #e5e7eb;
-        white-space: nowrap;
-        font-variant-numeric: tabular-nums;
-      }
-
-      @media (max-width: 520px){
-        .jpProfileStatsGrid{ gap: 8px; }
-        .jpProfileStatValue{ font-size: 12.5px; }
-      }
-/* ✅ inline NEAR unit (icon + number) */
-.jpNearInline{
+/* ✅ inline SOL unit (icon + number) */
+.jpSolInline{
   display:inline-flex;
   align-items:center;
   gap:6px;
   white-space:nowrap;
 }
-.jpNearInlineIcon{
+.jpSolInlineIcon{
   width:14px;
   height:14px;
   opacity:.95;
@@ -4229,32 +4165,6 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
   display:block;
   filter: drop-shadow(0px 2px 0px rgba(0,0,0,0.45));
 }
-/* ✅ Profile modal: level-colored glow via CSS vars */
-.jpProfileCard{
-  border: 1px solid var(--lvlBorder, rgba(148,163,184,0.18)) !important;
-  box-shadow:
-    0 24px 60px rgba(0,0,0,0.65),
-    0 0 0 1px rgba(255,255,255,0.04),
-    0 0 26px var(--lvlGlow, rgba(148,163,184,0.10)) !important;
-}
-
-/* PFP glow = level color */
-.jpProfileAvatar,
-.jpProfileAvatarFallback{
-  border: 1px solid var(--lvlBorder, rgba(148,163,184,0.18)) !important;
-  box-shadow:
-    0 0 0 3px var(--lvlGlow, rgba(148,163,184,0.12)),
-    0 14px 26px rgba(0,0,0,0.30) !important;
-}
-
-/* Level pill glow = level color */
-.jpProfilePill{
-  border: 1px solid var(--lvlBorder, rgba(148,163,184,0.18)) !important;
-  background: var(--lvlBg, rgba(255,255,255,0.04)) !important;
-  color: var(--lvlText, #e5e7eb) !important;
-  box-shadow: 0 0 16px var(--lvlGlow, rgba(148,163,184,0.14)) !important;
-}
-
 /* ✅ MOBILE SAFARI FIX: relax backface visibility to prevent intermittent culling */
 @media (max-width: 520px){
   .jpWheelReel,
@@ -4352,8 +4262,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           grid-template-areas:
             "top top"
             "main podium"
-            "entries entries"
-            "refund refund";
+            "entries entries";
           align-items: start;
           gap: 14px;
         }
@@ -4617,8 +4526,8 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
             0 12px 28px rgba(0,0,0,0.28) !important;
         }
 
-        .jpDesktopPodium .jpLastWinnerCard .jpNearInline,
-        .jpDesktopPodium .jpDegenCard .jpNearInline {
+        .jpDesktopPodium .jpLastWinnerCard .jpSolInline,
+        .jpDesktopPodium .jpDegenCard .jpSolInline {
           justify-content: center;
           min-height: 30px;
           padding: 7px 11px;
@@ -4654,11 +4563,6 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           min-height: 54px;
         }
 
-        .spRefund {
-          grid-area: refund;
-          max-width: none;
-          width: 100%;
-        }
       }
 
       /* ✅ Desktop podium scale pass: keeps mobile untouched, fixes PC proportions. */
@@ -4675,8 +4579,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           grid-template-areas:
             "top top"
             "main podium"
-            "entries entries"
-            "refund refund";
+            "entries entries";
           gap: clamp(10px, 1vw, 14px);
           align-items: start;
         }
@@ -4684,7 +4587,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         .jpPanel,
         .jpTopBar,
         .jpEntriesCard,
-        .spRefund,
+        .jpPendingReview,
         .jpDesktopPodium {
           min-width: 0;
         }
@@ -4798,8 +4701,8 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           font-size: clamp(13px, 1.05vw, 15px) !important;
         }
 
-        .jpDesktopPodium .jpLastWinnerCard .jpNearInline,
-        .jpDesktopPodium .jpDegenCard .jpNearInline {
+        .jpDesktopPodium .jpLastWinnerCard .jpSolInline,
+        .jpDesktopPodium .jpDegenCard .jpSolInline {
           min-height: 28px;
           padding: 6px 10px;
           font-size: 13px;
@@ -4844,8 +4747,8 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           height: 56px !important;
         }
 
-        .jpDesktopPodium .jpLastWinnerCard .jpNearInline,
-        .jpDesktopPodium .jpDegenCard .jpNearInline {
+        .jpDesktopPodium .jpLastWinnerCard .jpSolInline,
+        .jpDesktopPodium .jpDegenCard .jpSolInline {
           min-height: 26px;
           padding: 5px 9px;
           font-size: 12px;
@@ -5022,13 +4925,13 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           gap: 8px !important;
         }
 
-        .jpDesktopPodium .jpNearInline,
+        .jpDesktopPodium .jpSolInline,
         .jpDesktopPodium .jpPctPill {
           margin-left: auto !important;
           margin-right: auto !important;
         }
 
-        .jpDesktopPodium .jpDegenCard .jpNearInline {
+        .jpDesktopPodium .jpDegenCard .jpSolInline {
           background: rgba(255,255,255,0.055) !important;
           border-color: rgba(255,255,255,0.12) !important;
           box-shadow: inset 0 1px 0 rgba(255,255,255,0.06) !important;
@@ -5122,7 +5025,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           max-width: 190px !important;
         }
 
-        .jpEntryAmt .jpNearInline {
+        .jpEntryAmt .jpSolInline {
           min-height: 24px;
           padding: 4px 7px;
           border-radius: 999px;
@@ -5331,7 +5234,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           box-shadow: inset 0 1px 0 rgba(255,255,255,0.05) !important;
         }
 
-        .jpBalanceValue .jpNearInlineIcon {
+        .jpBalanceValue .jpSolInlineIcon {
           width: 14px !important;
           height: 14px !important;
         }
@@ -5595,7 +5498,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           font-size: 10.5px !important;
         }
 
-        .jpEntryAmt .jpNearInline {
+        .jpEntryAmt .jpSolInline {
           min-height: 22px !important;
           padding: 3px 6px !important;
           border-radius: 999px !important;
@@ -5732,7 +5635,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           margin: 0 auto !important;
         }
 
-        .jpDesktopPodium .jpNearInline,
+        .jpDesktopPodium .jpSolInline,
         .jpDesktopPodium .jpPctPill {
           min-height: 26px !important;
           padding: 5px 8px !important;
@@ -5741,7 +5644,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           margin-right: auto !important;
         }
 
-        .spRefund {
+        .jpPendingReview {
           border-radius: 20px !important;
         }
       }
@@ -5804,7 +5707,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           box-shadow: none !important;
         }
 
-        .jpBalanceValue .jpNearInlineIcon {
+        .jpBalanceValue .jpSolInlineIcon {
           width: 15px !important;
           height: 15px !important;
         }
@@ -6128,6 +6031,20 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           0 0 18px rgba(149,122,255,0.24);
       }
 
+      /* A single compositor layer moves the strip; avoid hundreds of tile layers. */
+      .jpWheelOuter .jpWheelWrap.jpWheelMoving,
+      .jpWheelOuter .jpWheelWrapSettling { perspective:none; }
+      .jpWheelOuter .jpWheelMoving .jpWheelReel,
+      .jpWheelOuter .jpWheelWrapSettling .jpWheelReel { transform-style:flat; }
+      .jpWheelOuter .jpWheelMoving .jpWheelItem,
+      .jpWheelOuter .jpWheelWrapSettling .jpWheelItem { transform:none!important; filter:none!important; animation:none!important; box-shadow:none!important; backface-visibility:visible; }
+      .jpWheelOuter .jpWheelMoving .jpWheelItem::before,
+      .jpWheelOuter .jpWheelMoving .jpWheelItem::after,
+      .jpWheelOuter .jpWheelWrapSettling .jpWheelItem::before { animation:none!important; display:none; }
+      .jpWheelOuter .jpWheelMoving .jpWheelPfpWrap,
+      .jpWheelOuter .jpWheelWrapSettling .jpWheelPfpWrap {box-shadow:none;}
+      .jpWheelSettlingFx {backdrop-filter:none!important;-webkit-backdrop-filter:none!important;animation:none!important;background:rgba(12,9,24,.38);}
+      .jpWheelSettlingGlow {display:none;}
       .jpWheelOuter .jpWheelName,
       .jpWheelOuter .jpWheelAmt{
         text-shadow: 0 1px 8px rgba(0,0,0,0.55);
@@ -6161,9 +6078,9 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         }
 
         .jpWheelOuter .jpWheelItem{
-          width: 150px !important;
-          min-width: 150px !important;
-          max-width: 150px !important;
+          width: ${WHEEL_ITEM_W}px !important;
+          min-width: ${WHEEL_ITEM_W}px !important;
+          max-width: ${WHEEL_ITEM_W}px !important;
           height: 68px !important;
           min-height: 68px !important;
           max-height: 68px !important;
@@ -6205,12 +6122,12 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         }
 
         .jpWheelMultPillOverlay{
-          left: calc(50% + 75px - 6px) !important;
+          left: calc(50% + ${WHEEL_ITEM_W / 2}px - 6px) !important;
         }
       }
 
 
-        /* ✅ Mobile fix: keep NEAR icon visible inside the wager amount input. */
+        /* ✅ Mobile fix: keep SOL icon visible inside the wager amount input. */
         @media (max-width: 767px) {
           .jpInputIconWrap {
             overflow: visible !important;
@@ -6249,7 +6166,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           }
         }
 
-        /* ✅ Mobile fix: keep NEAR icon visible beside Your Wager amount */
+        /* ✅ Mobile fix: keep SOL icon visible beside Your Wager amount */
         @media (max-width: 680px) {
           .spTileYourWager,
           .spTileYourWager .spInner,
@@ -6306,6 +6223,159 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
           }
         }
 
+      /* Ticket tier: apply consistently after desktop/mobile overrides. */
+      .jpWheelOuter .jpWheelItem.jpGlowGray, .jpEntryBox.jpGlowGray {border-color:rgba(156,163,175,.68)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowGray {background:linear-gradient(145deg,rgba(156,163,175,.15),rgba(10,9,18,.94) 75%)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowPurple, .jpEntryBox.jpGlowPurple {border-color:rgba(170,95,255,.68)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowPurple {background:linear-gradient(145deg,rgba(170,95,255,.15),rgba(10,9,18,.94) 75%)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowPink, .jpEntryBox.jpGlowPink {border-color:rgba(244,114,182,.68)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowPink {background:linear-gradient(145deg,rgba(244,114,182,.15),rgba(10,9,18,.94) 75%)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowRed, .jpEntryBox.jpGlowRed {border-color:rgba(255,80,100,.68)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowRed {background:linear-gradient(145deg,rgba(255,80,100,.15),rgba(10,9,18,.94) 75%)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowGold, .jpEntryBox.jpGlowGold {border-color:rgba(255,200,70,.68)!important;}
+      .jpWheelOuter .jpWheelItem.jpGlowGold {background:linear-gradient(145deg,rgba(255,200,70,.15),rgba(10,9,18,.94) 75%)!important;}
+      /* Stable layout: fixed-width tiles never flex-shrink as the long strip mounts. */
+      .jpWheelOuter .jpWheelWrap {perspective:none!important;}
+      .jpWheelOuter .jpWheelReel {width:max-content;transform-style:flat!important;}
+      .jpWheelOuter .jpWheelItem {flex:0 0 auto;transform:none!important;}
+      .jpWheelOuter .jpWheelItem.jpWheelWinnerExpand {
+        z-index:5;transform:scale(1.16)!important;transform-origin:center;
+        transition:transform 420ms cubic-bezier(.2,.75,.25,1);
+      }
+      @media(prefers-reduced-motion:reduce){.jpWheelOuter .jpWheelItem.jpWheelWinnerExpand{transition:none!important;}}
+      /* DRIPZ signature tickets — vertical artwork, fixed horizontal reel geometry. */
+      .jpWheelOuter .jpWheelWrap {height: 192px !important;}
+      .jpWheelOuter .jpWheelReel {top: 16px !important; gap: 10px !important; left: 10px !important;}
+      .jpWheelOuter .jpWheelItem {
+        width: ${WHEEL_ITEM_W}px !important; min-width:${WHEEL_ITEM_W}px !important; max-width:${WHEEL_ITEM_W}px !important;
+        height: 160px !important; min-height:160px !important; max-height:160px !important;
+        border-radius: 11px !important; padding: 0 !important; gap:0 !important;
+        display:block !important; position:relative; overflow:hidden !important;
+        isolation:isolate; flex:0 0 auto;
+        background: radial-gradient(ellipse at 50% 37%,var(--jp-accent-soft,#29233c),transparent 58%),linear-gradient(145deg,#1c1b2a,#10121e 75%) !important;
+      }
+      .jpWheelOuter .jpWheelItem.jpGlowGray {--jp-accent:#9ca3af;--jp-accent-soft:#9ca3af22;}
+      .jpWheelOuter .jpWheelItem.jpGlowPurple {--jp-accent:#aa5fff;--jp-accent-soft:#aa5fff33;}
+      .jpWheelOuter .jpWheelItem.jpGlowPink {--jp-accent:#f472b6;--jp-accent-soft:#f472b633;}
+      .jpWheelOuter .jpWheelItem.jpGlowRed {--jp-accent:#ff5064;--jp-accent-soft:#ff506433;}
+      .jpWheelOuter .jpWheelItem.jpGlowGold {--jp-accent:#ffc846;--jp-accent-soft:#ffc84633;}
+      .jpWheelOuter .jpWheelItem::before,.jpWheelOuter .jpWheelItem::after {display:none!important;}
+      .jpWheelOuter .jpSignatureDrip {position:absolute;top:0;left:0;width:100%;height:42px;color:var(--jp-accent,#9ca3af);opacity:.78;pointer-events:none;z-index:1;}
+      .jpWheelOuter .jpSignatureWatermark {position:absolute;width:98px;height:98px;object-fit:contain;top:25px;left:calc(50% - 49px);opacity:.10;pointer-events:none;}
+      .jpWheelOuter .jpWheelPfpWrap {position:absolute!important;top:30px;left:calc(50% - 28px);width:56px!important;height:56px!important;min-width:56px!important;border:0;background:none;overflow:visible!important;border-radius:50%!important;z-index:2;box-shadow:none;}
+      .jpWheelOuter .jpWheelPfpInner {width:100%;height:100%;box-sizing:border-box;border:2px solid var(--jp-accent,#9ca3af);border-radius:50%;overflow:hidden;background:#222337;}
+      .jpWheelOuter .jpWheelPfp,.jpWheelOuter .jpWheelPfpFallback {width:100%!important;height:100%!important;min-width:0!important;border-radius:50%!important;object-fit:cover;}
+      .jpWheelOuter .jpWheelPfpFallback {display:grid;place-items:center;color:#fff;font-size:24px;font-weight:900;}
+      .jpWheelOuter .jpWheelMeta {position:absolute;top:93px;left:10px;right:10px;bottom:8px;display:flex;flex-direction:column;align-items:stretch!important;text-align:center!important;gap:5px;z-index:2;}
+      .jpWheelOuter .jpWheelTopRow {display:block;min-width:0;}
+      .jpWheelOuter .jpWheelName {font-size:12px!important;font-weight:850;line-height:15px;max-width:100%!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;}
+      .jpWheelOuter .jpSignatureWager {display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;min-height:0;border:1px solid var(--jp-accent-soft,#ffffff22);border-radius:7px;background:#090b14bb;gap:2px;}
+      .jpWheelOuter .jpWheelAmt {display:flex;justify-content:center;align-items:center;font-size:13px!important;font-weight:850;color:#fff;opacity:1;line-height:15px;white-space:nowrap;}
+      .jpWheelOuter .jpSignatureOdds {color:var(--jp-accent,#cfc8ff);font-size:10px;font-weight:750;line-height:12px;}
+      .jpWheelOuter .jpSignatureWaiting {font-size:11px;color:#a2a2b8;}
+
+      .jpWheelOuter .jpWheelWrap::before {content:"";position:absolute;bottom:1px;left:50%;transform:translateX(-50%);border-left:8px solid transparent;border-right:8px solid transparent;border-bottom:12px solid #e5dfff;z-index:6;pointer-events:none;}
+      .jpWheelOuter .jpWheelMultPillOverlay {top: 3px!important;}
+      /* Neon Impact: fixed reel geometry, glossy liquid, one animated winner overlay. */
+      .jpWheelOuter .jpWheelItem.jpGlowGray {--jp-accent:#cbd5e1;--jp-accent-soft:#cbd5e126;}
+      .jpWheelOuter .jpWheelItem.jpGlowPurple {--jp-accent:#aa5fff;--jp-accent-soft:#aa5fff26;}
+      .jpWheelOuter .jpWheelItem.jpGlowPink {--jp-accent:#ff36e8;--jp-accent-soft:#ff36e826;}
+      .jpWheelOuter .jpWheelItem.jpGlowRed {--jp-accent:#ff526e;--jp-accent-soft:#ff526e26;}
+      .jpWheelOuter .jpWheelItem.jpGlowGold {--jp-accent:#ffcd35;--jp-accent-soft:#ffcd3526;}
+      .jpWheelOuter .jpWheelItem[class*="jpGlow"] {border:1px solid var(--jp-accent)!important;background:radial-gradient(ellipse at 50% 26%,var(--jp-accent-soft),transparent 66%),linear-gradient(160deg,#151320,#080911 70%,var(--jp-accent-soft))!important;box-shadow:inset 0 0 8px var(--jp-accent-soft),0 0 8px var(--jp-accent-soft)!important;}
+      .jpWheelOuter .jpSignatureDrip {height:42px;opacity:1;filter:drop-shadow(0 2px 2px var(--jp-accent));}
+      .jpWheelOuter .jpSignatureDrip path:first-child {fill:currentColor;}
+      .jpWheelOuter .jpSignatureDrip::after {content:none;}
+      .jpWheelOuter .jpSignatureWatermark {opacity:.045;}
+      .jpWheelOuter .jpSignatureWager {border-color:var(--jp-accent)!important;background:linear-gradient(180deg,#11101bdd,#090911ee);box-shadow:inset 0 0 8px var(--jp-accent-soft);}
+      .jpWheelOuter .jpWheelPfpInner {box-shadow:0 0 8px var(--jp-accent-soft);}
+
+      .jpWheelOuter .jpWheelMoving .jpSignatureDrip,.jpWheelOuter .jpWheelWrapSettling .jpSignatureDrip {filter:none;}
+      .jpWheelOuter .jpWheelMoving .jpWheelItem[class*="jpGlow"] {box-shadow:none!important;}
+      .jpWheelOuter .jpNeonImpact {position:absolute;left:50%;top:16px;width:${WHEEL_ITEM_W}px;height:160px;transform:translateX(-50%);z-index:8;pointer-events:none;color:#fff;}
+
+
+
+
+
+
+
+
+
+
+      /* Sculpted liquid metal and extruded neon ticket frames. Geometry unchanged. */
+      .jpWheelOuter .jpWheelItem[class*="jpGlow"] {border:2px solid var(--jp-accent)!important;border-radius:14px!important;background:radial-gradient(ellipse at 50% 12%,var(--jp-accent-soft),transparent 60%),linear-gradient(112deg,#ffffff09 0%,transparent 24%,transparent 75%,#ffffff08 100%),linear-gradient(180deg,#151421,#080910 67%,#161221)!important;box-shadow:inset 0 0 0 1px #ffffff70,inset 0 0 9px var(--jp-accent),inset 0 -5px 0 #0009,0 3px 0 #080710,0 5px 0 var(--jp-accent-soft),0 0 12px var(--jp-accent-soft)!important;}
+      .jpWheelOuter .jpWheelItem[class*="jpGlow"]::before {display:block!important;content:"";position:absolute;inset:2px;padding:0;border:1px solid #ffffff38;border-radius:10px;background:linear-gradient(105deg,#ffffff18,transparent 12%,transparent 88%,#ffffff12);mask:none;-webkit-mask:none;pointer-events:none;z-index:0;}
+      .jpWheelOuter .jpWheelItem[class*="jpGlow"]::after {display:block!important;content:"";position:absolute;left:0;right:0;top:32%;height:43%;background:linear-gradient(90deg,#fff 0%,transparent 2%,transparent 98%,#fff 100%);opacity:.55;pointer-events:none;z-index:1;}
+      .jpWheelOuter .jpSignatureDrip {height:36px;filter:drop-shadow(0 3px 2px #000c) drop-shadow(0 0 4px var(--jp-accent));}
+      .jpWheelOuter .jpSignatureDrip path:first-child {fill:currentColor;}
+      .jpWheelOuter .jpWheelPfpInner {border:2px solid var(--jp-accent);box-shadow:0 0 0 1px #ffffff7a,0 3px 0 #05040a,0 0 12px var(--jp-accent-soft);}
+      .jpWheelOuter .jpSignatureWager {border:1px solid var(--jp-accent)!important;border-radius:9px;background:linear-gradient(180deg,#ffffff0e,#080911 48%,#151421);box-shadow:inset 0 1px 0 #ffffff50,inset 0 -2px 0 #0009,0 2px 0 #0009;}
+      .jpWheelOuter .jpSignatureOdds {color:#e6e2ef;font-size:10px;}
+
+      .jpWheelOuter .jpWheelMoving .jpWheelItem[class*="jpGlow"],.jpWheelOuter .jpWheelWrapSettling .jpWheelItem[class*="jpGlow"] {box-shadow:inset 0 0 0 1px #ffffff55,inset 0 -3px 0 #0008!important;}
+      .jpWheelOuter .jpWheelMoving .jpSignatureDrip,.jpWheelOuter .jpWheelWrapSettling .jpSignatureDrip {filter:none;}
+
+
+
+
+
+
+
+
+      /* Compact neutral spinner housing; ticket tier colors remain independent. */
+      .jpWheelOuter .jpWheelWrap {
+        border:1px solid #394659!important;
+        background:linear-gradient(180deg,#202b3b 0%,#101722 8%,#080c14 24%,#080c14 78%,#131d2b 94%,#222d3c 100%)!important;
+        box-shadow:inset 0 1px 0 #b8cbe52b,inset 0 -2px 0 #829bb51c,0 3px 9px #0005,0 0 15px #9fbde51a!important;
+      }
+      .jpWheelOuter .jpWheelWrapSettling::after {box-shadow:inset 0 0 0 1px #a5bed51a;}
+      .jpWheelOuter .jpWheelMarkerArrow {border-top-color:#c4d3e7;filter:drop-shadow(0 1px 3px #9db8d54d);}
+      .jpWheelOuter .jpWheelWrap::before {border-bottom-color:#c4d3e7;}
+      .jpWheelOuter .jpWheelSettlingFx {background:#0c142060!important;}
+
+      /* Typography-only multiplier: no frame, tint, lightning or particles. */
+      .jpMultiplierType {
+        position:absolute;left:50%;top:58%;width:max-content;max-width:${WHEEL_ITEM_W}px;
+        white-space:nowrap;text-align:center;line-height:1.05;
+        font-size:clamp(25px,3vw,35px);font-weight:1000;font-style:italic;
+        letter-spacing:-1.5px;font-variant-numeric:tabular-nums;
+        color:#fff;text-shadow:0 1px 0 #d2d2db,0 2px 0 #777786,0 3px 0 #343443,0 5px 7px #000,2px 0 3px #000,-2px 0 3px #000;
+        transform-origin:center;animation:jpMultiplierTypeMotion 2500ms both;
+      }
+      @keyframes jpMultiplierTypeMotion {
+        0% {opacity:0;transform:translate(-50%,-175%) scale(1.35);}
+        12% {opacity:1;transform:translate(-50%,-50%) scale(1.2,.8);}
+        14% {transform:translate(-50%,-50%) scale(1);}
+        25%,45%,65% {transform:translate(-50%,-50%) scale(1.12);}
+        35%,55%,70% {transform:translate(-50%,-50%) scale(.97);}
+        79% {transform:translate(-50%,-50%) scale(1.55);}
+        90% {transform:translate(-50%,-50%) scale(1.25);}
+        100% {opacity:1;transform:translate(-50%,-50%) scale(1.22);}
+      }
+      @media(prefers-reduced-motion:reduce){.jpMultiplierType{animation:none;transform:translate(-50%,-50%);}}
+      .jpWheelOuter .jpSignatureWaiting {visibility:hidden;}
+      .jpWheelOuter .jpWheelMeta {gap:8px!important;}
+      .jpWheelOuter .jpSignatureWager {flex:0 0 26px;min-height:26px;}
+      .jpWheelOuter .jpWheelTotalLabel {font-size:8px;line-height:8px;font-weight:750;letter-spacing:.025em;color:#d7cfff;white-space:nowrap;}
+      .jpWheelOuter .jpSignatureWager:has(.jpWheelTotalLabel) {gap:0;}
+      .jpWheelOuter .jpSignatureWager:has(.jpWheelTotalLabel) .jpWheelAmt {line-height:13px;}
+
+      /* Keep the progressive jackpot popovers above both spinner renderers. */
+      .jpCumRow { position: relative !important; z-index: 35 !important; overflow: visible !important; isolation: isolate; }
+      .jpCumPill, .jpCumInfoWrap { overflow: visible !important; }
+      .jpCumPill.jpCumInfoOpen { z-index: 2 !important; }
+      .jpCumInfoWrap { position: relative !important; z-index: 80 !important; }
+      .jpCumInfoPop { z-index: 9999 !important; }
+      .jpWheelOuter { position: relative !important; z-index: 0 !important; isolation: isolate; }
+
+      /* Optional cylinder view; the original 2D layout is untouched. */
+      .jpWheelOuter .jpWheelWrap[data-cylinder-ready="true"] > .jpWheelReel {opacity:0!important;pointer-events:none;}
+      .jpWheelOuter .jpCylinderLayer {position:absolute;inset:0;z-index:3;overflow:hidden;pointer-events:none;isolation:isolate;contain:layout paint;}
+      .jpWheelOuter .jpCylinderLayer .jpWheelItem.jpCylinderCard {position:absolute!important;margin:0!important;transform:var(--jp-cylinder-transform)!important;transform-origin:center!important;transition:none!important;backface-visibility:hidden!important;}
+      .jpWheelOuter .jpWheelWrap[data-cylinder-ready="true"] {background:radial-gradient(ellipse at 50% 50%,#19283b 0%,#080c14 72%)!important;box-shadow:inset 0 2px 0 #9db8d544,inset 0 -3px 0 #9db8d533,0 3px 12px #0007!important;}
+@media(prefers-reduced-motion:reduce){.jpWheelReel{animation:none!important;}}
+
 `,
     []
   );
@@ -6337,29 +6407,148 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       />
 
       <div style={{ position: "relative", zIndex: 2 }}>
-    <div className={styles.homeWrap}>
-      <style>{css}</style>
+    <div className={styles.homeWrap} data-dripz-weather-region="page" data-dripz-weather-position="relative">
+      <SeasonalBackdrop />
+      <style>{css + `
 
-      <div className="jpOuter">
+.jpLuxShowcase{grid-area:podium;display:grid;gap:10px;width:100%;max-width:520px;min-width:0;align-self:center;justify-self:stretch;box-sizing:border-box}
+.jpLuxTile{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:8px 5px 10px;background:#141522;border:1px solid #343047;border-radius:12px;box-sizing:border-box;min-width:0}
+.jpLuxSpot{--accent:#e7b94e;--top:#5d4c2b;--front:#30291f;display:flex;flex-direction:column;align-items:center;min-width:0;position:relative;padding:5px 3px 0;text-align:center;background:radial-gradient(ellipse at 50% 40%,color-mix(in srgb,var(--accent) 12%,transparent),transparent 73%);box-sizing:border-box}
+.jpLuxSpot.purple{--accent:#bba0ff;--top:#49335e;--front:#2b203d}.jpLuxSpot.blue{--accent:#65caff;--top:#23485e;--front:#1d3040}
+.jpLuxLabel{color:var(--accent);font-size:clamp(9px,1vw,11px);font-weight:800;text-transform:uppercase;line-height:1.15;min-height:25px;display:flex;align-items:center;justify-content:center}
+.jpLuxAvatarWrap{position:relative;width:52px;height:52px;margin:3px auto 12px;flex:none}.jpLuxAvatarButton{display:block;border:1.6px solid var(--accent);border-radius:50%;width:100%;height:100%;padding:0;overflow:hidden;background:#202337;cursor:pointer;box-sizing:border-box}.jpLuxAvatarButton:disabled{cursor:default}.jpLuxAvatar{display:block;width:100%;height:100%;object-fit:cover}.jpLuxAvatarButton:disabled .jpLuxAvatar{object-fit:contain;padding:5px;box-sizing:border-box}.jpLuxLevel{position:absolute;top:-5px;right:-14px;z-index:2;white-space:nowrap;font-size:9px;font-weight:900;padding:1px 5px;border-radius:5px;background:#151522;pointer-events:none}
+.jpLuxName{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:none;border:0;padding:0;color:#f1eff8;font-size:11px;font-weight:800;line-height:16px;cursor:pointer}.jpLuxName:disabled{cursor:default}.jpLuxDetail{font-size:9px;color:#aaa6bb;line-height:13px;min-height:13px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px}
+.jpLuxPlatform{width:95%;margin-top:auto;position:relative;padding-top:10px;padding-bottom:5px;box-sizing:border-box}.jpLuxPlatform::before{content:"";position:absolute;top:0;left:0;right:0;height:11px;background:var(--top);clip-path:polygon(12% 0,88% 0,100% 100%,0 100%);border-bottom:1px solid var(--accent)}.jpLuxPlatform::after{content:"";position:absolute;bottom:0;left:-3%;width:106%;height:5px;background:#302b40;border-radius:1px}.jpLuxFace{height:35px;display:flex;align-items:center;justify-content:center;gap:4px;background:linear-gradient(180deg,var(--front),#111321);border:1px solid #454052;border-top-color:var(--accent);box-sizing:border-box;color:var(--accent);font-size:clamp(10px,1.1vw,14px);font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap}.jpLuxFace img{width:13px;height:13px;object-fit:contain}
+@media(max-width:720px){.jpLuxShowcase{max-width:none;align-self:stretch}.jpLuxLabel{font-size:10px}.jpLuxFace{font-size:13px}}
+
+/* DRIPZ — refined wager controls. Paint-only overrides; original geometry stays intact. */
+.jpControlsRow .jpInputIconWrap {
+  background: linear-gradient(180deg,rgba(8,6,20,.66),rgba(103,65,255,.10)) !important;
+  border-color: rgba(149,122,255,.38) !important;
+  box-shadow: inset 0 2px 5px #0006,inset 0 -1px 0 #957aff22,0 2px 7px #0003 !important;
+  transition: border-color .18s ease,box-shadow .18s ease,background .18s ease;
+}
+.jpControlsRow .jpInputIconWrap:focus-within {
+  border-color: #a68aff !important;
+  box-shadow: inset 0 2px 5px #0005,0 0 0 2px #957aff26,0 0 14px #6741ff30 !important;
+}
+.jpControlsRow .jpInput {
+  font-variant-numeric: tabular-nums;
+  caret-color: #bcaaff;
+  text-shadow: 0 1px 2px #0005;
+}
+.jpControlsRow .jpInput::placeholder {color:#cfc8ff80;}
+.jpControlsRow .jpBalanceValue {
+  text-shadow:0 1px 3px #0009,0 0 10px #957aff33;
+  font-variant-numeric:tabular-nums;
+}
+.jpControlsRow .jpBalanceValue .jpSolInlineIcon {
+  filter:drop-shadow(0 1px 3px #6741ff66);
+}
+.jpControlsRow .jpBetUsdText {
+  font-variant-numeric:tabular-nums;
+  opacity:.9 !important;
+}
+.jpControlsRow .jpChipOuter,.jpControlsRow .jpPlaceOuter {
+  background:linear-gradient(180deg,#957aff24,#6741ff08) !important;
+  border-color:#957aff48 !important;
+  box-shadow:inset 0 1px 0 #ffffff10,0 3px 6px #0005 !important;
+}
+.jpControlsRow .jpChipInner,.jpControlsRow .jpPlaceInner {
+  box-shadow:inset 0 1px 4px #0006;
+}
+.jpControlsRow .jpChipBtn,.jpControlsRow .jpPlaceBtn {
+  position:relative;
+  overflow:hidden;
+  font-variant-numeric:tabular-nums;
+  text-shadow:0 1px 2px #0007;
+  transition:filter .16s ease,transform .13s ease,box-shadow .16s ease,border-color .16s ease;
+  -webkit-tap-highlight-color:transparent;
+}
+.jpControlsRow .jpChipBtn {
+  background:linear-gradient(180deg,rgba(149,122,255,.30),rgba(103,65,255,.19) 48%,rgba(103,65,255,.26)) !important;
+  border-color:#957aff66 !important;
+  box-shadow:inset 0 1px 0 #ffffff24,inset 0 -2px 0 #0004,0 2px 4px #0004 !important;
+}
+.jpControlsRow .jpPlaceBtn {
+  background:linear-gradient(180deg,rgba(149,122,255,.75),rgba(103,65,255,.65) 49%,rgba(103,65,255,.48)) !important;
+  border-color:#b29aff99 !important;
+  box-shadow:inset 0 1px 0 #ffffff45,inset 0 -2px 0 #0005,0 2px 5px #0005 !important;
+}
+.jpControlsRow .jpPlaceGlow {
+  inset:0 !important;
+  height:auto !important;
+  background:linear-gradient(115deg,transparent 30%,#ffffff24 48%,transparent 65%) !important;
+  transform:translateX(-120%);
+  opacity:0;
+  transition:transform .45s ease,opacity .2s ease;
+}
+@media(hover:hover) and (pointer:fine) {
+  .jpControlsRow .jpInputIconWrap:hover:not(:focus-within) {border-color:#957aff99 !important;}
+  .jpControlsRow .jpChipBtn:hover:not(:disabled),
+  .jpControlsRow .jpPlaceBtn:hover:not(:disabled) {
+    filter:brightness(1.13);
+    border-color:#c5b4ff !important;
+  }
+  .jpControlsRow .jpPlaceBtn:hover:not(:disabled) .jpPlaceGlow {
+    transform:translateX(120%);opacity:1;
+  }
+}
+.jpControlsRow .jpChipBtn:active:not(:disabled),
+.jpControlsRow .jpPlaceBtn:active:not(:disabled) {
+  transform:translateY(1px);
+  filter:brightness(.91);
+  box-shadow:inset 0 2px 5px #0007 !important;
+}
+.jpControlsRow .jpChipBtn:focus-visible,
+.jpControlsRow .jpPlaceBtn:focus-visible {
+  outline:2px solid #c5b4ff;
+  outline-offset:2px;
+}
+.jpControlsRow .jpChipBtn:disabled,.jpControlsRow .jpPlaceBtn:disabled {
+  opacity:.55;
+  filter:saturate(.7);
+  cursor:not-allowed;
+}
+.jpControlsRow .jpPlaceBtn[aria-busy="true"] .jpPlaceGlow {
+  opacity:.8;
+  animation:jpControlBusySweep 1.6s linear infinite;
+}
+@keyframes jpControlBusySweep {
+  from {transform:translateX(-120%);}
+  to {transform:translateX(120%);}
+}
+@media(prefers-reduced-motion:reduce) {
+  .jpControlsRow .jpInputIconWrap,.jpControlsRow .jpChipBtn,
+  .jpControlsRow .jpPlaceBtn,.jpControlsRow .jpPlaceGlow {
+    transition:none !important;animation:none !important;
+  }
+  .jpControlsRow .jpChipBtn:active:not(:disabled),
+  .jpControlsRow .jpPlaceBtn:active:not(:disabled) {transform:none;}
+}
+
+`}</style>
+
+      <div className="jpOuter" data-dripz-weather-content>
         <div className="jpInner">
-          <div className="jpPanel">
+          <div data-dripz-weather-surface="jackpot-controls" className="jpPanel">
             <div className="jpPanelInner">
               <div className="jpControlsRow">
                 <div className="jpInputWrap">
                   <div className="jpInputLabel jpBalanceInGame">
-                    {signedAccountId ? (
+                    {walletAddress ? (
                       <span className="jpBalanceValue">
                         <img
-                          src={NEAR2_SRC}
-                          className="jpNearInlineIcon"
-                          alt="NEAR"
+                          src={SOLANA_SRC}
+                          className="jpSolInlineIcon"
+                          alt="SOL"
                           draggable={false}
                           onError={(e) => {
                             (e.currentTarget as HTMLImageElement).style.display =
                               "none";
                           }}
                         />
-                        <strong>{balanceNear}</strong>
+                        <strong>{balanceSol}</strong>
                       </span>
                     ) : (
                       <span className="jpBalanceValue">Connect wallet</span>
@@ -6367,12 +6556,12 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
 
                     <span className="jpBetUsdText">
                       {(() => {
-                        const n = Number(amountNear || "0");
+                        const n = Number(amountSol || "0");
                         if (!Number.isFinite(n) || n <= 0) return "~$0.00";
-                        if (!nearUsd || nearUsd <= 0) return "~$—";
-                        const usd = n * nearUsd;
+                        if (!solUsd || solUsd <= 0) return "~$—";
+                        const usd = n * solUsd;
                         if (!Number.isFinite(usd)) return "~$—";
-                        return `~$${usd.toFixed(2)}`;
+                        return solUsd ? `~$${usd.toFixed(2)}` : "~$—";
                       })()}
                     </span>
                   </div>
@@ -6393,9 +6582,9 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                       }}
                     >
                       <img
-                        src={NEAR2_SRC}
+                        src={SOLANA_SRC}
                         className="jpInputIcon"
-                        alt="NEAR"
+                        alt="SOL"
                         onError={(e) => {
                           (e.currentTarget as HTMLImageElement).style.display =
                             "none";
@@ -6405,11 +6594,13 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
 
                     <input
                       className="jpInput"
-                      placeholder={minNear}
-                      value={amountNear}
+                      aria-label="Wager amount in SOL"
+                      placeholder={minSol}
+                      value={amountSol}
                       onChange={(e) =>
-                        setAmountNear(sanitizeNearInput(e.target.value))
+                        setAmountSol(normalizeWagerInput(e.target.value))
                       }
+                      aria-invalid={amountInvalid}
                       inputMode="decimal"
                     />
                   </div>
@@ -6446,26 +6637,36 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                     <button
                       type="button"
                       className="jpPlaceBtn"
+                      aria-busy={txBusy === "enter"}
                       onClick={onEnter}
                       disabled={enterDisabled}
+                      title={wagerIssue||undefined}
                     >
-                      Place Bet
+                      {reviewingPending ? "Review transaction" : walletAddress && !roundFresh ? "Refreshing…" : presentationPending ? "Finishing..." : "Place Bet"}
                       <span className="jpPlaceGlow" />
                     </button>
                   </div>
                 </div>
               </div>
 
+              {reviewingPending && <div className="jpPendingReview" role="status">
+                <div>Previous transaction needs review.</div>
+                {pending?.signature && <a href={`https://explorer.solana.com/tx/${pending.signature}`} target="_blank" rel="noopener noreferrer">View transaction</a>}
+                <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}>
+                  <button type="button" className="jpChipBtn" onClick={()=>void reviewPending()} disabled={checkingPending}>Check status</button>
+                  <button type="button" className="jpChipBtn" onClick={dismissPending} disabled={checkingPending}>Dismiss after checking</button>
+                </div>
+              </div>}
               <div className="spStatsGrid">
-                <div className="spTile">
+                <div data-dripz-weather-surface="jackpot-stat" className="spTile">
                   <div className="spGlow" />
                   <div className="spInner">
                     <div className="spValueRow">
-                      <div className="spBadge" title="NEAR">
+                      <div className="spBadge">
                         <img
-                          src={NEAR2_SRC}
+                          src={SOLANA_SRC}
                           className="spBadgeImg"
-                          alt="NEAR"
+                          alt="SOL"
                           draggable={false}
                           onError={(e) => {
                             (e.currentTarget as HTMLImageElement).style.display =
@@ -6481,7 +6682,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                           flexWrap: "wrap",
                         }}
                       >
-                        <div className="spValue">{potNear}</div>
+                        <div className="spValue">{potSol}</div>
                         <div
                           style={{
                             color: "rgba(255,255,255,0.58)",
@@ -6498,15 +6699,15 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                   </div>
                 </div>
 
-                <div className="spTile spTileYourWager">
+                <div data-dripz-weather-surface="jackpot-stat" className="spTile spTileYourWager">
                   <div className="spGlow" style={{ opacity: 0.12 }} />
                   <div className="spInner">
                     <div className="spValueRow spValueRowYourWager">
-                      <div className="spBadge spBadgeYourWager" title="NEAR">
+                      <div className="spBadge spBadgeYourWager">
                         <img
-                          src={NEAR2_SRC}
+                          src={SOLANA_SRC}
                           className="spBadgeImg spBadgeImgYourWager"
-                          alt="NEAR"
+                          alt="SOL"
                           draggable={false}
                           onError={(e) => {
                             (e.currentTarget as HTMLImageElement).style.display =
@@ -6523,7 +6724,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                           flexWrap: "wrap",
                         }}
                       >
-                        <div className="spValue">{yourWagerNear}</div>
+                        <div className="spValue">{yourWagerSol}</div>
                         <div
                           style={{
                             color: "rgba(255,255,255,0.58)",
@@ -6540,7 +6741,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                   </div>
                 </div>
 
-                <div className="spTile">
+                <div data-dripz-weather-surface="jackpot-stat" className="spTile">
                   <div className="spGlow" style={{ opacity: 0.1 }} />
                   <div className="spInner">
                     <div className="spValueRow">
@@ -6550,11 +6751,11 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                   </div>
                 </div>
 
-                <div className="spTile">
+                <div data-dripz-weather-surface="jackpot-stat" className="spTile">
                   <div className="spGlow" style={{ opacity: 0.14 }} />
                   <div className="spInner">
                     <div className="spValueRow">
-                      <div className="spValue">{timeLabel}</div>
+                      <div className="spValue"><JackpotRollingTime key={statsRound?.id || "no-round"} label={timeLabel} /></div>
                     </div>
                     <div className="spLabel">Time Remaining</div>
                   </div>
@@ -6563,16 +6764,16 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
 
                             {/* ✅ NEW: cumulative jackpots (pill row) */}
 <div className="jpCumRow">
-  <div className="jpCumPill jpCumBlue">
+  <div data-dripz-weather-surface="progressive" className={`jpCumPill jpCumBlue ${cumInfoOpen === "jp1" ? "jpCumInfoOpen" : ""}`}>
     <div
       className="spValueRow"
       style={{ width: "100%", justifyContent: "center" }}
     >
-      <div className="spBadge" title="NEAR">
+      <div className="spBadge">
         <img
-          src={NEAR2_SRC}
+          src={SOLANA_SRC}
           className="spBadgeImg"
-          alt="NEAR"
+          alt="SOL"
           draggable={false}
           onError={(e) => {
             (e.currentTarget as HTMLImageElement).style.display = "none";
@@ -6581,7 +6782,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       </div>
 
       <div className="spValue" style={{ fontSize: 16 }}>
-        {cumJp1Near}
+        {cumJp1Sol}
       </div>
     </div>
 
@@ -6590,9 +6791,9 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         type="button"
         className="jpCumInfoBtn jpCumInfoBtnBlue"
         aria-label="JP1 odds"
-        title="JP1 odds"
         onClick={(e) => {
           e.stopPropagation();
+          playJackpotClick();
           setCumInfoOpen((prev) => (prev === "jp1" ? null : "jp1"));
         }}
       >
@@ -6601,7 +6802,13 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       {cumInfoOpen === "jp1" ? (
         <div className="jpCumInfoPop" role="dialog" aria-label="JP1 odds info">
           <div className="jpCumInfoTitle">Mini Jackpot</div>
-          <div className="jpCumInfoText">Amount: {cumJp1Near}</div>
+          <div className="jpCumInfoText" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            
+            <span className="jpSolInline">
+              <img src={SOLANA_SRC} className="jpSolInlineIcon" alt="SOL" draggable={false} />
+              <span>{cumJp1Sol}</span>
+            </span>
+          </div>
           <div className="jpCumInfoText">{cumJp1UsdText}</div>
           <div className="jpCumInfoText">Odds: {cumJp1OddsText}</div>
         </div>
@@ -6609,16 +6816,16 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
     </div>
   </div>
 
-  <div className="jpCumPill jpCumGold">
+  <div data-dripz-weather-surface="progressive" className={`jpCumPill jpCumGold ${cumInfoOpen === "jp2" ? "jpCumInfoOpen" : ""}`}>
     <div
       className="spValueRow"
       style={{ width: "100%", justifyContent: "center" }}
     >
-      <div className="spBadge" title="NEAR">
+      <div className="spBadge">
         <img
-          src={NEAR2_SRC}
+          src={SOLANA_SRC}
           className="spBadgeImg"
-          alt="NEAR"
+          alt="SOL"
           draggable={false}
           onError={(e) => {
             (e.currentTarget as HTMLImageElement).style.display = "none";
@@ -6627,7 +6834,7 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       </div>
 
       <div className="spValue" style={{ fontSize: 16 }}>
-        {cumJp2Near}
+        {cumJp2Sol}
       </div>
     </div>
 
@@ -6636,9 +6843,9 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
         type="button"
         className="jpCumInfoBtn jpCumInfoBtnGold"
         aria-label="JP2 odds"
-        title="JP2 odds"
         onClick={(e) => {
           e.stopPropagation();
+          playJackpotClick();
           setCumInfoOpen((prev) => (prev === "jp2" ? null : "jp2"));
         }}
       >
@@ -6647,7 +6854,13 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
       {cumInfoOpen === "jp2" ? (
         <div className="jpCumInfoPop" role="dialog" aria-label="JP2 odds info">
           <div className="jpCumInfoTitle">Mega Jackpot</div>
-          <div className="jpCumInfoText">Amount: {cumJp2Near}</div>
+          <div className="jpCumInfoText" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            
+            <span className="jpSolInline">
+              <img src={SOLANA_SRC} className="jpSolInlineIcon" alt="SOL" draggable={false} />
+              <span>{cumJp2Sol}</span>
+            </span>
+          </div>
           <div className="jpCumInfoText">{cumJp2UsdText}</div>
           <div className="jpCumInfoText">Odds: {cumJp2OddsText}</div>
         </div>
@@ -6659,8 +6872,9 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
 
 
               <JackpotWheel
-                titleLeft={""}
+                titleLeft={wheelRoundId ? `ROUND ${formatRoundBadge(wheelRoundId)}` : "JACKPOT"}
                 titleRight={wheelTitleRightMemo}
+                verifyControl={<button type="button" className="jpVerifyTrigger" ref={proofButtonRef} aria-haspopup="dialog" aria-expanded={proofOpen} onClick={()=>{playJackpotClick();setProofOpen(true);}}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/></svg><span>Verify</span></button>}
                 list={wheelDisplayList}
                 reel={wheelDisplayReel}
                 translateX={wheelTranslate}
@@ -6675,41 +6889,48 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
                                 winnerStopIndex={wheelStopIndex}
                 winnerFxActive={winnerFxActive}
                 winnerFxAccountId={winnerFxAccountId}
-                winnerFxMult={winnerFxMult}
+                winnerFxMult={pendingWinnerFxRef.current?.winnerStakeLamports && biLamports(spinningRound?.prize_lamports)>0n ? winnerFxMult : null}
                 formatMult={formatMult}
                 settlingBlurActive={settlingBlurActive}
+                launchStage={launchStage}
 
               />
 
-              <div className="spHint">
-                {paused
+              <div className="spHint" role="status" style={{position:"absolute",width:1,height:1,padding:0,margin:-1,overflow:"hidden",clipPath:"inset(50%)",whiteSpace:"nowrap",border:0}}>
+                {hybridStatusText
+                  ? hybridStatusText
+                  : phase === "EXPIRED"
+                  ? "Lobby expired · awaiting cancellation and eligible refunds…"
+                  : paused
                   ? "Paused"
                   : phase === "WAITING"
-                  ? "Waiting for players…"
+                  ? (isHybridVersion(round?.version)?"Waiting for players · hybrid randomness":"Waiting for players…")
                   : phase === "RUNNING"
                   ? "Taking entries…"
                   : phase === "ENDED"
-                  ? ""
-                  : wheelMode === "RESULT" && prevRound?.winner
-                  ? `Winner: ${shortenAccount(prevRound.winner)}`
-                  : "Live entries show as tickets. Final spin combines each user into one summed slot."}
+                  ? (round?.request_seed_hex ? "Awaiting ORAO fulfillment and settlement…" : "Betting closed · awaiting randomness request…")
+                  : wheelMode === "RESULT" && revealedRound?.winner
+                  ? `Winner: ${shortenAccount(revealedRound.winner)}`
+                  : "Each ticket represents a wager. Odds are its share of the total pot."}
               </div>
 
-              {err ? <div className="jpError">{err}</div> : null}
+              <dialog className="jpProofPanel" ref={proofDialogRef} aria-labelledby="jp-proof-title" onCancel={()=>{playJackpotClick();setProofOpen(false);}} onClose={()=>{setProofOpen(false);proofButtonRef.current?.focus();}} onClick={e=>{if(e.target===e.currentTarget){const r=e.currentTarget.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){playJackpotClick();setProofOpen(false);}}}}>
+                <div className="jpProofTop"><div id="jp-proof-title" className="jpProofHeading">Round verification {proofRound ? formatRoundBadge(proofRound.id) : ""}</div><button type="button" className="jpProofClose" aria-label="Close verification" onClick={()=>{playJackpotClick();setProofOpen(false);}}>×</button></div>
+                {proofPanel(proofRound, proofRevealed)}
+                {revealedRound && revealedRound.id !== proofRound?.id && <details><summary>Last settled round {formatRoundBadge(revealedRound.id)}</summary>{proofPanel(revealedRound,true)}</details>}
+                <div style={{fontSize:11,color:"#a2a2a2",marginTop:12}}>Hybrid jackpots combine ORAO VRF and drand Quicknet. New v8 rounds request ORAO after an on-chain betting freeze. No private server seed. Public chain data may be available before the animation completes. Uncommitted rounds may expire; after commitment there is no automatic oracle-failure refund.</div>
+              </dialog>
             </div>
           </div>
 
           {/* ✅ Entries card ABOVE Last Winner */}
-          <div className="spCard spCardWithRound jpEntriesCard">
+          <div data-dripz-weather-surface="jackpot-entries" className="spCard spCardWithRound jpEntriesCard">
             <div className="spCardTitle">Entries</div>
 
 
 {(() => {
   const _r =
-    (round as any)?.id ??
-    (round as any)?.roundId ??
-    (round as any)?.round_id ??
-    "";
+    ticketRoundId || round?.id || "";
   const _t = formatRoundBadge(_r);
   return _t ? <div className="jpRoundBadge">{_t}</div> : null;
 })()}
@@ -6718,16 +6939,17 @@ if (wheelModeRef.current !== "SPIN" && wheelModeRef.current !== "RESULT") {
 <div>
                 Tickets:{" "}
                 <span style={{ color: "#fff", opacity: 0.95 }}>
-                  {round?.entries_count || "0"}
+                  {entryTicketCount}
                 </span>
               </div>
             </div>
 
+            {shownEntries.some(e=>e.aggregate) && <div className="jpEntriesMeta">Individual ticket history unavailable · showing verified wallet totals. Retrying automatically.</div>}
             <div className="jpEntriesScroll">
-              {entriesBoxUi?.length ? (
-                entriesBoxUi.map((it, idx) => {
+              {shownEntries.length ? (
+                shownEntries.map((it, idx) => {
                   const waiting = isWaitingAccountId(it.accountId);
-                  const glow = waiting ? "" : ticketGlowClass(it.amountYocto);
+                  const glow = waiting ? "" : ticketGlowClass(it.amountLamports);
                   return (
                     <div
                       className={`jpEntryBox ${glow} ${
@@ -6755,7 +6977,8 @@ const onOpen = () => {
 
 return it.pfpUrl ? (
   <img
-    src={it.pfpUrl}
+    src={normalizePfpUrl(it.pfpUrl || "") || DRIPZ_SRC}
+    referrerPolicy="no-referrer"
     className="jpEntryPfp"
     alt="pfp"
     style={{
@@ -6765,12 +6988,12 @@ return it.pfpUrl ? (
     draggable={false}
     onClick={onOpen}
     onKeyDown={(e) => {
-      if (e.key === "Enter" || e.key === " ") onOpen();
+      if (e.key === "Enter" || e.key === " ") {e.preventDefault();onOpen();}
     }}
     tabIndex={waiting ? -1 : 0}
     role={waiting ? undefined : "button"}
     onError={(e) => {
-      (e.currentTarget as HTMLImageElement).style.display = "none";
+      if(e.currentTarget.getAttribute("src")!==DRIPZ_SRC)e.currentTarget.src=DRIPZ_SRC;
     }}
   />
 ) : (
@@ -6782,7 +7005,7 @@ return it.pfpUrl ? (
     }}
     onClick={onOpen}
     onKeyDown={(e) => {
-      if (e.key === "Enter" || e.key === " ") onOpen();
+      if (e.key === "Enter" || e.key === " ") {e.preventDefault();onOpen();}
     }}
     tabIndex={waiting ? -1 : 0}
     role={waiting ? undefined : "button"}
@@ -6795,6 +7018,7 @@ return it.pfpUrl ? (
                       <div className="jpEntryMeta">
                         <div className="jpEntryName">
                           {it.username || shortenAccount(it.accountId)}
+                          {it.aggregate ? " · Total" : ""}
                           {it.isOptimistic ? (
                             <span
                               style={{
@@ -6808,18 +7032,19 @@ return it.pfpUrl ? (
                           ) : null}
                         </div>
                         <div className="jpEntryAmt">
-  <span className="jpNearInline">
+  <span className="jpSolInline">
     <img
-      src={NEAR2_SRC}
-      className="jpNearInlineIcon"
-      alt="NEAR"
+      src={SOLANA_SRC}
+      className="jpSolInlineIcon"
+      alt="SOL"
       draggable={false}
       onError={(e) => {
         (e.currentTarget as HTMLImageElement).style.display = "none";
       }}
     />
-    <span>{yoctoToNear(it.amountYocto, 4)}</span>
+    <span>{lamportsToSol(it.amountLamports, 4)}</span>
   </span>
+  {typeof it.chancePct === "number" && <span className="jpTicketOdds"> · {it.chancePct > 0 && it.chancePct < 0.01 ? "<0.01" : it.chancePct.toFixed(2)}%</span>}
 </div>
 
                       </div>
@@ -6842,598 +7067,60 @@ return it.pfpUrl ? (
             </div>
           </div>
 
-<div className="jpDesktopPodium">
-  <div className="jpPodiumHeader" aria-hidden="true">
-    <div className="jpPodiumHeaderText">
-      <span>Golden Podium</span>
-      <strong>Top Moments</strong>
-    </div>
-    <div className="jpPodiumCrown">♛</div>
-  </div>
-
-<div className="spCard spCardWithRound jpLastWinnerCard">
-  <div className="spCardTitle">Last Winner</div>
-
-{(() => {
-  const _r =
-    (lastWinner as any)?.roundId ??
-    (lastWinner as any)?.round_id ??
-    (lastWinner as any)?.id ??
-    "";
-  const _t = formatRoundBadge(_r);
-  return _t ? <div className="jpRoundBadge">{_t}</div> : null;
-})()}
-
-  <div
-    style={{
-      position: "relative",
-      zIndex: 1,
-      color: "#fff",
-      fontWeight: 900,
-      display: "flex",
-      alignItems: "center",
-      gap: 10,
-    }}
-  >
-    {lastWinner ? (
-      <>
-        {/* ✅ PFP + poker-style level pill */}
-        {(() => {
-          const lwLv = lastWinner.level || 1;
-          const lwColor = levelHexColor(lwLv);
-
-          return (
-            <div
-              style={{
-                position: "relative",
-                width: 42,
-                height: 42,
-                flex: "0 0 auto",
-              }}
-            >
-              <div
-                style={{
-                  position: "absolute",
-                            zIndex: 80,
-                  right: -7,
-                  top: -9,
-                  height: 16,
-                  padding: "0 5px",
-                  borderRadius: 999,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  fontSize: 9,
-                  fontWeight: 950,
-                  boxShadow: "0 12px 22px rgba(0,0,0,0.22)",
-                  backdropFilter: "blur(8px)",
-                  WebkitBackdropFilter: "blur(8px)",
-                  whiteSpace: "nowrap",
-                  pointerEvents: "none",
-                  color: lwColor,
-                  border: `1px solid ${hexToRgba(lwColor, 0.34)}`,
-                  background: hexToRgba(lwColor, 0.16),
-                }}
-                title={`Level ${lwLv}`}
-              >
-                Lvl {lwLv}
-              </div>
-
-              {lastWinner.pfpUrl ? (
-                <img
-                  src={lastWinner.pfpUrl}
-                  alt="pfp"
-                  width={42}
-                  height={42}
-                  style={{
-  width: 42,
-  height: 42,
-  borderRadius: 12,
-  objectFit: "cover",
-  border: `1px solid ${hexToRgba(lwColor, 0.55)}`,
-  boxShadow: `0 0 0 1px ${hexToRgba(lwColor, 0.14)}, 0 0 14px ${hexToRgba(lwColor, 0.22)}`,
-  cursor: "pointer",
-  display: "block",
-                  }}
-                  draggable={false}
-                  onClick={() => openProfileModal(lastWinner.accountId)}
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).style.display = "none";
-                  }}
-                />
-              ) : (
-                <div
-                  style={{
-  width: 42,
-  height: 42,
-  borderRadius: 12,
-  border: `1px solid ${hexToRgba(lwColor, 0.55)}`,
-  boxShadow: `0 0 0 1px ${hexToRgba(lwColor, 0.14)}, 0 0 14px ${hexToRgba(lwColor, 0.22)}`,
-  background:
-    "radial-gradient(circle at 30% 30%, rgba(103,65,255,0.35), rgba(0,0,0,0) 70%)",
-  cursor: "pointer",
-                  }}
-                  onClick={() => openProfileModal(lastWinner.accountId)}
-                />
-              )}
-            </div>
-          );
-        })()}
-
-        <div style={{ lineHeight: 1.15, minWidth: 0 }}>
-          <div
-            style={{
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              cursor: "pointer",
-            }}
-            onClick={() => openProfileModal(lastWinner.accountId)}
-            title={lastWinner.accountId}
-          >
-            {lastWinner.username || shortenAccount(lastWinner.accountId)}
+<div className="jpLuxShowcase">
+  {[[{label:"Last Winner",tone:"gold",winner:lastWinner},{label:"Degen of the Day",tone:"purple",winner:degenOfDay}], [{label:"Mini Jackpot",tone:"blue",winner:miniWinner},{label:"Mega Jackpot",tone:"gold",winner:megaWinner}]].map((pair,index)=>(
+    <section data-dripz-weather-surface="jackpot-podium" className="jpLuxTile" key={index} aria-label={index===0?"Jackpot winners":"Progressive jackpot winners"}>
+      {pair.map(({label,tone,winner})=>(
+        <div className={`jpLuxSpot ${tone}`} key={label}>
+          <div className="jpLuxLabel">{label}</div>
+          <div className="jpLuxAvatarWrap">
+            <button type="button" className="jpLuxAvatarButton" disabled={!winner} onClick={()=>winner&&openProfileModal(winner.accountId)} aria-label={winner?`View ${winner.username||winner.accountId} profile`:"Waiting for winner"}>
+              <img key={`${winner?.accountId||"waiting"}:${winner?.pfpUrl||DRIPZ_SRC}`} className="jpLuxAvatar" referrerPolicy="no-referrer" src={normalizePfpUrl(winner?.pfpUrl||"")||DRIPZ_SRC} alt={winner?"Player avatar":"DRIPZ"} draggable={false} onError={e=>{if(e.currentTarget.getAttribute("src")!==DRIPZ_SRC)e.currentTarget.src=DRIPZ_SRC;}}/>
+            </button>
+            {winner && xpLevelCacheRef.current.has(winner.accountId) && <span className="jpLuxLevel" style={levelBadgeStyle(xpLevelCacheRef.current.get(winner.accountId)!)}>Lvl {xpLevelCacheRef.current.get(winner.accountId)}</span>}
           </div>
-
-          <div
-            style={{
-              color: "#cfc8ff",
-              opacity: 0.9,
-              fontWeight: 900,
-              whiteSpace: "nowrap",
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-            }}
-          >
-            <span className="jpNearInline">
-              <img
-                src={NEAR2_SRC}
-                className="jpNearInlineIcon"
-                alt="NEAR"
-                draggable={false}
-                onError={(e) => {
-                  (e.currentTarget as HTMLImageElement).style.display = "none";
-                }}
-              />
-              <span>{yoctoToNearPretty(lastWinner.prizeYocto, 4)}</span>
-            </span>
-
-            {typeof lastWinner.chancePct === "number" ? (
-              <span
-                className={`jpPctPill ${pctTierClass(lastWinner.chancePct)}`}
-                title="Winner win chance (amount / pot)"
-              >
-                {lastWinner.chancePct.toFixed(2)}%
-              </span>
-            ) : null}
-          </div>
+          <button type="button" className="jpLuxName" disabled={!winner} onClick={()=>winner&&openProfileModal(winner.accountId)}>{winner?(winner.username||(profileCacheRef.current.has(winner.accountId)?shortenAccount(winner.accountId):"Loading profile…")):"Waiting"}</button>
+          <div className="jpLuxDetail">{winner?(typeof winner.chancePct==="number"&&Number.isFinite(winner.chancePct)?`${winner.chancePct>0&&winner.chancePct<0.01?"<0.01":winner.chancePct.toFixed(2)}%`:"—"):(index===1?"No recorded winner":"Awaiting winner")}</div>
+          <div className="jpLuxPlatform"><div className="jpLuxFace">{winner?.prizeLamports?<><img src={SOLANA_SRC} alt="SOL" draggable={false}/>{lamportsToSolPretty(winner.prizeLamports,4)}</>:"— SOL"}</div></div>
         </div>
-      </>
-    ) : (
-      <span style={{ color: "#A2A2A2", fontWeight: 800 }}>—</span>
-    )}
-  </div>
+      ))}
+    </section>
+  ))}
 </div>
 
-
-          {/* ✅ BELOW Last Winner: Degen of the Day */}
-<div className="spCard spCardWithRound jpDegenCard">
-  <div className="spCardTitle">Degen of the Day</div>
-
-{(() => {
-  const _r =
-    (degenOfDay as any)?.roundId ??
-    (degenOfDay as any)?.round_id ??
-    (degenOfDay as any)?.id ??
-    "";
-  const _t = formatRoundBadge(_r);
-  return _t ? <div className="jpRoundBadge">{_t}</div> : null;
-})()}
-
-  <div
-    style={{
-      position: "relative",
-      zIndex: 1,
-      color: "#fff",
-      fontWeight: 900,
-      display: "flex",
-      alignItems: "center",
-      gap: 10,
-    }}
-  >
-    {degenOfDay ? (
-      <>
-        {/* ✅ PFP + poker-style level pill (only if level exists) */}
-        {(() => {
-          const dgLv = degenOfDay.level || 1;
-          const dgColor = levelHexColor(dgLv);
-
-          return (
-            <div
-              style={{
-                position: "relative",
-                width: 42,
-                height: 42,
-                flex: "0 0 auto",
-              }}
-            >
-              {degenOfDay.level ? (
-                <div
-                  style={{
-                    position: "absolute",
-                    right: -7,
-                    top: -9,
-                    height: 16,
-                    padding: "0 5px",
-                    borderRadius: 999,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 9,
-                    fontWeight: 950,
-                    boxShadow: "0 12px 22px rgba(0,0,0,0.22)",
-                    backdropFilter: "blur(8px)",
-                    WebkitBackdropFilter: "blur(8px)",
-                    whiteSpace: "nowrap",
-                    zIndex: 10,
-                    pointerEvents: "none",
-                    color: dgColor,
-                    border: `1px solid ${hexToRgba(dgColor, 0.34)}`,
-                    background: hexToRgba(dgColor, 0.16),
-                  }}
-                  title={`Level ${dgLv}`}
-                >
-                  Lvl {dgLv}
-                </div>
-              ) : null}
-
-              {degenOfDay.pfpUrl ? (
-                <img
-                  src={degenOfDay.pfpUrl}
-                  alt="pfp"
-                  width={42}
-                  height={42}
-                  style={{
-                    width: 42,
-                    height: 42,
-                    borderRadius: 12,
-                    objectFit: "cover",
-                    border: `1px solid ${hexToRgba(dgColor, 0.55)}`,
-boxShadow: `0 0 0 1px ${hexToRgba(dgColor, 0.14)}, 0 0 14px ${hexToRgba(dgColor, 0.22)}`,
-                    cursor: "pointer",
-                    display: "block",
-                  }}
-                  draggable={false}
-                  onClick={() => openProfileModal(degenOfDay.accountId)}
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).style.display = "none";
-                  }}
-                />
-              ) : (
-                <div
-                  style={{
-                    width: 42,
-                    height: 42,
-                    borderRadius: 12,
-                    border: `1px solid ${hexToRgba(dgColor, 0.55)}`,
-boxShadow: `0 0 0 1px ${hexToRgba(dgColor, 0.14)}, 0 0 14px ${hexToRgba(dgColor, 0.22)}`,
-                    background:
-                      "radial-gradient(circle at 30% 30%, rgba(103,65,255,0.35), rgba(0,0,0,0) 70%)",
-                    cursor: "pointer",
-                  }}
-                  onClick={() => openProfileModal(degenOfDay.accountId)}
-                />
-              )}
-            </div>
-          );
-        })()}
-
-        <div style={{ lineHeight: 1.15, minWidth: 0 }}>
-          <div
-            style={{
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              cursor: "pointer",
-            }}
-            onClick={() => openProfileModal(degenOfDay.accountId)}
-            title={degenOfDay.accountId}
-          >
-            {degenOfDay.username || shortenAccount(degenOfDay.accountId)}
-          </div>
-
-          <div
-  style={{
-    color: "#cfc8ff",
-    opacity: 0.9,
-    fontWeight: 900,
-    whiteSpace: "nowrap",
-    display: "flex",
-    alignItems: "center",
-    gap: 8,
-    flexWrap: "wrap",
-  }}
->
-  {(() => {
-    const won = biYocto(degenOfDay.prizeYocto || "0");
-    const hasWon = won > 0n;
-
-    return (
-      <>
-        {hasWon ? (
-          <span className="jpNearInline">
-            <img
-              src={NEAR2_SRC}
-              className="jpNearInlineIcon"
-              alt="NEAR"
-              draggable={false}
-              onError={(e) => {
-                (e.currentTarget as HTMLImageElement).style.display = "none";
-              }}
+          {profileModalAccountId && (
+            <PlayerProfilePopup
+              accountId={profileModalAccountId}
+              fallbackName={profileCacheRef.current.get(profileModalAccountId)?.username || undefined}
+              fallbackAvatar={profileCacheRef.current.get(profileModalAccountId)?.pfp_url || undefined}
+              fallbackLevel={xpLevelCacheRef.current.get(profileModalAccountId)}
+              onClose={closeProfileModal}
             />
-            <span>{yoctoToNearPretty(won.toString(), 4)}</span>
-          </span>
-        ) : (
-          <span style={{ opacity: 0.75 }}>—</span>
-        )}
+          )}
 
-        
-
-        <span className={`jpPctPill ${pctTierClass(degenOfDay.chancePct)}`}>{degenOfDay.chancePct.toFixed(2)}%</span>
-      </>
-    );
-  })()}
-</div>
-        </div>
-      </>
-    ) : (
-      <span
-        style={{
-          color: "#A2A2A2",
-          fontWeight: 800,
-          display: "inline-flex",
-          flexDirection: "column",
-          gap: 4,
-        }}
-      >
-        <span>— (no record yet)</span>
-        {degenDbHint ? (
-          <span
-            style={{
-              fontSize: 12,
-              fontWeight: 700,
-              opacity: 0.75,
-              maxWidth: 320,
-              whiteSpace: "normal",
-            }}
-          >
-            {degenDbHint}
-          </span>
-        ) : null}
-      </span>
-    )}
-  </div>
-</div>
-</div>
-
-          {prevRound?.status === "CANCELLED" && signedAccountId ? (
-            <div className="spRefund">
-              <div
-                style={{
-                  position: "relative",
-                  zIndex: 1,
-                  color: "#A2A2A2",
-                  fontWeight: 900,
-                }}
-              >
-                Refund available:{" "}
-                <span style={{ color: "#fff" }}>
-                  {yoctoToNear(refundTotalYocto || "0", 4)} NEAR
-                </span>
-                {refundClaimed ? (
-                  <span style={{ marginLeft: 8, color: "#7CFFB2" }}>
-                    claimed
-                  </span>
-                ) : null}
-              </div>
-
-              {!refundClaimed && BigInt(refundTotalYocto || "0") > 0n ? (
-                <div style={{ position: "relative", zIndex: 1, marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="jpChipBtn"
-                    onClick={onClaimRefund}
-                    disabled={txBusy !== ""}
-                  >
-                    Claim Refund
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {/* ✅ Chatbar-style Profile Modal */}
-{/* ✅ Chatbar-style Profile Modal */}
-{profileModalOpen ? (
-  <div className="jpProfileOverlay" onMouseDown={closeProfileModal}>
-   <div
-  className="jpProfileCard"
-  onMouseDown={(e) => e.stopPropagation()}
-  style={
-    (() => {
-      const c = levelHexColor(profileModalLevel || 1);
-      return {
-        ["--lvlBorder" as any]: hexToRgba(c, 0.35),
-        ["--lvlGlow" as any]: hexToRgba(c, 0.22),
-        ["--lvlBg" as any]: `linear-gradient(180deg, ${hexToRgba(c, 0.16)}, rgba(0,0,0,0))`,
-        ["--lvlText" as any]: c,
-      } as any;
-    })()
-  }
->
-
-      <div className="jpProfileHeader">
-        <div className="jpProfileTitle">Profile</div>
-        <button
-          type="button"
-          className="jpProfileClose"
-          onClick={closeProfileModal}
-          title="Close"
-        >
-          ✕
-        </button>
-      </div>
-
-      <div className="jpProfileBody">
-        {profileModalLoading ? (
-          <div className="jpProfileMuted">Loading…</div>
-        ) : (
-          <>
-            <div className="jpProfileTopRow">
-              {normalizePfpUrl(profileModalProfile?.pfp_url || "") ? (
-                <img
-                  alt="pfp"
-                  src={normalizePfpUrl(profileModalProfile?.pfp_url || "")}
-                  className="jpProfileAvatar"
-                  draggable={false}
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).style.display = "none";
-                  }}
-                />
-              ) : (
-                <div className="jpProfileAvatarFallback" />
-              )}
-
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="jpProfileName">
-                  {profileModalName ||
-                    shortenAccount(profileModalAccountId) ||
-                    "User"}
-                </div>
-
-
-
-                <div className="jpProfilePills">
-                  <span
-                    className="jpProfilePill"
-                    style={levelBadgeStyle(profileModalLevel || 1)}
-                  >
-                    Lvl {profileModalLevel || 1}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-{/* ✅ STATS GRID (INSIDE MODAL) */}
-<div className="jpProfileStatsGrid">
-  <div className="jpProfileStatBox">
-    <div className="jpProfileStatLabel">Wagered</div>
-    <div className="jpProfileStatValue">
-      {profileModalStats ? (
-        <span className="jpNearInline">
-          <img
-            src={NEAR2_SRC}
-            className="jpNearInlineIcon"
-            alt="NEAR"
-            draggable={false}
-          />
-          <span>{profileModalStats.totalWager.toFixed(4)}</span>
-        </span>
-      ) : (
-        "—"
-      )}
-    </div>
-  </div>
-
-  <div className="jpProfileStatBox">
-    <div className="jpProfileStatLabel">Biggest Win</div>
-    <div className="jpProfileStatValue">
-      {profileModalStats ? (
-        <span className="jpNearInline">
-          <img
-            src={NEAR2_SRC}
-            className="jpNearInlineIcon"
-            alt="NEAR"
-            draggable={false}
-          />
-          <span>{profileModalStats.highestWin.toFixed(4)}</span>
-        </span>
-      ) : (
-        "—"
-      )}
-    </div>
-  </div>
-
-  <div className="jpProfileStatBox">
-    <div className="jpProfileStatLabel">PnL</div>
-    <div className="jpProfileStatValue">
-      {profileModalStats ? (
-        <span className="jpNearInline">
-          <img
-            src={NEAR2_SRC}
-            className="jpNearInlineIcon"
-            alt="NEAR"
-            draggable={false}
-          />
-          <span>{profileModalStats.pnl.toFixed(4)}</span>
-        </span>
-      ) : (
-        "—"
-      )}
-    </div>
-
-              </div>
-            </div>
-          </>
-        )}
-      </div>
-    </div>
-  </div>
-) : null}
-
-
-
-          {winOpen ? (
+          {winOpen && winWinner === walletAddress ? (
             <div className="jpModalOverlay" onMouseDown={closeWinModal}>
-              <div className="jpModal" onMouseDown={(e) => e.stopPropagation()}>
-                <div className="jpModalInner">
-                  <div className="jpModalTitle">You Won</div>
-                  <div className="jpModalRow">
-                    Round: <b>{winRoundId}</b>
+              <div className="jpModal jpVictory" ref={winDialogRef} role="dialog" aria-modal="true" aria-labelledby="jpVictoryTitle" onMouseDown={e=>e.stopPropagation()}>
+                {WINNER_BG_SRC && <img className="jpVictoryBackground" src={WINNER_BG_SRC} alt="" aria-hidden="true" draggable={false} decoding="async" onError={e=>{e.currentTarget.hidden=true;}}/>}
+                <div className="jpVictoryGlow" aria-hidden="true"/>
+                <div className="jpModalInner jpVictoryInner">
+                  <div className="jpVictoryAvatar">
+                    <img key={winIdentity?.wallet===winWinner?winIdentity.avatar:winWinner} src={normalizePfpUrl(winIdentity?.wallet===winWinner?winIdentity.avatar:profileCacheRef.current.get(winWinner)?.pfp_url || "") || DRIPZ_SRC} alt="Winning player" draggable={false} referrerPolicy="no-referrer" onError={e=>{if(e.currentTarget.getAttribute("src")!==DRIPZ_SRC)e.currentTarget.src=DRIPZ_SRC;}}/>
+                    {winIdentity?.wallet===winWinner && winIdentity.level!==null && <span className="jpVictoryLevel" style={levelBadgeStyle(winIdentity.level)}>Lvl {winIdentity.level}</span>}
                   </div>
-                  <div className="jpModalRow">
-                    Winner: <b>{winWinner}</b>
+                  <div className="jpVictoryName">{winIdentity?.wallet===winWinner?winIdentity.name:profileCacheRef.current.get(winWinner)?.username || shortenAccount(winWinner)}</div>
+                  <h2 id="jpVictoryTitle">Jackpot winner</h2>
+                  <div className="jpVictoryRound">Round {formatRoundBadge(winRoundId)}</div>
+                  <div className="jpVictoryPrize">
+                    <span>Total prize</span>
+                    <strong><img src={SOLANA_SRC} alt="" draggable={false}/>{lamportsToSol((biLamports(winPrizeLamports)+biLamports(winBonusLamports)).toString(),4)} <small>SOL</small></strong>
                   </div>
-<div className="jpModalRow">
-  Prize: <b>{yoctoToNear(winPrizeYocto || "0", 4)} NEAR</b>
-</div>
-
-{winBonusLabel && BigInt(winBonusYocto || "0") > 0n ? (
-  <div className="jpModalRow">
-    {winBonusLabel}: <b>+{yoctoToNear(winBonusYocto, 4)} NEAR</b>
-  </div>
-) : null}
-
-<div className="jpModalRow">
-  Total:{" "}
-  <b>
-    {yoctoToNear(
-      (BigInt(winPrizeYocto || "0") + BigInt(winBonusYocto || "0")).toString(),
-      4
-    )}{" "}
-    NEAR
-  </b>
-</div>
-
-
-                  <button
-                    type="button"
-                    className="jpModalBtn"
-                    onClick={closeWinModal}
-                  >
-                    Close
-                  </button>
+                  <div className="jpVictoryBreakdown">
+                    <div><span>Jackpot prize</span><b>{lamportsToSol(winPrizeLamports || "0",4)} SOL</b></div>
+                    {winBonusLabel && biLamports(winBonusLamports)>0n && <div><span>{winBonusLabel}</span><b>+{lamportsToSol(winBonusLamports,4)} SOL</b></div>}
+                  </div>
+                  <div className="jpVictoryStatus" role="status">{revealedRound?.id===winRoundId ? (revealedRound.paid ? "Payout confirmed on-chain" : "Payout pending on-chain claim") : "Payout status not available"}</div>
+                  <button type="button" className="jpModalBtn jpVictoryClose" onClick={closeWinModal}>Close</button>
                 </div>
               </div>
             </div>

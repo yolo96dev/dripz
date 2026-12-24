@@ -1,58 +1,48 @@
+import { GAMES, EMPTY, asBig } from "@/solana/client";
+import { gamesConfig, getLiveCoinflip, cachedRounds, invalidateRounds, profile as coreProfile, xp as coreXp, buildFlip, buildEnter, buildClaim, sendChecked, hasPrice } from "@/solana/actions";
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
-import NearLogo from "@/assets/near2.png";
-import DripzImg from "@/assets/battle.png";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
+
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import {
+  Connection,
+  PublicKey,
+  Transaction,
+} from "@solana/web3.js";
+import { useDripzNetwork } from "@/components/navigation";
+import PlayerProfilePopup from "@/components/PlayerProfilePopup";
+import { normalizeWagerInput, parseWagerLamports, formatWagerLamports, safeProfileImage, freshness, ExpiringMap } from "@/lib/jackpotSafety";
+import { coinflipDraftAmount, addCoinflipAmount, coinflipStatus, coinflipDeadlineMs, canJoinCoinflip, isWalletCancellation, currentSession } from "@/lib/coinflipSafety";
+import { sharedSolPrice, type SolPrice } from "@/solana/sharedSolPrice";
+import { pendingSubmission, submissionInFlight, checkPendingSubmission, acknowledgePendingSubmission, SUBMISSION_EVENT, WalletContextChangedError } from "@/solana/submissionRecovery";
+import SolanaLogo from "@/assets/solana.png";
+import BattleHeadsImg from "@/assets/battle.png";
+import BattleTailsImg from "@/assets/battle2.png";
 import LootboxBgImg from "@/assets/bg.png";
 import FlippingBgImg from "@/assets/flippingbg.png";
+import { playSound, unlockAudio, type SoundName } from "@/audio";
+import { notify } from "../notifications/index";
+import type { MouseEvent as ReactMouseEvent } from "react";
 
 // coin images
 import CoinHeads from "@/assets/dripzheads.png";
 import CoinTails from "@/assets/dripztails.png";
 
-// ✅ PVP contract
-const CONTRACT = "dripzcf.near";
-const CUSTOM_KEYED_RPC =
-  import.meta.env.VITE_NEAR_RPC ||
-  "https://rpc.mainnet.near.org";
 
-const RPC = CUSTOM_KEYED_RPC;
-
-/**
- * ✅ Username/PFP source (Profile contract)
- * MUST match ProfilePanel: get_profile({ account_id }) -> { username, pfp_url, ... }
- */
-const PROFILE_CONTRACT = "dripzpf.near";
-
-/**
- * ✅ Level source (XP contract)
- * MUST match ProfilePanel: get_player_xp({ player }) -> { level: string, xp: string, ... }
- */
-const XP_CONTRACT = "dripzxp.near";
-
-const DRIPZ_SRC = (DripzImg as any)?.src ?? (DripzImg as any);
+const COINFLIP_PROGRAM_ID = GAMES.toBase58();
+const BATTLE_HEADS_SRC = (BattleHeadsImg as any)?.src ?? (BattleHeadsImg as any);
+const BATTLE_TAILS_SRC = (BattleTailsImg as any)?.src ?? (BattleTailsImg as any);
 const LOOTBOX_BG_SRC = (LootboxBgImg as any)?.src ?? (LootboxBgImg as any);
 const COINFLIP_CREATE_BG_SRC =
   (FlippingBgImg as any)?.src ?? (FlippingBgImg as any);
+const SOLANA_ICON_SRC = (SolanaLogo as any)?.src ?? (SolanaLogo as any);
 
-const NEAR_ICON_SRC = (NearLogo as any)?.src ?? (NearLogo as any);
+const LAMPORTS_PER_SOL_BIGINT = 1_000_000_000n;
 
-const JACKPOT_CONTRACT = "dripzjp.near";
-
-type PlayerStatsView = {
-  total_wagered_yocto: string;
-  highest_payout_yocto: string;
-  pnl_yocto: string;
-};
-
-type ProfileStatsState = {
-  totalWager: number;
-  highestWin: number;
-  pnl: number;
-};
-
-function biYocto(s: any): bigint {
+function biLamports(s: any): bigint {
   try {
     if (typeof s === "bigint") return s;
     return BigInt(String(s ?? "0"));
@@ -61,272 +51,56 @@ function biYocto(s: any): bigint {
   }
 }
 
-function sumYoctoStr(a: any, b: any): string {
-  return (biYocto(a) + biYocto(b)).toString();
-}
-
-function maxYoctoStr(a: any, b: any): string {
-  const A = biYocto(a);
-  const B = biYocto(b);
-  return (A >= B ? A : B).toString();
-}
-
-function yoctoToNearNumber4(yoctoStr: string): number {
-  try {
-    const y = biYocto(yoctoStr);
-    const sign = y < 0n ? -1 : 1;
-    const abs = y < 0n ? -y : y;
-
-    const whole = abs / YOCTO;
-    const frac = abs % YOCTO;
-
-    // 4 decimals
-    const near4 = Number(whole) + Number(frac / 10n ** 20n) / 10_000;
-    return sign * near4;
-  } catch {
-    return 0;
-  }
-}
-
-
-interface WalletSelectorHook {
-  signedAccountId: string | null;
-  viewFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-  }) => Promise<any>;
-  callFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-    deposit?: string;
-    gas?: string;
-    // ✅ some wallet-selector wrappers support this; harmless if ignored
-    signerId?: string;
-  }) => Promise<any>;
-}
-
-// gas
-const GAS_CREATE = "120000000000000";
-const GAS_JOIN = "120000000000000";
-const GAS_REFUND = "150000000000000"; // optional fallback button in modal
-
-
-
 // animation timing (KEEP SAME)
 const START_DELAY_MS = 3000;
+const COIN_REVEAL_MS = 160;
 const ANIM_DURATION_MS = 2200;
 
 // create preview coin
 const CREATE_PREVIEW_ANIM_MS = 900;
 
 // UI retention
-const GAME_HIDE_MS = 90_000; // ✅ disappear after 90 seconds
-const LOCK_WINDOW_BLOCKS = 40; // contract lock window (JOINED -> commit expires)
+const GAME_HIDE_MS = 90_000;
 
-// yocto helpers
-const YOCTO = 10n ** 24n;
-const parseNear = (n: number) =>
-  ((BigInt(Math.floor(n * 100)) * YOCTO) / 100n).toString();
-
-const yoctoToNear = (y: string) => {
+function lamportsToSol(lamports: string, decimals = 4): string {
   try {
-    const v = BigInt(y || "0");
-    const whole = v / YOCTO;
-    const frac = (v % YOCTO).toString().padStart(24, "0").slice(0, 4);
-    return `${whole.toString()}.${frac}`;
+    const value = biLamports(lamports);
+    const negative = value < 0n;
+    const abs = negative ? -value : value;
+    const whole = abs / LAMPORTS_PER_SOL_BIGINT;
+    const frac = (abs % LAMPORTS_PER_SOL_BIGINT)
+      .toString()
+      .padStart(9, "0")
+      .slice(0, Math.max(0, Math.min(9, decimals)));
+    const body = decimals > 0 ? `${whole}.${frac}` : whole.toString();
+    return negative ? `-${body}` : body;
+  } catch {
+    return decimals > 0 ? `0.${"0".repeat(decimals)}` : "0";
+  }
+}
+
+const RESERVED_BALANCE_LAMPORTS = (() => {
+  try { return parseWagerLamports(String(import.meta.env.VITE_SOLANA_FEE_RESERVE_SOL || "0.002"),true); }
+  catch { return 2_000_000n; }
+})();
+const LIVE_DATA_MAX_AGE = 25_000;
+const PROFILE_TTL_MS = 5 * 60_000;
+const MAX_REPLAYS = 100;
+
+function formatUsableSolBalance(lamports: string) {
+  try {
+    const raw = biLamports(lamports || "0");
+    const usable =
+      raw > RESERVED_BALANCE_LAMPORTS
+        ? raw - RESERVED_BALANCE_LAMPORTS
+        : 0n;
+    return lamportsToSol(usable.toString(), 4);
   } catch {
     return "0.0000";
   }
-};
-
-const RESERVED_BALANCE_YOCTO = (YOCTO * 21n) / 100n; // 0.21 NEAR kept reserved/unusable
-
-function formatUsableNearBalance(y: string) {
-  try {
-    const raw = biYocto(y || "0");
-    const usable = raw > RESERVED_BALANCE_YOCTO ? raw - RESERVED_BALANCE_YOCTO : 0n;
-    const whole = usable / YOCTO;
-    const frac = (usable % YOCTO).toString().padStart(24, "0").slice(0, 2);
-    return `${whole.toString()}.${frac}`;
-  } catch {
-    return "0.00";
-  }
 }
 
-const isUserCancel = (err: any) => {
-  const msg = String(err?.message ?? err ?? "").toLowerCase();
-  return (
-    msg.includes("reject") ||
-    msg.includes("rejected") ||
-    msg.includes("cancel") ||
-    msg.includes("cancelled") ||
-    msg.includes("canceled") ||
-    msg.includes("user closed") ||
-    msg.includes("user rejected") ||
-    msg.includes("wallet closed")
-  );
-};
-
-function safeJsonParse(s: string): any {
-  try {
-    return JSON.parse(s);
-  } catch {
-    return null;
-  }
-}
-
-function b64ToUtf8(b64: string): string | null {
-  try {
-    const bin = atob(b64);
-    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
-function extractSuccessValueBase64(anyOutcome: any): string | null {
-  const candidates = [
-    anyOutcome?.status?.SuccessValue,
-    anyOutcome?.result?.status?.SuccessValue,
-    anyOutcome?.transaction_outcome?.outcome?.status?.SuccessValue,
-    anyOutcome?.transaction?.outcome?.status?.SuccessValue,
-    anyOutcome?.final_execution_outcome?.status?.SuccessValue,
-  ];
-  for (const v of candidates) {
-    if (typeof v === "string" && v.length > 0) return v;
-  }
-  return null;
-}
-
-function coerceGameId(x: any): string | null {
-  if (typeof x === "string" && x.trim()) return x.trim();
-  if (typeof x === "number" && Number.isFinite(x)) return String(x);
-  if (x && typeof x === "object") {
-    const maybe = (x as any).id ?? (x as any).game_id ?? (x as any).gameId;
-    if (typeof maybe === "string" && maybe.trim()) return maybe.trim();
-    if (typeof maybe === "number" && Number.isFinite(maybe))
-      return String(maybe);
-  }
-  return null;
-}
-
-function tryExtractGameIdFromCallResult(res: any): {
-  gameId: string | null;
-  txHash?: string;
-} {
-  const direct = coerceGameId(res);
-  if (direct) return { gameId: direct };
-
-  const sv = extractSuccessValueBase64(res);
-  if (sv) {
-    const decoded = b64ToUtf8(sv);
-    if (decoded != null) {
-      const parsed = safeJsonParse(decoded);
-      const fromParsed = coerceGameId(parsed);
-      if (fromParsed) return { gameId: fromParsed };
-      const fromRaw = coerceGameId(decoded);
-      if (fromRaw) return { gameId: fromRaw };
-    }
-  }
-
-  const txHash =
-    res?.transaction?.hash ??
-    res?.transaction_outcome?.id ??
-    res?.final_execution_outcome?.transaction?.hash ??
-    res?.result?.transaction?.hash ??
-    null;
-
-  if (typeof txHash === "string" && txHash.length > 10)
-    return { gameId: null, txHash };
-  return { gameId: null };
-}
-
-/* --------------------------
-   ✅ RPC helpers (prevents "losing connection" on flaky RPC)
-   -------------------------- */
-const RPC_URLS = [
-  CUSTOM_KEYED_RPC,
-  (import.meta as any)?.env?.VITE_NEAR_RPC_URL || "https://rpc.mainnet.fastnear.com",
-  "https://rpc.mainnet.near.org",
-];
-
-async function rpcPost(body: any, timeoutMs = 12_000) {
-  let lastErr: any = null;
-
-  for (const url of RPC_URLS) {
-    const ac = new AbortController();
-    const t = window.setTimeout(() => ac.abort(), timeoutMs);
-
-    try {
-      const r = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: ac.signal,
-      });
-      const json = await r.json();
-      if (json?.error) throw new Error(json.error?.message ?? "RPC error");
-      return json;
-    } catch (e) {
-      lastErr = e;
-    } finally {
-      window.clearTimeout(t);
-    }
-  }
-
-  throw lastErr ?? new Error("RPC failed");
-}
-
-async function fetchTxOutcome(txHash: string, signerId: string) {
-  const json = await rpcPost({
-    jsonrpc: "2.0",
-    id: "tx",
-    method: "EXPERIMENTAL_tx_status",
-    params: [txHash, signerId],
-  });
-  return json?.result;
-}
-
-async function recoverGameIdViaTx(
-  txHash: string,
-  signerId: string
-): Promise<string | null> {
-  try {
-    const outcome = await fetchTxOutcome(txHash, signerId);
-    const sv = extractSuccessValueBase64(outcome);
-    if (!sv) return null;
-
-    const decoded = b64ToUtf8(sv);
-    if (decoded == null) return null;
-
-    const parsed = safeJsonParse(decoded);
-    return coerceGameId(parsed) ?? coerceGameId(decoded);
-  } catch {
-    return null;
-  }
-}
-
-async function fetchBlockHeight(): Promise<number | null> {
-  try {
-    const json = await rpcPost({
-      jsonrpc: "2.0",
-      id: "bh",
-      method: "block",
-      params: { finality: "optimistic" },
-    });
-    const h = Number(json?.result?.header?.height);
-    return Number.isFinite(h) ? h : null;
-  } catch {
-    return null;
-  }
-}
-
-// --------------------------
-// ✅ Concurrency helper (fast parallel fetch without rate-limit nuking)
-// --------------------------
+// Concurrency helper
 async function mapLimit<T, R>(
   items: T[],
   limit: number,
@@ -347,61 +121,12 @@ async function mapLimit<T, R>(
 }
 
 // --------------------------
-// ✅ Fast RPC view (call_function) for hot paths (like lobby scanning)
-// Falls back to viewFunction if needed.
-// --------------------------
-function btoaJson(obj: any): string {
-  // args are ASCII-safe; keep simple
-  return btoa(JSON.stringify(obj ?? {}));
-}
-
-async function rpcView(contractId: string, method: string, args: any) {
-  const json = await rpcPost({
-    jsonrpc: "2.0",
-    id: "q",
-    method: "query",
-    params: {
-      request_type: "call_function",
-      finality: "optimistic",
-      account_id: contractId,
-      method_name: method,
-      args_base64: btoaJson(args),
-    },
-  });
-
-  const raw = json?.result?.result;
-  const bytes = Array.isArray(raw) ? new Uint8Array(raw) : new Uint8Array([]);
-  const text = new TextDecoder().decode(bytes);
-  return text ? JSON.parse(text) : null;
-}
-
-// --------------------------
 // ✅ Micro-cache for get_game to avoid refetching same ids every scan tick
 // --------------------------
 type CacheEntry = { g: GameView | null; ts: number };
-const GAME_CACHE = new Map<string, CacheEntry>();
-
-function getCachedGame(id: string, ttlMs: number): GameView | null | undefined {
-  const e = GAME_CACHE.get(id);
-  if (!e) return undefined;
-  if (Date.now() - e.ts > ttlMs) return undefined;
-  return e.g;
-}
-
-function setCachedGame(id: string, g: GameView | null) {
-  GAME_CACHE.set(id, { g, ts: Date.now() });
-  // light cleanup
-  if (GAME_CACHE.size > 800) {
-    const cut = Date.now() - 20_000;
-    for (const [k, v] of GAME_CACHE.entries()) {
-      if (v.ts < cut) GAME_CACHE.delete(k);
-    }
-  }
-}
-
 
 type Side = "Heads" | "Tails";
-type GameStatus = "PENDING" | "JOINED" | "LOCKED" | "FINALIZED";
+type GameStatus = "PENDING" | "EXPIRED" | "JOINED" | "LOCKED" | "FINALIZED" | "CANCELLED";
 
 type GameView = {
   id: string;
@@ -414,48 +139,19 @@ type GameView = {
   creator_side?: Side;
   joiner_side?: Side;
 
-  lock_min_height?: string;
-  lock_height?: string;
+  deadlineMs?: number;
 
   outcome?: Side;
   winner?: string;
   payout?: string;
   fee?: string;
+  claimable?: boolean;
+  createdAt?: number;
+  settledAtMs?: number;
 };
 
-function genSeedHex32(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function clampBetInput(raw: string) {
-  if (raw === "") return "";
-
-  let s = String(raw || "").replace(/[^\d.]/g, "");
-  if (!s) return "";
-
-  const firstDot = s.indexOf(".");
-  if (firstDot !== -1) {
-    s = s.slice(0, firstDot + 1) + s.slice(firstDot + 1).replace(/\./g, "");
-  }
-
-  if (s.startsWith(".")) s = "0" + s;
-
-  const [wRaw, fRaw = ""] = s.split(".");
-  const whole = (wRaw || "").replace(/^0+(?=\d)/, "") || "0";
-  const frac = fRaw.slice(0, 2);
-
-  // Preserve the decimal while typing so values like 0.01 are possible.
-  return s.includes(".") ? `${whole}.${frac}` : whole;
-}
-
-function addToBet(cur: string, delta: number) {
-  const n = Number(cur || "0");
-  if (!Number.isFinite(n)) return cur;
-  const out = Math.max(0, Math.round((n + delta) * 100) / 100);
-  return out.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1");
+function formatWager(lamports: string) {
+  return lamportsToSol(lamports, 9).replace(/0+$/, "").replace(/\.$/, "");
 }
 
 function oppositeSide(side: Side): Side {
@@ -464,6 +160,12 @@ function oppositeSide(side: Side): Side {
 
 function coinFor(side: Side) {
   return side === "Heads" ? CoinHeads : CoinTails;
+}
+
+// The battle artwork always follows the original creator's selected side,
+// never the current player's create-side selector or the winning result.
+function battleFor(side: Side | undefined) {
+  return side === "Tails" ? BATTLE_TAILS_SRC : BATTLE_HEADS_SRC;
 }
 
 function rotationForSide(side: Side) {
@@ -475,18 +177,39 @@ function shortAcct(a: string) {
   return base.length > 14 ? `${base.slice(0, 14)}…` : base;
 }
 
-function toNum(x: any): number {
-  const n = Number(x);
-  return Number.isFinite(n) ? n : 0;
+function newFlipView(key: PublicKey, r: any, me?: string | null): GameView {
+  const creator = r.creator.toBase58(), joiner = r.entries[1]?.wallet.toBase58();
+  const winner = r.state === 2 && !r.winner.equals(EMPTY) ? r.winner.toBase58() : undefined;
+  const e = r.entries.find((x:any)=>x.wallet.toBase58()===me);
+  if (![0,1].includes(r.side)) throw Error("Unsupported Coinflip side");
+  const side: Side = r.side === 1 ? "Tails" : "Heads";
+  const deadlineMs = coinflipDeadlineMs(asBig(r.deadline));
+  if (r.state===2 && (![0,1].includes(r.outcome)||!joiner||!winner||winner!==(r.outcome===r.side?creator:joiner)))
+    throw Error("Coinflip result data is inconsistent");
+  return {id:key.toBase58(),creator,joiner,wager:r.wager.toString(),pot:r.pot.toString(),creator_side:side,joiner_side:joiner?oppositeSide(side):undefined,
+    status:coinflipStatus(r.state,joiner,deadlineMs,Date.now()),deadlineMs,createdAt:Number(r.created),
+    settledAtMs: r.state===2||r.state===3 ? Number(asBig(r.settledAt))*1000 : undefined,
+    outcome:r.state===2?(r.outcome===1?"Tails":"Heads"):undefined,winner,payout:r.state===2?r.prize.toString():undefined,
+    claimable:!!e&&!e.claimed&&(r.state===3||(r.state===2&&winner===me))};
 }
-
-function isExpiredJoin(game: GameView | null, height: number | null) {
-  if (!game) return false;
-  if (game.status !== "JOINED") return false;
-  if (!height) return false;
-  const lockMin = toNum(game.lock_min_height);
-  if (!lockMin) return false;
-  return height > lockMin + LOCK_WINDOW_BLOCKS;
+function latestFirst(a:GameView,b:GameView){return (b.createdAt||0)-(a.createdAt||0);}
+function isTerminalGame(g: GameView) { return g.status === "FINALIZED" || g.status === "CANCELLED"; }
+function isMyActiveGame(g: GameView, wallet: string | null) {
+  return !!wallet && (g.creator === wallet || g.joiner === wallet) && (!isTerminalGame(g) || g.claimable === true);
+}
+// A previously observed terminal account must not be resurrected by an older cached lobby snapshot.
+function preferObservedGame(snapshot: GameView, observed?: GameView): GameView {
+  if (!observed || !isTerminalGame(observed)) return snapshot;
+  if (!isTerminalGame(snapshot)) return observed;
+  // Claim completion is monotonic for a given wallet and round.
+  if (snapshot.claimable && !observed.claimable) return observed;
+  return snapshot;
+}
+function replayFromGame(g: GameView, now = Date.now()): ReplayEntry | null {
+  const ts = g.settledAtMs;
+  if (g.status !== "FINALIZED" || !g.outcome || !g.winner || !ts || !Number.isSafeInteger(ts) || ts <= 0 || ts>now+30_000 || now-ts >= GAME_HIDE_MS) return null;
+  return {id:g.id, outcome:g.outcome, winner:g.winner, payoutLamports:String(g.payout??"0"), ts,
+    creator:g.creator, joiner:g.joiner, wagerLamports:g.wager, creatorSide:g.creator_side};
 }
 
 /* --------------------------
@@ -496,138 +219,19 @@ type ReplayEntry = {
   id: string;
   outcome: Side;
   winner: string;
-  payoutYocto: string;
+  payoutLamports: string;
   ts: number;
   creator?: string;
   joiner?: string;
-  wagerYocto?: string;
+  wagerLamports?: string;
   creatorSide?: Side;
 };
-
-function cacheReplay(e: ReplayEntry) {
-  try {
-    localStorage.setItem(`cf_replay_${e.id}`, JSON.stringify(e));
-  } catch {}
-}
-
-function loadReplay(id: string): ReplayEntry | null {
-  try {
-    const raw = localStorage.getItem(`cf_replay_${id}`);
-    if (!raw) return null;
-    const parsed = safeJsonParse(raw);
-    if (!parsed) return null;
-    if (typeof parsed.ts !== "number") return null;
-    if (Date.now() - parsed.ts > GAME_HIDE_MS) return null;
-    if (parsed.outcome !== "Heads" && parsed.outcome !== "Tails") return null;
-    return {
-      id: String(parsed.id || id),
-      outcome: parsed.outcome,
-      winner: String(parsed.winner || ""),
-      payoutYocto: String(parsed.payoutYocto ?? "0"),
-      ts: Number(parsed.ts),
-      creator: typeof parsed.creator === "string" ? parsed.creator : undefined,
-      joiner: typeof parsed.joiner === "string" ? parsed.joiner : undefined,
-      wagerYocto: parsed.wagerYocto != null ? String(parsed.wagerYocto) : undefined,
-      creatorSide:
-        parsed.creatorSide === "Heads" || parsed.creatorSide === "Tails"
-          ? parsed.creatorSide
-          : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function listReplays(): ReplayEntry[] {
-  const out: ReplayEntry[] = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (!k || !k.startsWith("cf_replay_")) continue;
-      const raw = localStorage.getItem(k);
-      if (!raw) continue;
-      const parsed = safeJsonParse(raw);
-      if (!parsed) continue;
-      if (typeof parsed.ts !== "number") continue;
-      if (Date.now() - parsed.ts > GAME_HIDE_MS) continue;
-      if (parsed.outcome !== "Heads" && parsed.outcome !== "Tails") continue;
-
-      out.push({
-        id: String(parsed.id || k.slice("cf_replay_".length)),
-        outcome: parsed.outcome,
-        winner: String(parsed.winner || ""),
-        payoutYocto: String(parsed.payoutYocto ?? "0"),
-        ts: Number(parsed.ts),
-        creator: typeof parsed.creator === "string" ? parsed.creator : undefined,
-        joiner: typeof parsed.joiner === "string" ? parsed.joiner : undefined,
-        wagerYocto: parsed.wagerYocto != null ? String(parsed.wagerYocto) : undefined,
-        creatorSide:
-          parsed.creatorSide === "Heads" || parsed.creatorSide === "Tails"
-            ? parsed.creatorSide
-            : undefined,
-      });
-    }
-  } catch {}
-  out.sort((a, b) => b.ts - a.ts);
-  return out;
-}
-
-function cleanupReplays() {
-  try {
-    const now = Date.now();
-    const toRemove: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (!k || !k.startsWith("cf_replay_")) continue;
-      const raw = localStorage.getItem(k);
-      if (!raw) continue;
-      const parsed = safeJsonParse(raw);
-      const ts = Number(parsed?.ts);
-      if (!Number.isFinite(ts)) continue;
-      if (now - ts > GAME_HIDE_MS) toRemove.push(k);
-    }
-    toRemove.forEach((k) => localStorage.removeItem(k));
-  } catch {}
-}
 
 /* --------------------------
    Modal model
    -------------------------- */
 type ModalMode = "create" | "game" | null;
 type ModalAction = "create" | "join" | "watch" | "replay";
-
-/* --------------------------
-   EXACT: Match ProfilePanel contract shapes
-   -------------------------- */
-type ProfileView =
-  | {
-      account_id: string;
-      username: string;
-      pfp_url: string;
-      pfp_hash?: string;
-      updated_at_ns: string;
-    }
-  | null;
-
-type PlayerXPView = {
-  player: string;
-  xp_milli: string;
-  xp: string;
-  level: string;
-};
-
-function normalizeMediaUrl(u: string | null): string | null {
-  if (!u) return null;
-  const s = String(u).trim();
-  if (!s) return null;
-
-  if (s.startsWith("ipfs://")) {
-    const raw = s.replace("ipfs://", "");
-    const path = raw.startsWith("ipfs/") ? raw.slice("ipfs/".length) : raw;
-    return `https://ipfs.io/ipfs/${path}`;
-  }
-  return s;
-}
 
 function initialsFromName(name: string) {
   const s = String(name || "").replace(/^@/, "").trim();
@@ -640,6 +244,51 @@ function initialsFromName(name: string) {
 /* --------------------------
    Level glow theme (tiered)
    -------------------------- */
+function clampInt(n: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+function levelHexColor(level: number): string {
+  const lv = clampInt(level, 0, 100);
+  if (lv >= 66) return "#ef4444";
+  if (lv >= 41) return "#f59e0b";
+  if (lv >= 26) return "#3b82f6";
+  if (lv >= 10) return "#22c55e";
+  return "#9ca3af";
+}
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "");
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  const a = Math.max(0, Math.min(1, alpha));
+  return `rgba(${r}, ${g}, ${b}, ${a})`;
+}
+function levelBadgeStyle(level: number) {
+  const c = levelHexColor(level);
+  return {
+    color: c,
+    backgroundColor: hexToRgba(c, 0.14),
+    border: `1px solid ${hexToRgba(c, 0.32)}`,
+  };
+}
+
+function levelPillStyle(level: number) {
+  const c = levelHexColor(level);
+  return {
+    ...levelBadgeStyle(level),
+    boxShadow: `0 0 14px ${hexToRgba(c, 0.35)}, 0 0 0 1px ${hexToRgba(c, 0.10)}`,
+    backdropFilter: "blur(8px)",
+    WebkitBackdropFilter: "blur(8px)",
+  };
+}
+
 function levelTheme(lvl: number | null) {
   const n = Math.max(1, Number(lvl || 1));
 
@@ -689,49 +338,90 @@ function levelTheme(lvl: number | null) {
 }
 
 
-/* --------------------------
-   ✅ Account source-of-truth
-   Fixes: creating with the wrong account after switching
-   -------------------------- */
-function pickActiveAccountIdFromStore(state: any): string | null {
-  try {
-    const direct =
-      state?.activeAccountId ??
-      state?.selectedAccountId ??
-      state?.accountId ??
-      null;
-    if (typeof direct === "string" && direct.trim()) return direct.trim();
-
-    const accs = state?.accounts;
-    if (Array.isArray(accs) && accs.length) {
-      const a =
-        accs.find((x: any) => x?.active === true) ||
-        (typeof state?.activeAccountId === "string"
-          ? accs.find((x: any) => x?.accountId === state.activeAccountId)
-          : null) ||
-        accs[0];
-
-      const id = a?.accountId ?? a?.account_id ?? a?.id ?? null;
-      if (typeof id === "string" && id.trim()) return id.trim();
-    }
-  } catch {}
-  return null;
-}
 
 export default function CoinFlip() {
-  const selector = useWalletSelector() as WalletSelectorHook & {
-    store?: { getState: () => any; subscribe?: any };
+  const { connection } = useConnection();
+  const { publicKey, connected } = useWallet();
+  const { network } = useDripzNetwork();
+  const session = useRef({connection, generation:0});
+  if (session.current.connection !== connection) session.current = {connection, generation:session.current.generation+1};
+  const context = useRef({connection, wallet: connected ? publicKey?.toBase58() ?? null : null, network});
+  context.current={connection,wallet:connected ? publicKey?.toBase58() ?? null : null,network};
+  return <CoinFlipSession key={`${session.current.generation}:${network}:${connected ? publicKey?.toBase58() ?? "guest" : "guest"}`} context={context} />;
+}
+function CoinFlipSession({context}:{context:{current:{connection:Connection;wallet:string|null;network:string}}}) {
+  const { connection } = useConnection();
+  const { publicKey, connected, sendTransaction } = useWallet();
+  const { network } = useDripzNetwork();
+
+  const activeAccountId = publicKey?.toBase58() ?? null;
+  const loggedIn = connected && !!activeAccountId;
+  const gameCache = useRef(new ExpiringMap<string,CacheEntry>(800,1500));
+  const gameReads = useRef(new Map<string,Promise<GameView|null>>());
+  const mountedRef = useRef(true);
+
+  const expectedContext = {connection,wallet:loggedIn?activeAccountId:null,network};
+  const stillCurrent = () => currentSession(expectedContext,context.current,mountedRef.current);
+  const checkWallet = () => {
+    if (!stillCurrent() || !loggedIn) throw new WalletContextChangedError("Wallet or connection changed. Try again.");
   };
-  const { signedAccountId, viewFunction, callFunction } = selector;
+  const actionLock = useRef(false);
+  const [,setSubmissionTick] = useState(0);
+  const [checkingPending,setCheckingPending] = useState(false);
+  useEffect(() => {
+    const update=()=>setSubmissionTick(v=>v+1);
+    window.addEventListener(SUBMISSION_EVENT,update);
+    window.addEventListener("storage",update);
+    return ()=>{window.removeEventListener(SUBMISSION_EVENT,update);window.removeEventListener("storage",update);};
+  },[]);
+  const pending = activeAccountId ? pendingSubmission(activeAccountId) : null;
+  const inFlight = !!activeAccountId && submissionInFlight(activeAccountId);
+  const reviewingPending = !!pending && !inFlight;
+  const submissionBlocked = !!pending || inFlight;
+  function beginAction() {
+    if (!stillCurrent()||!loggedIn||!activeAccountId||actionLock.current||submissionInFlight(activeAccountId)||pendingSubmission(activeAccountId)) return false;
+    actionLock.current=true;
+    setModalWorking(true);return true;
+  }
+  function endAction() {
+    actionLock.current=false;
+    if(stillCurrent())setModalWorking(false);
+  }
+  const gameCall = useCallback(async ({method,args={},lamports="0"}:{programId:string;method:string;args?:Record<string,any>;lamports?:string})=>{
+    checkWallet();
+    if(!publicKey)throw Error("Connect your Solana wallet first.");
+    let tx:Transaction;let gameId:string;
+    if(method==="create_game"){
+      if(args.side!=="Heads"&&args.side!=="Tails")throw Error("Invalid Coinflip side.");
+      tx=await buildFlip(connection,publicKey,BigInt(lamports),args.side==="Tails"?1:0,RESERVED_BALANCE_LAMPORTS);
+      gameId=tx.instructions[0].keys[2].pubkey.toBase58();
+    }else{
+      const key=new PublicKey(String(args.game_id));gameId=key.toBase58();
+      if(method==="join_game")tx=await buildEnter(connection,publicKey,key,BigInt(lamports),0,RESERVED_BALANCE_LAMPORTS);
+      else if(method==="claim_game")tx=await buildClaim(connection,publicKey,key,0);
+      else throw Error("Unsupported Coinflip action");
+    }
+    checkWallet();
+    const signature=await sendChecked(connection,publicKey,tx,(transaction,c,opts)=>{checkWallet();return sendTransaction(transaction,c,opts);});
+    gameReads.current.delete(gameId);gameCache.current.delete(gameId);roundRevision.current++;invalidateRounds(connection,0);
+    if (stillCurrent()) {
+      transactionSound("uiSuccess");
+      if (method === "create_game") notify.success(`Coinflip created: ${formatWager(lamports)} SOL.`);
+      else if (method === "join_game") notify.success(`Coinflip joined: ${formatWager(lamports)} SOL.`);
+      else if (method === "claim_game") notify.success("Claim transaction confirmed.");
+    }
+    return {signature,gameId};
+  },[connection,publicKey,sendTransaction,loggedIn,network]);
 
-  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
-
-  const [loggedIn, setLoggedIn] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(true);
   const [minBet, setMinBet] = useState("0");
   const [maxBet, setMaxBet] = useState("0");
   const [balance, setBalance] = useState("0");
-  const [nearUsd, setNearUsd] = useState<number>(0);
+  const [priceSnapshot,setPriceSnapshot] = useState<SolPrice|null>(null);
+  const [configAt,setConfigAt] = useState(0);
+  const [lobbyAt,setLobbyAt] = useState(0);
+  const [balanceAt,setBalanceAt] = useState(0);
+  const [modalReadAt,setModalReadAt] = useState(0);
   const [limitsInfoOpen, setLimitsInfoOpen] = useState(false);
 
   useEffect(() => {
@@ -761,378 +451,87 @@ export default function CoinFlip() {
       document.removeEventListener("keydown", closeLimitsOnEscape, true);
     };
   }, [limitsInfoOpen]);
-  const [profileModalOpen, setProfileModalOpen] = useState(false);
-const [profileModalAccountId, setProfileModalAccountId] = useState<string>("");
-const [profileModalLoading, setProfileModalLoading] = useState(false);
-const [profileModalProfile, setProfileModalProfile] = useState<ProfileView>(null);
-const [profileModalLevel, setProfileModalLevel] = useState<number>(1);
-const [profileModalName, setProfileModalName] = useState<string>("");
-const [profileModalStats, setProfileModalStats] = useState<ProfileStatsState | null>(null);
+  const [profileModalAccountId, setProfileModalAccountId] = useState<string | null>(null);
+  function openProfileModal(accountId: string) {
+    try { setProfileModalAccountId(new PublicKey(accountId).toBase58()); } catch { /* invalid identity */ }
+  }
 
-  async function openProfileModal(accountId: string) {
-  const acct = String(accountId || "").trim();
-  if (!acct) return;
-
-  setProfileModalAccountId(acct);
-  setProfileModalOpen(true);
-  setProfileModalLoading(true);
-  setProfileModalProfile(null);
-  setProfileModalName("");
-  setProfileModalLevel(1);
-  setProfileModalStats(null);
-
-  try {
-    // profile + xp
-    const [profRes, xpRes] = await Promise.allSettled([
-      viewFunction({
-        contractId: PROFILE_CONTRACT,
-        method: "get_profile",
-        args: { account_id: acct },
-      }) as Promise<ProfileView>,
-      viewFunction({
-        contractId: XP_CONTRACT,
-        method: "get_player_xp",
-        args: { player: acct },
-      }) as Promise<PlayerXPView>,
-    ]);
-
-    const prof =
-      profRes.status === "fulfilled" ? (profRes.value as ProfileView) : null;
-    const xp =
-      xpRes.status === "fulfilled" ? (xpRes.value as PlayerXPView) : null;
-
-    const lvlRaw = xp?.level ? Number(xp.level) : 1;
-    const lvl = Number.isFinite(lvlRaw) && lvlRaw > 0 ? lvlRaw : 1;
-
-    setProfileModalProfile(prof);
-    setProfileModalName((prof as any)?.username || acct);
-    setProfileModalLevel(lvl);
-
-    // ✅ stats (same logic as ChatSidebar/Jackpot modal)
-    let coin: PlayerStatsView | null = null;
-    let jack: PlayerStatsView | null = null;
-
-    try {
-      coin = (await viewFunction({
-        contractId: CONTRACT, // coinflip contract
-        method: "get_player_stats",
-        args: { player: acct },
-      })) as PlayerStatsView;
-    } catch {
-      coin = null;
-    }
-
-    // jackpot stats: try account_id first, then player fallback
-    try {
-      jack = (await viewFunction({
-        contractId: JACKPOT_CONTRACT,
-        method: "get_player_stats",
-        args: { account_id: acct },
-      })) as PlayerStatsView;
-    } catch {
+  // Session-bound, bounded identity caches; never trust arbitrary stored image URLs.
+  const profileCache=useRef(new ExpiringMap<string,{name:string;pfp:string}|null>(600,PROFILE_TTL_MS,30_000));
+  const levelCache=useRef(new ExpiringMap<string,number|null>(600,PROFILE_TTL_MS,30_000));
+  const failedImages=useRef(new ExpiringMap<string,true>(600,30_000));
+  const profileInFlightRef=useRef(new Map<string,Promise<void>>());
+  const levelInFlightRef=useRef(new Map<string,Promise<void>>());
+  const [,setIdentityVersion]=useState(0);
+  const identityChanged=()=>{if(stillCurrent())setIdentityVersion(v=>v+1);};
+  function displayName(accountId:string) { return profileCache.current.get(accountId)?.name || shortAcct(accountId); }
+  function pfpUrl(accountId:string) {
+    const url=profileCache.current.get(accountId)?.pfp;
+    return url&&!failedImages.current.has(url)?url:null;
+  }
+  function levelOf(accountId:string) {return levelCache.current.get(accountId)??null;}
+  useEffect(()=>{
+    const updated=(event:Event)=>{
+      const detail=(event as CustomEvent<any>).detail;
+      let id:string;try{id=new PublicKey(String(detail?.accountId||"")).toBase58();}catch{return;}
+      // Invalidate any outstanding older response and use a new program read.
+      profileInFlightRef.current.delete(id);profileCache.current.delete(id);identityChanged();
+      void resolveProfile(id);
+    };
+    window.addEventListener("dripz-profile-updated",updated);
+    return ()=>window.removeEventListener("dripz-profile-updated",updated);
+  },[]);
+  async function resolveProfile(id:string,forceFresh=false) {
+    if(!id||!stillCurrent()||(!forceFresh&&profileCache.current.has(id)))return;
+    const old=profileInFlightRef.current.get(id);if(old)return old;
+    const promise:Promise<void>=Promise.resolve().then(async()=>{
       try {
-        jack = (await viewFunction({
-          contractId: JACKPOT_CONTRACT,
-          method: "get_player_stats",
-          args: { player: acct },
-        })) as PlayerStatsView;
-      } catch {
-        jack = null;
-      }
-    }
-
-    const totalWagerYocto = sumYoctoStr(
-      coin?.total_wagered_yocto ?? "0",
-      jack?.total_wagered_yocto ?? "0"
-    );
-    const pnlYocto = sumYoctoStr(coin?.pnl_yocto ?? "0", jack?.pnl_yocto ?? "0");
-    const highestPayoutYocto = maxYoctoStr(
-      coin?.highest_payout_yocto ?? "0",
-      jack?.highest_payout_yocto ?? "0"
-    );
-
-    setProfileModalStats({
-      totalWager: yoctoToNearNumber4(totalWagerYocto),
-      highestWin: yoctoToNearNumber4(highestPayoutYocto),
-      pnl: yoctoToNearNumber4(pnlYocto),
+        const prof=await coreProfile(connection,id);
+        if(!stillCurrent()||profileInFlightRef.current.get(id)!==promise)return;
+        profileCache.current.set(id,prof?{name:String(prof.username||"").trim().slice(0,32),pfp:safeProfileImage(String(prof.pfp_url||""))}:null);
+        identityChanged();
+      }catch{
+        if(stillCurrent()&&profileInFlightRef.current.get(id)===promise&&!profileCache.current.has(id)){profileCache.current.set(id,null);identityChanged();}
+      }finally{if(profileInFlightRef.current.get(id)===promise)profileInFlightRef.current.delete(id);}
     });
-  } catch {
-    setProfileModalProfile(null);
-    setProfileModalName(acct);
-    setProfileModalLevel(1);
-    setProfileModalStats(null);
-  } finally {
-    setProfileModalLoading(false);
+    profileInFlightRef.current.set(id,promise);return promise;
   }
-}
-
-function closeProfileModal() {
-  setProfileModalOpen(false);
-}
-
-useEffect(() => {
-  if (!profileModalOpen) return;
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") setProfileModalOpen(false);
-  };
-  window.addEventListener("keydown", onKey);
-  return () => window.removeEventListener("keydown", onKey);
-}, [profileModalOpen]);
-
-
-  // caches
-  const [usernames, setUsernames] = useState<Record<string, string>>(() => {
-    try {
-      const raw = localStorage.getItem("cf_usernames_cache");
-      const parsed = raw ? safeJsonParse(raw) : null;
-      return parsed && typeof parsed === "object" ? (parsed as any) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  const [pfps, setPfps] = useState<Record<string, string>>(() => {
-    try {
-      const raw = localStorage.getItem("cf_pfps_cache");
-      const parsed = raw ? safeJsonParse(raw) : null;
-      return parsed && typeof parsed === "object" ? (parsed as any) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  const [levels, setLevels] = useState<Record<string, number>>(() => {
-    try {
-      const raw = localStorage.getItem("cf_levels_cache");
-      const parsed = raw ? safeJsonParse(raw) : null;
-      return parsed && typeof parsed === "object" ? (parsed as any) : {};
-    } catch {
-      return {};
-    }
-  });
-
-
-  // ✅ timestamps for cache freshness (prevents stale name/lvl/pfp across devices)
-  const [profileTs, setProfileTs] = useState<Record<string, number>>(() => {
-    try {
-      const raw = localStorage.getItem("cf_profile_ts_cache");
-      const parsed = raw ? safeJsonParse(raw) : null;
-      return parsed && typeof parsed === "object" ? (parsed as any) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  const [levelTs, setLevelTs] = useState<Record<string, number>>(() => {
-    try {
-      const raw = localStorage.getItem("cf_level_ts_cache");
-      const parsed = raw ? safeJsonParse(raw) : null;
-      return parsed && typeof parsed === "object" ? (parsed as any) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  const PROFILE_TTL_MS = 60_000; // 60s: keeps lobby identities correct even if user updated elsewhere
-  const LEVEL_TTL_MS = 60_000;
-
-
-  const profileInFlightRef = useRef<Set<string>>(new Set());
-  const levelInFlightRef = useRef<Set<string>>(new Set());
-
-  function displayName(accountId: string) {
-    const u = usernames[accountId];
-    return u && u.trim() ? u.trim() : shortAcct(accountId);
-  }
-  function pfpUrl(accountId: string) {
-    const p = pfps[accountId];
-    return p && p.trim() ? p.trim() : null;
-  }
-  function levelOf(accountId: string) {
-    const v = levels[accountId];
-    return Number.isFinite(v) && v > 0 ? v : null;
-  }
-
-  async function resolveProfile(accountId: string, forceFresh = false) {
-    const id = String(accountId || "").trim();
-    if (!id) return;
-
-    const now = Date.now();
-    const last = Number(profileTs[id] || 0);
-
-    const haveU = !!(usernames[id] && String(usernames[id]).trim());
-    const haveP = !!(pfps[id] && String(pfps[id]).trim());
-
-    // ✅ Only skip if we have something AND it's still fresh (or not forcing)
-    const fresh = last > 0 && now - last < PROFILE_TTL_MS;
-    if (!forceFresh && fresh && (haveU || haveP)) return;
-
-    if (profileInFlightRef.current.has(id)) return;
-    profileInFlightRef.current.add(id);
-
-    try {
-      const prof = (await viewFunction({
-        contractId: PROFILE_CONTRACT,
-        method: "get_profile",
-        args: { account_id: id },
-      }).catch(() => null)) as ProfileView;
-
-      const name =
-        prof &&
-        typeof (prof as any)?.username === "string" &&
-        (prof as any).username.trim()
-          ? String((prof as any).username).trim()
-          : null;
-
-      const pfpRaw =
-        prof &&
-        typeof (prof as any)?.pfp_url === "string" &&
-        (prof as any).pfp_url.trim()
-          ? String((prof as any).pfp_url).trim()
-          : null;
-
-      const pfp = normalizeMediaUrl(pfpRaw);
-
-      if (name) {
-        setUsernames((prev) => {
-          const next = { ...prev, [id]: name };
-          try {
-            localStorage.setItem("cf_usernames_cache", JSON.stringify(next));
-          } catch {}
-          return next;
-        });
-      }
-
-      if (pfp) {
-        setPfps((prev) => {
-          const next = { ...prev, [id]: pfp };
-          try {
-            localStorage.setItem("cf_pfps_cache", JSON.stringify(next));
-          } catch {}
-          return next;
-        });
-      }
-
-      // ✅ stamp freshness (even if empty, so we don't spam RPC)
-      setProfileTs((prev) => {
-        const next = { ...prev, [id]: now };
-        try {
-          localStorage.setItem("cf_profile_ts_cache", JSON.stringify(next));
-        } catch {}
-        return next;
-      });
-    } finally {
-      profileInFlightRef.current.delete(id);
-    }
-  }
-
-  async function resolveLevel(accountId: string, forceFresh = false) {
-    const id = String(accountId || "").trim();
-    if (!id) return;
-
-    const now = Date.now();
-    const last = Number(levelTs[id] || 0);
-    const have = Number.isFinite(levels[id]) && (levels[id] as any) > 0;
-
-    const fresh = last > 0 && now - last < LEVEL_TTL_MS;
-    if (!forceFresh && fresh && have) return;
-
-    if (levelInFlightRef.current.has(id)) return;
-    levelInFlightRef.current.add(id);
-
-    try {
-      const px = (await viewFunction({
-        contractId: XP_CONTRACT,
-        method: "get_player_xp",
-        args: { player: id },
-      }).catch(() => null)) as PlayerXPView | null;
-
-      const lvlNum = px?.level ? Number(px.level) : NaN;
-      const lvl = Number.isFinite(lvlNum) && lvlNum > 0 ? lvlNum : 1;
-
-      setLevels((prev) => {
-        const next = { ...prev, [id]: lvl };
-        try {
-          localStorage.setItem("cf_levels_cache", JSON.stringify(next));
-        } catch {}
-        return next;
-      });
-
-      setLevelTs((prev) => {
-        const next = { ...prev, [id]: now };
-        try {
-          localStorage.setItem("cf_level_ts_cache", JSON.stringify(next));
-        } catch {}
-        return next;
-      });
-    } finally {
-      levelInFlightRef.current.delete(id);
-    }
-  }
-
-  function resolveUserCard(accountId: string | undefined, forceFresh = false) {
-    if (!accountId) return;
-    resolveProfile(accountId, forceFresh).catch(() => {});
-    resolveLevel(accountId, forceFresh).catch(() => {});
-  }
-
-  // ✅ Force refresh self card on account switch (prevents “wrong PFP/username” after switching)
-  function forceRefreshCard(accountId: string) {
-    const id = String(accountId || "").trim();
-    if (!id) return;
-
-    setUsernames((prev) => {
-      if (!prev[id]) return prev;
-      const next = { ...prev };
-      delete (next as any)[id];
-      try {
-        localStorage.setItem("cf_usernames_cache", JSON.stringify(next));
-      } catch {}
-      return next;
+  async function resolveLevel(id:string,forceFresh=false) {
+    if(!id||!stillCurrent()||(!forceFresh&&levelCache.current.has(id)))return;
+    const old=levelInFlightRef.current.get(id);if(old)return old;
+    const promise:Promise<void>=Promise.resolve().then(async()=>{
+      try{
+        const x=await coreXp(connection,id);
+        if(!stillCurrent()||levelInFlightRef.current.get(id)!==promise)return;
+        const lvl=Number(x.level);
+        levelCache.current.set(id,Number.isInteger(lvl)&&lvl>=1&&lvl<=100?lvl:null);identityChanged();
+      }catch{if(stillCurrent()&&levelInFlightRef.current.get(id)===promise&&!levelCache.current.has(id)){levelCache.current.set(id,null);identityChanged();}}
+      finally{if(levelInFlightRef.current.get(id)===promise)levelInFlightRef.current.delete(id);}
     });
-
-    setPfps((prev) => {
-      if (!prev[id]) return prev;
-      const next = { ...prev };
-      delete (next as any)[id];
-      try {
-        localStorage.setItem("cf_pfps_cache", JSON.stringify(next));
-      } catch {}
-      return next;
-    });
-
-    setLevels((prev) => {
-      if (!prev[id]) return prev;
-      const next = { ...prev };
-      delete (next as any)[id];
-      try {
-        localStorage.setItem("cf_levels_cache", JSON.stringify(next));
-      } catch {}
-      return next;
-    });
-
-    profileInFlightRef.current.delete(id);
-    levelInFlightRef.current.delete(id);
-
-    // re-fetch
-    resolveUserCard(id, true);
+    levelInFlightRef.current.set(id,promise);return promise;
+  }
+  async function resolveUserCard(id:string|undefined,forceFresh=false) {
+    if(id)await Promise.all([resolveProfile(id,forceFresh),resolveLevel(id,forceFresh)]);
   }
 
   // multiplayer state
   const [createSide, setCreateSide] = useState<Side>("Heads");
-  const [betInput, setBetInput] = useState("0.01");
+  const [betInput, setBetInput] = useState("");
+  const wagerEditedRef = useRef(false);
+  const wagerMin = biLamports(minBet);
+  function editWager(raw: string) { wagerEditedRef.current = true; setBetInput(normalizeWagerInput(raw)); }
+  function quickWager(delta: number) {
+    wagerEditedRef.current=true;
+    try { setBetInput(addCoinflipAmount(betInput,delta)); }
+    catch(e){reportCoinflipError(e instanceof Error?e.message:"Invalid bet amount.");}
+  }
 
-  
-const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
+  const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
   const [myGameIds, setMyGameIds] = useState<string[]>([]);
   const [myGames, setMyGames] = useState<Record<string, GameView | null>>({});
 
   const [watchId, setWatchId] = useState<string | null>(null);
 
-  const [result, setResult] = useState("");
-
-  // current height for expired label
-  const [height, setHeight] = useState<number | null>(null);
 
   // coin animation state
   const [animating, setAnimating] = useState(false);
@@ -1150,45 +549,103 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
   const createAnimTimerRef = useRef<number | null>(null);
 
   const [delayMsLeft, setDelayMsLeft] = useState<number>(0);
+  const [coinRevealing, setCoinRevealing] = useState(false);
   const delayActive = delayMsLeft > 0;
 
   const [outcomePop, setOutcomePop] = useState<
     null | { kind: "win" | "lose"; text: string }
   >(null);
-  const pendingOutcomeRef = useRef<null | { win: boolean; payoutYocto: string }>(
+  const pendingOutcomeRef = useRef<null | { win: boolean; payoutLamports: string }>(
     null
   );
 
-  const mountedRef = useRef(true);
+
+  const queuedFeedback = useRef<{sound: "uiSuccess" | "uiError"; at: number} | null>(null);
+  function transactionSound(sound: "uiSuccess" | "uiError") {
+    if (!mountedRef.current) return;
+    if (document.hidden) { queuedFeedback.current = {sound, at: Date.now()}; return; }
+    queuedFeedback.current = null;
+    playSound(sound);
+  }
+  useEffect(() => {
+    const flush = () => {
+      if (document.hidden || !mountedRef.current) return;
+      const item = queuedFeedback.current; queuedFeedback.current = null;
+      if (item && Date.now()-item.at < 30000) void unlockAudio().then(() => { if (mountedRef.current && !document.hidden) playSound(item.sound); });
+    };
+    document.addEventListener("visibilitychange", flush);
+    return () => { document.removeEventListener("visibilitychange", flush); queuedFeedback.current = null; };
+  }, []);
+  function reportCoinflipError(message: string) {
+    if (!stillCurrent()) return;
+    transactionSound("uiError");
+    notify.error(message);
+  }
   const animTimerRef = useRef<number | null>(null);
+  const flipSoundTimers = useRef<number[]>([]);
+  const countdownSoundSecond = useRef(0);
 
   const delayIntervalRef = useRef<number | null>(null);
   const delayTimeoutRef = useRef<number | null>(null);
   const delayEndAtRef = useRef<number>(0);
 
-  const busy = animating || delayActive;
+  const busy = animating || delayActive || coinRevealing;
 
   // UI hide timers
   const seenAtRef = useRef<Map<string, number>>(new Map());
-  const resolvedAtRef = useRef<Map<string, number>>(new Map());
-  const [tickNow, setTickNow] = useState(0);
+  const [tickNow, setTickNow] = useState(()=>Date.now());
+  const solUsd=priceSnapshot&&tickNow<priceSnapshot.expiresAt?priceSnapshot.usd:0;
+  const configFresh=freshness(configAt,Date.now(),LIVE_DATA_MAX_AGE);
+  const lobbyFresh=freshness(lobbyAt,Date.now(),LIVE_DATA_MAX_AGE);
+  const modalFresh=freshness(modalReadAt,Date.now(),10_000);
 
   // modal
+  const modalRequestRef = useRef(0);
   const [modalMode, setModalMode] = useState<ModalMode>(null);
   const [modalAction, setModalAction] = useState<ModalAction>("create");
   const [modalGameId, setModalGameId] = useState<string | null>(null);
   const [modalGame, setModalGame] = useState<GameView | null>(null);
   const [modalReplay, setModalReplay] = useState<ReplayEntry | null>(null);
   const [modalWorking, setModalWorking] = useState(false);
+  const modalElementRef=useRef<HTMLDivElement>(null);
+  const modalTriggerRef=useRef<HTMLElement|null>(null);
+  const [reducedMotion,setReducedMotion]=useState(()=>window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  useEffect(()=>{
+    const mq=window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update=()=>setReducedMotion(mq.matches);
+    mq.addEventListener("change",update);return ()=>mq.removeEventListener("change",update);
+  },[]);
+  useEffect(()=>{
+    if(modalMode)modalElementRef.current?.focus({preventScroll:true});
+    else {modalTriggerRef.current?.focus({preventScroll:true});modalTriggerRef.current=null;}
+  },[modalMode]);
   const [coinSettleVisible, setCoinSettleVisible] = useState(false);
+  const visibleGameRef = useRef<string | null>(null);
+  visibleGameRef.current = modalMode === "game" ? modalGameId : null;
+  function clearFlipSoundTimers() {
+    flipSoundTimers.current.forEach(id => window.clearTimeout(id));
+    flipSoundTimers.current = [];
+  }
+  function gameSound(id: string, sound: SoundName) {
+    if (mountedRef.current && visibleGameRef.current === id && !document.hidden) playSound(sound);
+  }
+  function clickSound() {
+    const at = performance.now();
+    void unlockAudio().then(() => { if (mountedRef.current && performance.now()-at < 150) playSound("uiClick"); });
+  }
+  function captureClick(e: ReactMouseEvent<HTMLDivElement>) {
+    if (!(e.target instanceof Element)) return;
+    const control = e.target.closest('button, a[href], [role="button"], [role="radio"]');
+    if (control && e.currentTarget.contains(control) && !control.closest(':disabled, [aria-disabled="true"]')) clickSound();
+  }
 
   const coinSettlingActive = useMemo(() => {
     if (!coinSettleVisible) return false;
     if (modalMode !== "game") return false;
     if (modalAction === "replay") return false;
-    if (animating) return false;
+    if (animating || delayActive || coinRevealing) return false;
     return true;
-  }, [coinSettleVisible, modalMode, modalAction, animating]);
+  }, [coinSettleVisible, modalMode, modalAction, animating, delayActive, coinRevealing]);
 
   useEffect(() => {
     if (modalMode !== "game" || modalAction === "replay") {
@@ -1196,40 +653,53 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
     }
   }, [modalMode, modalAction]);
 
+  // Audio only: wait for a confirmed two-player match, never wallet approval.
+  const waitingAudioGame = modalMode === "game" && modalAction !== "replay" &&
+    modalGameId && modalGame?.id === modalGameId && !!modalGame.joiner &&
+    (modalGame.status === "JOINED" || modalGame.status === "LOCKED") &&
+    coinSettlingActive && !modalWorking ? modalGameId : null;
+
+  const lastWaitingPulse = useRef<{id: string; at: number} | null>(null);
+  useEffect(() => {
+    if (!waitingAudioGame) return;
+    const pulse = () => {
+      if (document.hidden || !mountedRef.current || visibleGameRef.current !== waitingAudioGame) return;
+      const now = performance.now();
+      const last = lastWaitingPulse.current;
+      if (last?.id === waitingAudioGame && now - last.at < 2200) return;
+      lastWaitingPulse.current = {id: waitingAudioGame, at: now};
+      gameSound(waitingAudioGame, "cfWaiting");
+    };
+    pulse();
+    const timer = window.setInterval(pulse, 2400);
+    return () => window.clearInterval(timer);
+    // gameSound reads current visibility and mounted refs; polling must not restart the loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitingAudioGame]);
+
   // Replays list (TTL)
   const [replays, setReplays] = useState<ReplayEntry[]>([]);
-  const [replayGames, setReplayGames] = useState<Record<string, GameView | null>>({});
+  const recentDialogRef = useRef<HTMLDialogElement>(null);
+  const recentButtonRef = useRef<HTMLButtonElement>(null);
+  function recordReplays(items:ReplayEntry[]) {
+    if(!items.length||!stillCurrent())return;
+    setReplays(old=>{
+      const map=new Map(old.map(r=>[r.id,r]));
+      for(const item of items)map.set(item.id,item);
+      return [...map.values()].filter(r=>Date.now()-r.ts<GAME_HIDE_MS).sort((a,b)=>b.ts-a.ts).slice(0,MAX_REPLAYS);
+    });
+  }
 
   // Lobby scan
   const lobbyScanLock = useRef(false);
-  const [highestSeenId, setHighestSeenId] = useState<number>(() => {
-    try {
-      const v = localStorage.getItem("cf_highestSeenId");
-      const n = Number(v || "1");
-      return Number.isFinite(n) && n > 0 ? n : 1;
-    } catch {
-      return 1;
-    }
-  });
-  const highestSeenIdRef = useRef<number>(highestSeenId);
-  useEffect(() => {
-    highestSeenIdRef.current = highestSeenId;
-  }, [highestSeenId]);
-
+  const lobbyQueued = useRef(false);
+  const roundRevision=useRef(0);
+  const observedTerminalRef = useRef(new Map<string,GameView>());
   // watched game observed non-final at least once
   const watchSawNonFinalRef = useRef<Map<string, boolean>>(new Map());
-
-  function bumpHighestSeenId(idStr: string) {
-    const n = Number(idStr);
-    if (!Number.isFinite(n) || n <= 0) return;
-    setHighestSeenId((prev) => {
-      const next = Math.max(prev, n);
-      highestSeenIdRef.current = next;
-      try {
-        localStorage.setItem("cf_highestSeenId", String(next));
-      } catch {}
-      return next;
-    });
+  function rememberWatch(id:string, nonFinal:boolean){
+    watchSawNonFinalRef.current.set(id,nonFinal);
+    while(watchSawNonFinalRef.current.size>800)watchSawNonFinalRef.current.delete(watchSawNonFinalRef.current.keys().next().value!);
   }
 
   useEffect(() => {
@@ -1239,90 +709,12 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
     };
   }, []);
 
-  // ✅ Keep activeAccountId synced to wallet-selector store + hook value
-  useEffect(() => {
-    let stopped = false;
-
-    const readNow = () => {
-      if (stopped) return;
-      const st = selector?.store?.getState?.();
-      const fromStore = pickActiveAccountIdFromStore(st);
-      const fromHook =
-        typeof signedAccountId === "string" && signedAccountId.trim()
-          ? signedAccountId.trim()
-          : null;
-      const next = fromStore || fromHook || null;
-      setActiveAccountId((prev) => (prev === next ? prev : next));
-    };
-
-    readNow();
-
-    let unsub: any = null;
-    try {
-      const sub = selector?.store?.subscribe;
-      if (typeof sub === "function") {
-        unsub = sub(() => readNow());
-      }
-    } catch {}
-
-    const i = window.setInterval(() => readNow(), 800);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(i);
-      try {
-        if (typeof unsub === "function") unsub();
-      } catch {}
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selector?.store, signedAccountId]);
-
-  useEffect(() => {
-    const id = activeAccountId;
-
-    setLoggedIn(!!id);
-
-    // ✅ When account switches, refresh self card and stop any stale “watch”
-    setResult("");
-    clearOutcomeForNonReplayActions();
-    setWatchId(null);
-    setModalMode(null);
-    setModalGameId(null);
-    setModalGame(null);
-    setModalReplay(null);
-
-    if (id) {
-      fetchBalance(id);
-      // force refresh so we never show old cached user for the new account
-      forceRefreshCard(id);
-    } else {
-      setBalance("0");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeAccountId]);
-
-  useEffect(() => {
-    let stop = false;
-    const run = async () => {
-      const h = await fetchBlockHeight();
-      if (!stop) setHeight(h);
-    };
-    run().catch(() => {});
-    const i = window.setInterval(() => run().catch(() => {}), 10_000);
-    return () => {
-      stop = true;
-      window.clearInterval(i);
-    };
-  }, []);
-
-  useEffect(() => {
-    const i = window.setInterval(() => {
-      setTickNow(Date.now());
-      cleanupReplays();
-      setReplays(listReplays());
-    }, 500);
-    return () => window.clearInterval(i);
-  }, []);
+  useEffect(()=>{
+    const pulse=()=>setTickNow(Date.now());
+    const timer=window.setInterval(pulse,1000);
+    document.addEventListener("visibilitychange",pulse);
+    return ()=>{window.clearInterval(timer);document.removeEventListener("visibilitychange",pulse);};
+  },[]);
 
   function clearDelayTimers() {
     if (delayIntervalRef.current) {
@@ -1335,6 +727,7 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
     }
     delayEndAtRef.current = 0;
     setDelayMsLeft(0);
+    setCoinRevealing(false);
   }
 
   function clearOutcomePopup() {
@@ -1343,76 +736,88 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
   }
 
   function clearOutcomeForNonReplayActions() {
+    clearFlipSoundTimers();
     clearOutcomePopup();
     clearDelayTimers();
+    if (animTimerRef.current !== null) { window.clearTimeout(animTimerRef.current); animTimerRef.current = null; }
+    setAnimating(false);
     setCoinSettleVisible(false);
   }
 
-  async function fetchBalance(accountId: string) {
-    try {
-      const json = await rpcPost({
-        jsonrpc: "2.0",
-        id: "balance",
-        method: "query",
-        params: {
-          request_type: "view_account",
-          finality: "final",
-          account_id: accountId,
-        },
-      });
-
-      const amount = json?.result?.amount ?? json?.result?.value?.amount ?? null;
-      if (typeof amount === "string") {
-        if (mountedRef.current) setBalance(amount);
-        return;
-      }
-    } catch {}
-
-    try {
-      const state = selector?.store?.getState?.();
-      const acc = state?.accounts?.find((a: any) => a?.accountId === accountId);
-      const fallback =
-        acc?.balance ??
-        acc?.amount ??
-        state?.accountState?.amount ??
-        state?.wallet?.account?.amount;
-      if (fallback && mountedRef.current) setBalance(String(fallback));
-    } catch {}
-  }
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function load() {
-      // retry-friendly: if RPC flakes, this effect will re-run when viewFunction identity changes
-      const limits = await viewFunction({
-        contractId: CONTRACT,
-        method: "get_limits",
-      });
-      const pausedV = await viewFunction({
-        contractId: CONTRACT,
-        method: "is_paused",
-      });
-
-      if (cancelled) return;
-      setMinBet(String(limits?.min_bet ?? "0"));
-      setMaxBet(String(limits?.max_bet ?? "0"));
-      setPaused(!!pausedV);
-    }
-
-    load().catch(() => {
-      // keep existing state; don’t spam console
+  const balanceRead=useRef<Promise<void>|null>(null);
+  const balanceGeneration=useRef(0);
+  async function fetchBalance(accountId:string,force=false) {
+    if(!stillCurrent()||accountId!==activeAccountId)return;
+    if(!force&&balanceRead.current)return balanceRead.current;
+    const generation=++balanceGeneration.current;
+    const job:Promise<void>=Promise.resolve().then(async()=>{
+      try {
+        const lamports=await connection.getBalance(new PublicKey(accountId),"confirmed");
+        if(stillCurrent()&&generation===balanceGeneration.current){setBalance(String(lamports));setBalanceAt(Date.now());}
+      }catch{if(stillCurrent()&&generation===balanceGeneration.current)setBalanceAt(0);}
+      finally{if(balanceRead.current===job)balanceRead.current=null;}
     });
-
-    return () => {
-      cancelled = true;
+    balanceRead.current=job;return job;
+  }
+  useEffect(()=>{
+    if(!activeAccountId||!loggedIn)return;
+    let stopped=false,polling=false;let timer:number|undefined,subscription:number|undefined;
+    const resume=()=>{
+      if(stopped||polling||document.hidden)return;polling=true;
+      if(timer!==undefined)window.clearTimeout(timer);
+      void fetchBalance(activeAccountId).finally(()=>{polling=false;if(!stopped)timer=window.setTimeout(resume,30000);});
     };
-  }, [viewFunction]);
+    try{subscription=connection.onAccountChange(new PublicKey(activeAccountId),info=>{
+      if(!stopped&&stillCurrent()){balanceGeneration.current++;balanceRead.current=null;setBalance(String(info.lamports));setBalanceAt(Date.now());}
+    },"confirmed");}catch{}
+    resume();document.addEventListener("visibilitychange",resume);
+    return ()=>{stopped=true;if(timer!==undefined)window.clearTimeout(timer);document.removeEventListener("visibilitychange",resume);if(subscription!==undefined)void connection.removeAccountChangeListener(subscription).catch(()=>{});};
+  },[connection,activeAccountId,loggedIn]);
 
-  function startFlipAnimation(target: Side) {
+  useEffect(()=>{
+    let stopped=false,busy=false;let timer:number|undefined;
+    const load=async()=>{
+      if(stopped||busy||document.hidden)return;busy=true;
+      if(timer!==undefined)window.clearTimeout(timer);
+      try {
+        const limits=await gamesConfig(connection);
+        if(stopped||!stillCurrent())return;
+        const min=asBig(limits.minBet),max=asBig(limits.maxBet);
+        if(min<=0n||max<min||max>(1n<<64n)-1n)throw Error("Invalid Coinflip limits");
+        setMinBet(min.toString());setMaxBet(max.toString());
+        if(!wagerEditedRef.current)setBetInput(formatWagerLamports(min));
+        setPaused(!!(limits.paused||(limits.pausedMask&1)||!hasPrice));
+        setConfigAt(Date.now());
+      }catch{if(!stopped&&stillCurrent())setConfigAt(0);}
+      finally{busy=false;if(!stopped)timer=window.setTimeout(load,15000);}
+    };
+    void load();const resume=()=>{if(!document.hidden)void load();else setConfigAt(0);};
+    document.addEventListener("visibilitychange",resume);
+    return ()=>{stopped=true;if(timer!==undefined)window.clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+  },[connection]);
+
+  function startFlipAnimation(target: Side, from: number, gameId: string, replay: boolean) {
     if (animTimerRef.current) window.clearTimeout(animTimerRef.current);
 
-    const from = coinRot;
+    clearFlipSoundTimers();
+    if (!mountedRef.current||visibleGameRef.current!==gameId)return;
+    if (reducedMotion) {
+      setAnimating(false);setCoinSettleVisible(false);setCoinRot(rotationForSide(target));
+      const pending=pendingOutcomeRef.current;pendingOutcomeRef.current=null;
+      if(pending)setOutcomePop({kind:pending.win?"win":"lose",text:pending.win?`+${lamportsToSol(pending.payoutLamports)}`:"Loss"});
+      return;
+    }
+    gameSound(gameId, "cfSwoosh");
+    // Match the existing CSS cubic-bezier(.15,.75,.10,1) half-turn crossings.
+    const degrees = (target === "Tails" ? 180 : 0) + 1440 - from;
+    const bez = (t: number, p: number, q: number) => 3*(1-t)**2*t*p + 3*(1-t)*t*t*q + t**3;
+    for (let angle = 90; angle < degrees; angle += 180) {
+      let lo = 0, hi = 1;
+      for (let i=0; i<24; i++) { const mid=(lo+hi)/2; if (bez(mid,.75,1)<angle/degrees) lo=mid; else hi=mid; }
+      const ms = Math.round(bez((lo+hi)/2,.15,.10)*ANIM_DURATION_MS);
+      flipSoundTimers.current.push(window.setTimeout(() => gameSound(gameId,"cfFlip"), ms));
+    }
+
     const to = target === "Tails" ? 180 : 0;
 
     setSpinFrom(from);
@@ -1422,45 +827,59 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
     setSpinKey((k) => k + 1);
 
     animTimerRef.current = window.setTimeout(() => {
+      if(!mountedRef.current||visibleGameRef.current!==gameId)return;
+      clearFlipSoundTimers();
       setAnimating(false);
       setCoinRot(to);
+      gameSound(gameId, "cfLand");
 
       const pending = pendingOutcomeRef.current;
       if (pending) {
         pendingOutcomeRef.current = null;
         const text = pending.win
-          ? `+${yoctoToNear(pending.payoutYocto)}`
+          ? `+${lamportsToSol(pending.payoutLamports)}`
           : "Loss";
         setOutcomePop({ kind: pending.win ? "win" : "lose", text });
+        if (!replay) flipSoundTimers.current.push(window.setTimeout(() => gameSound(gameId, pending.win ? "cfWin" : "cfLoss"), 160));
       }
 
       animTimerRef.current = null;
     }, ANIM_DURATION_MS);
   }
 
-  function startDelayedFlip(target: Side) {
+  function startDelayedFlip(target: Side, makerSide: Side, gameId: string, replay = false) {
+    if(!mountedRef.current||visibleGameRef.current!==gameId)return;
+    const makerRotation = rotationForSide(makerSide);
+    setCoinRot(makerRotation);
     clearDelayTimers();
-
-    const endAt = Date.now() + START_DELAY_MS;
+    setCoinSettleVisible(false);
+    if(reducedMotion){startFlipAnimation(target,makerRotation,gameId,replay);return;}
+    const endAt = performance.now() + START_DELAY_MS;
     delayEndAtRef.current = endAt;
     setDelayMsLeft(START_DELAY_MS);
-
+    countdownSoundSecond.current = Math.ceil(START_DELAY_MS / 1000);
+    gameSound(gameId, "jpCountdownTick");
     delayIntervalRef.current = window.setInterval(() => {
-      const left = Math.max(0, delayEndAtRef.current - Date.now());
+      // Keep the final numeral mounted until the explicit handoff.
+      const left = Math.max(1, endAt - performance.now());
       setDelayMsLeft(left);
-      if (left <= 0) {
-        if (delayIntervalRef.current) {
-          window.clearInterval(delayIntervalRef.current);
-          delayIntervalRef.current = null;
-        }
-        setDelayMsLeft(0);
+      const second = Math.ceil(left / 1000);
+      if (second < countdownSoundSecond.current) {
+        countdownSoundSecond.current = second;
+        if (performance.now() < endAt) gameSound(gameId, "jpCountdownTick");
       }
-    }, 100);
-
+    }, 50);
     delayTimeoutRef.current = window.setTimeout(() => {
+      if (!mountedRef.current||visibleGameRef.current!==gameId) return;
       clearDelayTimers();
-      if (!mountedRef.current) return;
-      startFlipAnimation(target);
+      setCoinRevealing(true);
+      // Separate render phase: countdown removed, maker coin returns to full opacity.
+      delayTimeoutRef.current = window.setTimeout(() => {
+        delayTimeoutRef.current = null;
+        if (!mountedRef.current||visibleGameRef.current!==gameId) return;
+        setCoinRevealing(false);
+        startFlipAnimation(target, makerRotation, gameId, replay);
+      }, COIN_REVEAL_MS);
     }, START_DELAY_MS);
   }
 
@@ -1470,6 +889,7 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
 
     const from = createCoinRot;
     const to = target === "Tails" ? 180 : 0;
+    if(reducedMotion){setCreateCoinRot(to);setCreateAnimating(false);return;}
 
     setCreateSpinFrom(from);
     setCreateSpinTo(to);
@@ -1483,262 +903,128 @@ const [lobbyGames, setLobbyGames] = useState<GameView[]>([]);
     }, CREATE_PREVIEW_ANIM_MS);
   }
 
-async function fetchGame(gameId: string): Promise<GameView | null> {
-  const id = String(gameId || "").trim();
-  if (!id) return null;
+async function fetchGame(gameId:string,force=false):Promise<GameView|null>{
+  const id=String(gameId||"").trim();if(!id||!stillCurrent())return null;
+  const cached=gameCache.current.get(id);
+  if(!force&&cached)return cached.g;
+  const old=gameReads.current.get(id);if(old)return old;
+  const promise:Promise<GameView|null>=Promise.resolve().then(async()=>{
+    try{
+      const key=new PublicKey(id);const r=await getLiveCoinflip(connection,key);
+      if(!stillCurrent()||gameReads.current.get(id)!==promise)return null;
+      const g=r?newFlipView(key,r,activeAccountId):null;
+      gameCache.current.set(id,{g,ts:Date.now()});return g;
+    }finally{if(gameReads.current.get(id)===promise)gameReads.current.delete(id);}
+  });
+  gameReads.current.set(id,promise);return promise;
+}
 
-  // ✅ cache: short TTL (fast UI, still fresh)
-  // - cache hits keep lobby instant
-  // - null cached briefly prevents hammering missing ids
-  const cached = getCachedGame(id, 1500);
-  if (cached !== undefined) return cached;
-
-  // ✅ prefer direct RPC call_function (usually faster than viewFunction)
-  try {
-    const g = await rpcView(CONTRACT, "get_game", { game_id: id });
-    const out = g ? (g as GameView) : null;
-    setCachedGame(id, out);
-    return out;
-  } catch {
-    // fallback to wallet-selector viewFunction
-  }
-
-  try {
-    const g = await viewFunction({
-      contractId: CONTRACT,
-      method: "get_game",
-      args: { game_id: id },
-    });
-    const out = g ? (g as GameView) : null;
-    setCachedGame(id, out);
-    return out;
-  } catch {
-    // cache null briefly so we don't refetch this id 20x in a row
-    setCachedGame(id, null);
-    return null;
+function rememberTerminal(g: GameView) {
+  if (isTerminalGame(g)) {
+    const old=observedTerminalRef.current.get(g.id);
+    if (!old || old.claimable !== g.claimable) {
+      observedTerminalRef.current.set(g.id,g);
+      // Keep this page's list coherent immediately, without invalidating Jackpot reads.
+      if (observedTerminalRef.current.size>800) observedTerminalRef.current.delete(observedTerminalRef.current.keys().next().value!);
+    }
   }
 }
 
-
-  async function refreshMyGameIds() {
-    const me = activeAccountId;
-    if (!me) return;
-    try {
-      const ids = await viewFunction({
-        contractId: CONTRACT,
-        method: "get_open_game_ids",
-        args: { player: me },
-      });
-      if (Array.isArray(ids)) setMyGameIds(ids.map(String));
-    } catch {}
+function observeGame(g: GameView) {
+  g=preferObservedGame(g,observedTerminalRef.current.get(g.id));
+  rememberTerminal(g);
+  setLobbyGames(prev=>g.status==="PENDING"?[g,...prev.filter(row=>row.id!==g.id)].sort(latestFirst).slice(0,25):prev.filter(row=>row.id!==g.id));
+  if (isMyActiveGame(g,activeAccountId)) {
+    setMyGameIds(prev=>prev.includes(g.id)?prev:[g.id,...prev]);
+    setMyGames(prev=>({...prev,[g.id]:g}));
+  } else {
+    setMyGameIds(prev=>prev.filter(id=>id!==g.id));
+    setMyGames(prev=>{if(!(g.id in prev))return prev;const next={...prev};delete next[g.id];return next;});
   }
-
-async function refreshMyGames(ids: string[]) {
-  if (!ids.length) {
-    setMyGames({});
-    return;
-  }
-
-  // ✅ parallel fetch, limited to avoid rate limiting
-  const CONCURRENCY = 2;
-
-  const entries = await mapLimit(
-    ids,
-    CONCURRENCY,
-    async (id) => [id, await fetchGame(id)] as const
-  );
-
-  const map: Record<string, GameView | null> = {};
-  for (const [id, g] of entries) {
-    map[id] = g;
-
-    if (g) {
-      const existedBefore = seenAtRef.current.has(id);
-      seenAtRef.current.set(id, Date.now());
-
-      if (isExpiredJoin(g, height)) {
-        if (!resolvedAtRef.current.has(id)) resolvedAtRef.current.set(id, Date.now());
-      }
-
-      // If this game id was never seen on this device, force-refresh identity
-      // (fixes cross-device stale name/level/pfp caches on newly created games)
-      const isNew = !existedBefore;
-      if (g.creator) resolveUserCard(g.creator, isNew);
-      if (g.joiner) resolveUserCard(g.joiner, isNew);
-      if (g.winner) resolveUserCard(g.winner);
-    }
-  }
-
-  setMyGames(map);
+  const replay=replayFromGame(g);
+  if(replay)recordReplays([replay]);
 }
 
-
-async function scanLobby() {
-  if (lobbyScanLock.current) return;
-  lobbyScanLock.current = true;
-
-  try {
-    const hs = highestSeenIdRef.current || 1;
-    const hsOld = hs;
-    const start = Math.max(1, hs - 50);
-    const end = hs + 6;
-
-    // build id list
-    const ids: string[] = [];
-    for (let i = start; i <= end; i++) ids.push(String(i));
-
-    // ✅ parallel fetch (limited)
-    const CONCURRENCY = 2;
-    const results = await mapLimit(ids, CONCURRENCY, async (id) => {
-      const g = await fetchGame(id);
-      return g ? g : null;
-    });
-
-    const found: GameView[] = [];
-    let nullStreak = 0;
-
-    for (let idx = 0; idx < ids.length; idx++) {
-      const idStr = ids[idx];
-      const i = Number(idStr);
-      const g = results[idx];
-
-      if (!g) {
-        if (i > hs) nullStreak++;
-        if (i > hs && nullStreak >= 12) break;
-        continue;
-      }
-
-      nullStreak = 0;
-
-      // ✅ bump highest seen
-      if (i > highestSeenIdRef.current) bumpHighestSeenId(String(i));
-
-      seenAtRef.current.set(g.id, Date.now());
-
-      if (g.status === "PENDING") found.push(g);
-
-      const isNew = i > hsOld;
-      if (g.creator) resolveUserCard(g.creator, isNew);
-      if (g.joiner) resolveUserCard(g.joiner, isNew);
-
-      if (g.status === "FINALIZED" && g.outcome && g.winner) {
-        if (!resolvedAtRef.current.has(g.id))
-          resolvedAtRef.current.set(g.id, Date.now());
-
-        cacheReplay({
-          id: g.id,
-          outcome: g.outcome,
-          winner: g.winner,
-          payoutYocto: String(g.payout ?? "0"),
-          ts: Date.now(),
-          creator: g.creator,
-          joiner: g.joiner,
-          wagerYocto: String(g.wager ?? "0"),
-          creatorSide: (g.creator_side as Side) || "Heads",
-        });
-
-        resolveUserCard(g.winner, i > hsOld);
-      }
+async function scanLobby(){
+  if(lobbyScanLock.current){lobbyQueued.current=true;return;}
+  lobbyScanLock.current=true;const revision=roundRevision.current;
+  try{
+    const rows=await cachedRounds(connection,0);
+    if(!stillCurrent()||revision!==roundRevision.current)return;
+    const all=rows.map(({publicKey:key,account:r})=>{
+      const g=newFlipView(key,r,activeAccountId);
+      const current=preferObservedGame(g,observedTerminalRef.current.get(g.id));
+      if (seenAtRef.current.has(g.id) || observedTerminalRef.current.has(g.id) || (activeAccountId && (g.creator===activeAccountId||g.joiner===activeAccountId) && (g.claimable || !!replayFromGame(g)))) rememberTerminal(current);
+      return current;
+    }).sort(latestFirst);
+    const open=all.filter(g=>g.status==="PENDING").slice(0,25);
+    const own=all.filter(g=>isMyActiveGame(g,activeAccountId));
+    setLobbyGames(open);setMyGameIds(own.map(g=>g.id));setMyGames(Object.fromEntries(own.map(g=>[g.id,g])));
+    setLobbyAt(Date.now());
+    const recent:ReplayEntry[]=[];
+    for(const g of all)if(activeAccountId&&(g.creator===activeAccountId||g.joiner===activeAccountId)){
+      const replay=replayFromGame(g);if(replay)recent.push(replay);
     }
-
-    found.sort((a, b) => Number(b.id) - Number(a.id));
-    setLobbyGames(found.slice(0, 25));
-  } finally {
-    lobbyScanLock.current = false;
-  }
+    recordReplays(recent);
+    for(const g of [...open,...own]){
+      if(!seenAtRef.current.has(g.id))seenAtRef.current.set(g.id,Date.now());
+    }
+    while(seenAtRef.current.size>800)seenAtRef.current.delete(seenAtRef.current.keys().next().value!);
+  }catch(e){if(stillCurrent())setLobbyAt(0);throw e;}
+  finally{lobbyScanLock.current=false;if(lobbyQueued.current){lobbyQueued.current=false;if(stillCurrent()&&!document.hidden)void scanLobby().catch(()=>{});}}
 }
 
-
-  // ✅ Stable lobby timers (no dependency on highestSeenId so it doesn’t “disconnect” / restart constantly)
-  useEffect(() => {
-    const me = activeAccountId;
-
-    if (!me) {
-      setMyGameIds([]);
-      setMyGames({});
-      setLobbyGames([]);
-      return;
-    }
-
-    refreshMyGameIds().catch(() => {});
-    scanLobby().catch(() => {});
-
-    const i1 = window.setInterval(
-      () => refreshMyGameIds().catch(() => {}),
-      10_000
-    );
-    const i2 = window.setInterval(() => scanLobby().catch(() => {}), 15_000);
-
-    return () => {
-      window.clearInterval(i1);
-      window.clearInterval(i2);
+  // Retain the shared 15-second confirmed snapshot; no hidden-tab lobby scans.
+  useEffect(()=>{
+    let stopped=false,running=false;let timer:number|undefined;
+    const run=async()=>{
+      if(stopped||running||document.hidden)return;running=true;
+      if(timer!==undefined)window.clearTimeout(timer);
+      await scanLobby().catch(()=>{});running=false;
+      if(!stopped)timer=window.setTimeout(run,15_500);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeAccountId]);
-
-  useEffect(() => {
-    refreshMyGames(myGameIds).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myGameIds.join("|"), height]);
+    const resume=()=>{if(!document.hidden)void run();else setLobbyAt(0);};
+    void run();document.addEventListener("visibilitychange",resume);
+    return ()=>{stopped=true;if(timer!==undefined)window.clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+  },[connection,activeAccountId]);
 
   const lastFinalKeyRef = useRef<string>("");
   useEffect(() => {
-    if (!watchId) {
-      return;
-    }
+    if (!watchId || modalMode!=="game" || modalAction==="replay" || modalGameId!==watchId) return;
 
-    watchSawNonFinalRef.current.set(watchId, false);
+    if (!watchSawNonFinalRef.current.has(watchId)) watchSawNonFinalRef.current.set(watchId, false);
 
     let stopped = false;
+    let inFlight = false;
+    let matched = false;
+    const request=modalRequestRef.current;
+    const current=()=>!stopped&&stillCurrent()&&modalRequestRef.current===request&&visibleGameRef.current===watchId;
+    let lastRead = 0;
+    let subscription: number | undefined;
 
     const run = async () => {
-      const g = await fetchGame(watchId);
-      if (stopped) return;
+      if (!current() || inFlight || document.hidden) return;
+      inFlight = true;
+      lastRead = Date.now();
+      try {
+      const g = await fetchGame(watchId, true);
+      if (!current()) return;
+      if (!g) {setModalReadAt(0);setModalGame(null);return;}
+      setModalReadAt(Date.now());setModalGame(g);
+      observeGame(g);
+      matched = !!g.joiner && !isTerminalGame(g);
+      setCoinSettleVisible(!!g.joiner && (g.status === "JOINED" || g.status === "LOCKED"));
 
-      setModalGame(g);
-
-      if (!g) return;
-
-      // Force-refresh identity the first time we see this game id on this device
-      // (helps ensure creator/joiner cards show correct name/level/pfp across devices)
-      const existedBefore = seenAtRef.current.has(g.id);
-      if (!existedBefore) seenAtRef.current.set(g.id, Date.now());
-      const isNew = !existedBefore;
-      if (g.creator) resolveUserCard(g.creator, isNew);
-      if (g.joiner) resolveUserCard(g.joiner, isNew);
-      if (g.winner) resolveUserCard(g.winner);
-
-      if (g.status !== "FINALIZED") {
-        watchSawNonFinalRef.current.set(g.id, true);
-      }
-
-      const expired = isExpiredJoin(g, height);
-      if (expired) {
-        if (!resolvedAtRef.current.has(g.id))
-          resolvedAtRef.current.set(g.id, Date.now());
+      if (!isTerminalGame(g)) {
+        rememberWatch(g.id,true);
       }
 
       if (g.status === "FINALIZED" && g.outcome && g.winner) {
-        const payoutYocto = String(g.payout ?? "0");
-        const finalKey = `${watchId}:${g.winner}:${g.outcome}:${payoutYocto}`;
+        setCoinSettleVisible(false);
+        const payoutLamports = String(g.payout ?? "0");
+        const finalKey = `${watchId}:${g.winner}:${g.outcome}:${payoutLamports}`;
         if (lastFinalKeyRef.current !== finalKey) {
           lastFinalKeyRef.current = finalKey;
-
-          cacheReplay({
-            id: g.id,
-            outcome: g.outcome,
-            winner: g.winner,
-            payoutYocto,
-            ts: Date.now(),
-            creator: g.creator,
-            joiner: g.joiner,
-            wagerYocto: String(g.wager ?? "0"),
-            creatorSide: (g.creator_side as Side) || "Heads",
-          });
-          setReplays(listReplays());
-
-          if (!resolvedAtRef.current.has(g.id))
-            resolvedAtRef.current.set(g.id, Date.now());
 
           const sawNonFinal = watchSawNonFinalRef.current.get(g.id) === true;
           if (sawNonFinal) {
@@ -1746,214 +1032,135 @@ async function scanLobby() {
             const win = g.winner === me;
 
             clearOutcomePopup();
-            pendingOutcomeRef.current = { win, payoutYocto };
-            setCoinSettleVisible(true);
-            startDelayedFlip(g.outcome);
+            if (me === g.creator || me === g.joiner) pendingOutcomeRef.current = { win, payoutLamports };
+            startDelayedFlip(g.outcome, g.creator_side || "Heads", g.id);
           }
         }
       }
+      if (g.status === "CANCELLED") setCoinSettleVisible(false);
+      if (isTerminalGame(g) && !g.claimable) {
+        if (activeAccountId && (g.creator === activeAccountId || g.joiner === activeAccountId)) void fetchBalance(activeAccountId);
+        setWatchId(current=>current===watchId?null:current);
+      }
+      } catch {if(current())setModalReadAt(0);}
+      finally { inFlight = false; }
     };
 
     run().catch(() => {});
-    const i = window.setInterval(() => run().catch(() => {}), 4000);
+    // The WebSocket only wakes a fresh, validated confirmed round read.
+    try { subscription = connection.onAccountChange(new PublicKey(watchId), () => { void run().catch(() => {}); }, "confirmed"); } catch {}
+    const i=window.setInterval(()=>{if(Date.now()-lastRead>=(matched?2000:5000))void run();},500);
+    const resume=()=>{if(!document.hidden)void run();else if(current())setModalReadAt(0);};
+    document.addEventListener("visibilitychange",resume);
     return () => {
       stopped = true;
       window.clearInterval(i);
+      document.removeEventListener("visibilitychange",resume);
+      if (subscription !== undefined) void connection.removeAccountChangeListener(subscription).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [watchId, activeAccountId, height]);
+  }, [watchId, activeAccountId, connection, modalMode, modalAction, modalGameId, reducedMotion]);
 
-  async function createGame() {
-    const me = activeAccountId;
-
-    if (!me || !loggedIn || paused || busy || modalWorking) return;
+  function closeGameModal() {
+    if(actionLock.current)return;
+    modalRequestRef.current++;visibleGameRef.current=null;setWatchId(null);setModalReadAt(0);
+    setModalMode(null);setModalGameId(null);setModalGame(null);setModalReplay(null);
     clearOutcomeForNonReplayActions();
-    setResult("");
-
-    // ✅ ensure self card is correct for this account before creating
-    resolveUserCard(me, true);
-
-    const bet = Number(betInput);
-    if (!betInput || isNaN(bet) || bet <= 0) {
-      setResult("Please enter a valid bet amount.");
-      return;
-    }
-
+    if(createAnimTimerRef.current!==null){window.clearTimeout(createAnimTimerRef.current);createAnimTimerRef.current=null;setCreateAnimating(false);}
+  }
+  async function reviewPending() {
+    if(!activeAccountId||checkingPending||actionLock.current||submissionInFlight(activeAccountId))return;
+    actionLock.current=true;setCheckingPending(true);
+    try{
+      const status=await checkPendingSubmission(connection,activeAccountId);
+      if(!stillCurrent())return;
+      if(status==="confirmed"||status==="failed"){
+        if(status==="confirmed")notify.success("Transaction confirmed.");else reportCoinflipError("Transaction failed on-chain.");
+        roundRevision.current++;invalidateRounds(connection,0);gameCache.current.clear();gameReads.current.clear();
+        void scanLobby().catch(()=>{});void fetchBalance(activeAccountId,true);
+      }else if(status==="pending")reportCoinflipError("Confirmation is still unavailable. Check your wallet history.");
+    }catch{reportCoinflipError("Unable to check transaction status. Try again.");}
+    finally{actionLock.current=false;if(stillCurrent())setCheckingPending(false);}
+  }
+  function dismissPending(){
+    if(!activeAccountId||actionLock.current||submissionInFlight(activeAccountId))return;
+    if(!window.confirm("Only continue after checking your wallet history. This does not prove the previous transaction failed and will allow a new transaction."))return;
+    try{acknowledgePendingSubmission(activeAccountId);roundRevision.current++;invalidateRounds(connection,0);gameCache.current.clear();gameReads.current.clear();void scanLobby().catch(()=>{});}
+    catch(e){reportCoinflipError(e instanceof Error?e.message:"Unable to dismiss transaction.");}
+  }
+  async function createGame(nextWager?:string) {
+    const me=activeAccountId;
+    if(!me||!loggedIn||paused||busy||modalWorking||!freshness(configAt,Date.now(),LIVE_DATA_MAX_AGE)||!beginAction())return;
+    const fromResult=nextWager!==undefined;
+    const side=createSide;
     try {
-      const wagerYocto = BigInt(parseNear(bet));
-      const min = BigInt(minBet || "0");
-      const max = BigInt(maxBet || "0");
-      if (min > 0n && wagerYocto < min) {
-        setResult(`Bet too small. Min is ${yoctoToNear(minBet)} NEAR.`);
-        return;
+      const wager=coinflipDraftAmount(nextWager??betInput);
+      // The builder fetches current on-chain limits before the balance, nonce
+      // or instruction construction. No silent rounding or stale limits.
+      const res=await gameCall({programId:COINFLIP_PROGRAM_ID,method:"create_game",args:{side},lamports:wager.toString()});
+      if(!stillCurrent())return;
+      const id=res.gameId;
+      clearOutcomeForNonReplayActions();
+      const fresh=await fetchGame(id,true).catch(()=>null);
+      if(!stillCurrent())return;
+      if(fresh)observeGame(fresh);
+      seenAtRef.current.set(id,Date.now());
+      if(fromResult){
+        modalRequestRef.current++;visibleGameRef.current=id;
+        setModalMode("game");setModalAction("watch");setModalGameId(id);
+        setModalReplay(null);setModalGame(fresh);setModalReadAt(fresh?Date.now():0);
+        const rotation=rotationForSide(side);setCoinRot(rotation);setSpinFrom(rotation);setSpinTo(rotation);
+        rememberWatch(id,true);setWatchId(id);
+      }else{
+        modalRequestRef.current++;visibleGameRef.current=null;setWatchId(null);setModalReadAt(0);
+        setModalMode(null);setModalGameId(null);setModalGame(null);setModalReplay(null);
       }
-      if (max > 0n && wagerYocto > max) {
-        setResult(`Bet too large. Max is ${yoctoToNear(maxBet)} NEAR.`);
-        return;
-      }
-    } catch {}
-
-    setModalWorking(true);
-    try {
-      const seedHex = genSeedHex32();
-
-      const res = await callFunction({
-        contractId: CONTRACT,
-        method: "create_game",
-        args: { seed_hex: seedHex, side: createSide },
-        deposit: parseNear(bet),
-        gas: GAS_CREATE,
-        signerId: me, // ✅ critical for correct account on multi-account wallets (if supported)
-      });
-
-      let { gameId: id, txHash } = tryExtractGameIdFromCallResult(res);
-      if (!id && txHash && me) id = await recoverGameIdViaTx(txHash, me);
-
-      if (!id) {
-        setResult(
-          "Create confirmed, but couldn’t read game id from wallet. Refresh and check lobby."
-        );
-        return;
-      }
-
-      bumpHighestSeenId(id);
-
-      const optimisticGame: GameView = {
-        id: String(id),
-        creator: me,
-        wager: parseNear(bet),
-        pot: parseNear(bet),
-        status: "PENDING",
-        creator_side: createSide,
-      };
-
-      seenAtRef.current.set(String(id), Date.now());
-      resolveUserCard(me, true);
-
-      setLobbyGames((prev) => {
-        const next = [
-          optimisticGame,
-          ...prev.filter((g) => String(g.id) !== String(id)),
-        ]
-          .filter((g) => g.status === "PENDING")
-          .sort((a, b) => Number(b.id) - Number(a.id))
-          .slice(0, 25);
-        return next;
-      });
-
-      setMyGameIds((prev) => {
-        const sid = String(id);
-        if (prev.includes(sid)) return prev;
-        return [sid, ...prev].sort((a, b) => Number(b) - Number(a));
-      });
-
-      setMyGames((prev) => ({
-        ...prev,
-        [String(id)]: optimisticGame,
-      }));
-
-      setCoinRot(createSide === "Heads" ? 0 : 180);
-
-      setWatchId(id);
-      setModalGame(optimisticGame);
-      await refreshMyGameIds();
-      await scanLobby();
-      if (me) fetchBalance(me);
-
-      setModalMode(null);
-      setModalGameId(null);
-      setModalGame(null);
-      setModalReplay(null);
-    } catch (err: any) {
-      setResult(
-        isUserCancel(err)
-          ? "Create cancelled by user."
-          : `Create failed: ${err?.message ?? err}`
-      );
-    } finally {
-      setModalWorking(false);
-    }
+      void scanLobby().catch(()=>{});void fetchBalance(me,true);
+    }catch(err){reportCoinflipError(isWalletCancellation(err)?"Create cancelled by user.":err instanceof Error?err.message:"Unable to create Coinflip.");}
+    finally{endAction();}
   }
 
-  async function joinGame(gameId: string, wagerYocto: string) {
-    const me = activeAccountId;
-    if (!me || !loggedIn || paused || busy || modalWorking) return;
+  async function joinGame(gameId:string,wagerLamports:string) {
+    const me=activeAccountId;
+    if(!me||!loggedIn||paused||busy||modalWorking||!freshness(configAt,Date.now(),LIVE_DATA_MAX_AGE)||
+      !freshness(modalReadAt,Date.now(),10_000)||modalGameId!==gameId||!canJoinCoinflip(modalGame,me,Date.now())||!beginAction())return;
     clearOutcomeForNonReplayActions();
-    setResult("");
-
-    setModalWorking(true);
     try {
-      const seedHex = genSeedHex32();
-
-      await callFunction({
-        contractId: CONTRACT,
-        method: "join_game",
-        args: { game_id: gameId, seed_hex: seedHex },
-        deposit: String(wagerYocto),
-        gas: GAS_JOIN,
-        signerId: me, // ✅ keep signer consistent
-      });
-
-      bumpHighestSeenId(gameId);
-
-      setWatchId(gameId);
-      setCoinSettleVisible(true);
-      await refreshMyGameIds();
-      await scanLobby();
-      if (me) fetchBalance(me);
-
-      setModalMode("game");
-      setModalAction("watch");
-      setModalGameId(gameId);
-      setModalReplay(null);
-    } catch (err: any) {
-      setResult(
-        isUserCancel(err)
-          ? "Join cancelled by user."
-          : `Join failed: ${err?.message ?? err}`
-      );
-    } finally {
-      setModalWorking(false);
-    }
+      const amount=BigInt(wagerLamports);
+      if(amount<=0n||amount!==BigInt(modalGame!.wager))throw Error("Wager changed. Reopen the game.");
+      await gameCall({programId:COINFLIP_PROGRAM_ID,method:"join_game",args:{game_id:gameId},lamports:amount.toString()});
+      if(!stillCurrent())return;
+      rememberWatch(gameId,true);setWatchId(gameId);
+      setCoinSettleVisible(true);setModalMode("game");setModalAction("watch");
+      setModalGameId(gameId);setModalReplay(null);
+      void scanLobby().catch(()=>{});void fetchBalance(me,true);
+    }catch(err){
+      if(stillCurrent()){
+        setCoinSettleVisible(false);setModalReadAt(0);
+        reportCoinflipError(isWalletCancellation(err)?"Join cancelled by user.":err instanceof Error?err.message:"Unable to join Coinflip.");
+        const fresh=await fetchGame(gameId,true).catch(()=>null);
+        if(stillCurrent()&&visibleGameRef.current===gameId){setModalGame(fresh);setModalReadAt(fresh?Date.now():0);if(fresh)observeGame(fresh);}
+      }
+    }finally{endAction();}
   }
-
-  async function refundStale(gameId: string) {
-    const me = activeAccountId;
-    if (!me || !loggedIn || paused || busy || modalWorking) return;
-    setModalWorking(true);
-    try {
-      await callFunction({
-        contractId: CONTRACT,
-        method: "refund_stale",
-        args: { game_id: gameId },
-        deposit: "0",
-        gas: GAS_REFUND,
-        signerId: me, // ✅ keep signer consistent
-      });
-
-      resolvedAtRef.current.set(gameId, Date.now());
-
-      await refreshMyGameIds();
-      await scanLobby();
-      if (me) fetchBalance(me);
-
-      setModalMode(null);
-      setModalGameId(null);
-      setModalGame(null);
-      setModalReplay(null);
-    } catch (err: any) {
-      setResult(
-        isUserCancel(err)
-          ? "Refund cancelled by user."
-          : `Refund failed: ${err?.message ?? err}`
-      );
-    } finally {
-      setModalWorking(false);
-    }
+  async function claimGame(gameId:string) {
+    const me=activeAccountId;
+    if(!me||!loggedIn||busy||modalWorking||modalAction==="replay"||modalGameId!==gameId||!modalGame?.claimable||
+       modalGame.status!=="FINALIZED"||modalGame.winner!==me||!beginAction())return;
+    try{
+      await gameCall({programId:COINFLIP_PROGRAM_ID,method:"claim_game",args:{game_id:gameId}});
+      if(!stillCurrent())return;
+      const fresh=await fetchGame(gameId,true).catch(()=>null);
+      if(!stillCurrent())return;
+      setModalGame(fresh);setModalReadAt(fresh?Date.now():0);if(fresh)observeGame(fresh);
+      void scanLobby().catch(()=>{});void fetchBalance(me,true);
+    }catch(err){reportCoinflipError(isWalletCancellation(err)?"Claim cancelled by user.":err instanceof Error?err.message:"Claim failed.");}
+    finally{endAction();}
   }
 
   useEffect(() => {
     return () => {
+      clearFlipSoundTimers();
       if (animTimerRef.current) clearTimeout(animTimerRef.current);
       if (createAnimTimerRef.current) clearTimeout(createAnimTimerRef.current);
       clearDelayTimers();
@@ -1961,88 +1168,45 @@ async function scanLobby() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
+  useEffect(()=>{
+    let stopped=false,busy=false;let timer:number|undefined;
+    const poll=async()=>{
+      if(stopped||busy||document.hidden)return;busy=true;
+      if(timer!==undefined)window.clearTimeout(timer);
+      try{const price=await sharedSolPrice(connection);if(!stopped&&stillCurrent())setPriceSnapshot(price);}
+      catch{if(!stopped&&stillCurrent())setPriceSnapshot(null);}
+      finally{busy=false;if(!stopped)timer=window.setTimeout(poll,30000);}
+    };
+    void poll();const resume=()=>{if(!document.hidden)void poll();};
+    document.addEventListener("visibilitychange",resume);
+    return ()=>{stopped=true;if(timer!==undefined)window.clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+  },[connection]);
 
-    async function loadNearUsd() {
-      try {
-        const res = await fetch(
-          "https://api.coingecko.com/api/v3/simple/price?ids=near&vs_currencies=usd"
-        );
-        const json = await res.json().catch(() => null);
-        const px = Number(json?.near?.usd || 0);
-        if (!cancelled && Number.isFinite(px) && px > 0) setNearUsd(px);
-      } catch {
-        // keep USD estimate hidden if price fetch fails
+  const canPlayRow = loggedIn && !paused && configFresh && !submissionBlocked;
+
+  const myGameRows = useMemo(() => myGameIds
+    .map(id=>({id,game:myGames[id]||null}))
+    .filter(row=>row.game && isMyActiveGame(row.game,activeAccountId))
+    .sort((a,b)=>latestFirst(a.game!,b.game!)),[myGameIds,myGames,activeAccountId]);
+  const lobbyRows = useMemo(()=>lobbyGames.filter(g=>g.status==="PENDING"&&(g.deadlineMs??0)>tickNow).slice().sort(latestFirst),[lobbyGames,tickNow]);
+  const unifiedLobbyRows = useMemo(() => {
+    const rows = new Map<string, GameView>();
+    for (const g of lobbyRows) rows.set(g.id, g);
+    if (activeAccountId) {
+      for (const {game} of myGameRows) if (game) rows.set(game.id, game);
+      // Do not show a stale open listing for a match already observed as terminal.
+      for (const g of rows.values()) {
+        const observed = observedTerminalRef.current.get(g.id);
+        if (observed && !isTerminalGame(g)) {
+          if (isMyActiveGame(observed, activeAccountId)) rows.set(g.id, observed);
+          else rows.delete(g.id);
+        }
       }
     }
-
-    loadNearUsd();
-    const t = window.setInterval(loadNearUsd, 60_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(t);
-    };
-  }, []);
-
-  const canPlayRow = loggedIn && !paused;
-
-  function shouldHideId(gameId: string): boolean {
-    const now = Date.now();
-    const resolvedAt = resolvedAtRef.current.get(gameId);
-    if (resolvedAt && now - resolvedAt > GAME_HIDE_MS) return true;
-
-    const seenAt = seenAtRef.current.get(gameId);
-    if (seenAt && now - seenAt > GAME_HIDE_MS) return true;
-
-    return false;
-  }
-
-  const myGameRows = useMemo(() => {
-    return myGameIds
-      .map((id) => ({ id, game: myGames[id] || null }))
-      .filter((x) => !!x.game)
-      .filter((x) => !shouldHideId(x.id))
-      .sort((a, b) => Number(b.id) - Number(a.id));
-  }, [myGameIds, myGames, tickNow]);
-
-  const lobbyRows = useMemo(() => {
-    return lobbyGames
-      .filter((g) => !shouldHideId(g.id))
-      .slice()
-      .sort((a, b) => Number(b.id) - Number(a.id));
-  }, [lobbyGames, tickNow]);
-
-  const replayRows = useMemo(() => {
-    return replays.filter((r) => !shouldHideId(r.id));
-  }, [replays, tickNow]);
-
-  useEffect(() => {
-    if (!replayRows.length) return;
-
-    let cancelled = false;
-    const missing: string[] = replayRows
-      .map((r) => String(r.id))
-      .filter((id) => !(id in replayGames));
-
-    if (!missing.length) return;
-
-    mapLimit<string, [string, GameView | null]>(missing, 2, async (id) => [id, await fetchGame(id)])
-      .then((entries) => {
-        if (cancelled) return;
-        setReplayGames((prev) => {
-          const next = { ...prev };
-          for (const [id, g] of entries) next[id] = g;
-          return next;
-        });
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [replayRows.map((r) => r.id).join("|"), tickNow]);
+    const mine = (g: GameView) => !!activeAccountId && (g.creator === activeAccountId || g.joiner === activeAccountId);
+    return [...rows.values()].sort((a,b) => Number(mine(b))-Number(mine(a)) || latestFirst(a,b));
+  }, [lobbyRows, myGameRows, activeAccountId]);
+  const replayRows = useMemo(()=>replays.filter(r=>Date.now()-r.ts<GAME_HIDE_MS),[replays,tickNow]);
 
   const visibleAccountIds = useMemo(() => {
     const s = new Set<string>();
@@ -2061,10 +1225,6 @@ async function scanLobby() {
       if (r?.winner) s.add(r.winner);
       if (r?.creator) s.add(r.creator);
       if (r?.joiner) s.add(r.joiner);
-      const g = replayGames[r.id];
-      if (g?.creator) s.add(g.creator);
-      if (g?.joiner) s.add(g.joiner);
-      if (g?.winner) s.add(g.winner);
     }
     if (modalGame?.creator) s.add(modalGame.creator);
     if (modalGame?.joiner) s.add(modalGame.joiner);
@@ -2075,7 +1235,6 @@ async function scanLobby() {
     lobbyRows,
     myGameRows,
     replayRows,
-    replayGames,
     modalGame?.creator,
     modalGame?.joiner,
     modalGame?.winner,
@@ -2083,73 +1242,61 @@ async function scanLobby() {
   ]);
 
   useEffect(() => {
-    visibleAccountIds.forEach((id) => resolveUserCard(id));
+    if(document.hidden)return;
+    let cancelled=false;
+    void mapLimit(visibleAccountIds.slice(0,200),4,async id=>{if(!cancelled&&stillCurrent())await resolveUserCard(id);});
+    return ()=>{cancelled=true;};
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleAccountIds.join("|")]);
+  }, [visibleAccountIds.join("|"), Math.floor(tickNow/30_000)]);
 
-  function openCreateModal() {
-    setResult("");
+  async function openGameModal(action:ModalAction,id:string) {
+    if(actionLock.current||busy)return;
+    modalTriggerRef.current=action==="replay"?recentButtonRef.current:document.activeElement instanceof HTMLElement?document.activeElement:null;
+    const request=++modalRequestRef.current;
+    visibleGameRef.current=id;setWatchId(null);setModalGame(null);setModalReadAt(0);
+    setModalMode("game");setModalAction(action);setModalGameId(id);setModalReplay(null);
     clearOutcomeForNonReplayActions();
-
-    // ✅ keep self card accurate when opening create after switching accounts
-    if (activeAccountId) resolveUserCard(activeAccountId);
-
-    setModalMode("create");
-    setModalAction("create");
-    setModalGameId(null);
-    setModalGame(null);
-    setModalReplay(null);
-  }
-
-  async function openGameModal(action: ModalAction, id: string) {
-    setResult("");
-    setModalMode("game");
-    setModalAction(action);
-    setModalGameId(id);
-
-    if (action !== "replay") {
-      clearOutcomeForNonReplayActions();
+    const g=await fetchGame(id,true).catch(()=>null);
+    if(!stillCurrent()||request!==modalRequestRef.current)return;
+    if(!g){reportCoinflipError("Game data unavailable. Try again.");closeGameModal();return;}
+    setModalGame(g);setModalReadAt(Date.now());observeGame(g);
+    if(g.creator_side){
+      const rotation=rotationForSide(action!=="replay"&&g.status==="FINALIZED"&&g.outcome?g.outcome:g.creator_side);
+      setCoinRot(rotation);setSpinFrom(rotation);setSpinTo(rotation);
     }
-
-    const r = action === "replay" ? loadReplay(id) : null;
-    setModalReplay(r);
-
-    if (action === "replay" && r) {
-      clearOutcomePopup();
-      const me = activeAccountId || "";
-      const win = r.winner === me;
-      pendingOutcomeRef.current = { win, payoutYocto: r.payoutYocto };
-      startDelayedFlip(r.outcome);
-      resolveUserCard(r.winner);
-    }
-
-    const g = await fetchGame(id);
-    setModalGame(g);
-
-    // ✅ Keep game display locked to the original creator side.
-    // The create-panel Heads/Tails selector should never change a lobby/watch game's side.
-    if (g?.creator_side === "Heads" || g?.creator_side === "Tails") {
-      const lockedRot = rotationForSide(g.creator_side as Side);
-      setCoinRot(lockedRot);
-      setSpinFrom(lockedRot);
-      setSpinTo(lockedRot);
-    }
-
-    if (g?.creator) resolveUserCard(g.creator);
-    if (g?.joiner) resolveUserCard(g.joiner);
-    if (g?.winner) resolveUserCard(g.winner);
-
-    if (action !== "replay") {
-      watchSawNonFinalRef.current.set(id, false);
+    if(action==="replay"){
+      const r=replayFromGame(g);
+      if(!r){reportCoinflipError("Confirmed recent result is unavailable.");closeGameModal();return;}
+      setModalReplay(r);const me=activeAccountId||"";
+      if(me===r.creator||me===r.joiner)pendingOutcomeRef.current={win:r.winner===me,payoutLamports:r.payoutLamports};
+      startDelayedFlip(r.outcome,r.creatorSide||"Heads",id,true);
+    }else{
+      rememberWatch(id,!isTerminalGame(g));
       setWatchId(id);
+      if(action==="join"&&!canJoinCoinflip(g,activeAccountId,Date.now()))reportCoinflipError("This game is no longer available to join.");
     }
   }
 
   const modalCreatorSide: Side | null = (modalGame?.creator_side as Side) || null;
-  const modalJoinerSide: Side | null = modalCreatorSide
-    ? oppositeSide(modalCreatorSide)
-    : null;
-  const modalExpired = isExpiredJoin(modalGame, height);
+  const modalExpired = !modalGame?.joiner && (modalGame?.status==="EXPIRED" ||
+    (modalGame?.status==="PENDING"&&(modalGame.deadlineMs??0)<=tickNow));
+
+  // Post-result controls are presentation only. A fresh match still goes through
+  // the existing create review, contract limit checks and wallet approval.
+  const ownFinishedWin = Boolean(
+    modalMode === "game" && modalAction!=="replay" && loggedIn && activeAccountId && modalGameId &&
+    modalGame?.id === modalGameId && modalGame.status === "FINALIZED" &&
+    modalGame.winner === activeAccountId &&
+    (modalGame.creator === activeAccountId || modalGame.joiner === activeAccountId) &&
+    outcomePop?.kind === "win" && !busy && !coinSettlingActive &&
+    !animating && !delayActive && !coinRevealing
+  );
+  // Use only the finalized on-chain payout, not the lobby input or replay cache.
+  const confirmedPayout = ownFinishedWin ? biLamports(modalGame?.payout) : 0n;
+  const nextLamports = confirmedPayout > 0n ? confirmedPayout * 2n : 0n;
+  const nextReady = ownFinishedWin && canPlayRow && !modalWorking &&
+    !modalGame?.claimable && confirmedPayout > 0n && freshness(balanceAt,Date.now(),35_000) && nextLamports <= (1n<<64n)-1n;
+
 
   useEffect(() => {
     if (modalMode !== "create") return;
@@ -2211,11 +1358,13 @@ const renderAvatar = (
           if (!canClick) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
+            if (!e.repeat) clickSound();
             openProfileModal(accountId);
           }
         }}
         style={{ cursor: canClick ? "pointer" : "default" }}
       >
+        {lvl !== null && <span className="cfAvatarLevelPill" style={levelPillStyle(lvl)}>Lvl {lvl}</span>}
         <img
           className="cfGCornerCoin"
           src={coinSrc}
@@ -2233,20 +1382,8 @@ const renderAvatar = (
                   src={p}
                   alt="pfp"
                   draggable={false}
-                  onError={() => {
-                    setPfps((prev) => {
-                      if (!prev[accountId]) return prev;
-                      const next = { ...prev };
-                      delete (next as any)[accountId];
-                      try {
-                        localStorage.setItem(
-                          "cf_pfps_cache",
-                          JSON.stringify(next)
-                        );
-                      } catch {}
-                      return next;
-                    });
-                  }}
+                  referrerPolicy="no-referrer"
+                  onError={() => { if(p){failedImages.current.set(p,true);identityChanged();} }}
                 />
               ) : (
                 <div className="cfGAvatarFallback">{initials}</div>
@@ -2256,20 +1393,7 @@ const renderAvatar = (
         </div>
       </div>
 
-      <div
-        className="cfGNameRow"
-        style={
-          {
-            ["--lvlBorder" as any]: th.border,
-            ["--lvlGlow" as any]: th.glow,
-            ["--lvlBg" as any]: th.bg,
-            ["--lvlText" as any]: th.text,
-          } as any
-        }
-      >
-        <div className="cfGLvlOuter">
-          <div className="cfGLvlInner">{lvl ? String(lvl) : "—"}</div>
-        </div>
+      <div className="cfGNameRow">
         <div className="cfGNameText">{name}</div>
       </div>
     </div>
@@ -2293,20 +1417,23 @@ const renderAvatar = (
         </div>
 
         <div className="cfGNameRow cfGNameRowDim">
-          <div className="cfGLvlOuter">
-            <div className="cfGLvlInner">—</div>
-          </div>
           <div className="cfGNameText">Waiting...</div>
         </div>
       </div>
     );
   };
 
-  const wagerNearNum = Number(betInput || "0");
-  const wagerUsdText =
-    Number.isFinite(wagerNearNum) && wagerNearNum > 0 && nearUsd > 0
-      ? `~$${(wagerNearNum * nearUsd).toFixed(2)}`
-      : "~$0.00";
+  let wagerSolNum=0;
+  try{wagerSolNum=Number(coinflipDraftAmount(betInput))/1e9;}catch{}
+  const wagerUsdText=solUsd>0?`~$${(wagerSolNum*solUsd).toFixed(2)}`:"~$—";
+
+  const pendingReview = reviewingPending && <div className="cfCreateResultText" role="status">
+              Previous transaction needs review. {pending?.signature && <a href={`https://explorer.solana.com/tx/${pending.signature}`} target="_blank" rel="noopener noreferrer">View transaction</a>}
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}>
+                <button type="button" className="cfBtn" disabled={checkingPending} onClick={()=>void reviewPending()}>Check status</button>
+                <button type="button" className="cfBtn" disabled={checkingPending} onClick={dismissPending}>Dismiss after checking</button>
+              </div>
+            </div>;
 
   return (
     <div style={{ position: "relative", minHeight: "100vh", overflow: "hidden" }}>
@@ -2335,7 +1462,8 @@ const renderAvatar = (
       />
 
       <div style={{ position: "relative", zIndex: 2 }}>
-        <div className="cfPage">
+        <div className="cfPage" onClickCapture={captureClick} data-dripz-weather-region="page" data-dripz-weather-position="relative">
+      <SeasonalBackdrop />
       <style>{`
 .cfPage{
   --jpBg:#0c0c0c;
@@ -2920,7 +2048,7 @@ const renderAvatar = (
           border-radius: 999px;
           background: rgba(0,0,0,0.35);
         }
-        .cfNearSvg{ width:20px; height:20px; opacity:.95; flex:0 0 auto; }
+        .cfSolSvg{ width:20px; height:20px; opacity:.95; flex:0 0 auto; }
         .cfBetAmt{ font-weight:1000; font-size:14px; color:#fff; font-variant-numeric: tabular-nums; }
 
         .cfBtnOuter{ background:transparent; padding:0; border-radius:999px; display:inline-flex; align-items:center; }
@@ -2971,6 +2099,31 @@ const renderAvatar = (
         }
         .cfBtn:hover{ transform: translateY(-1px); filter: brightness(1.06); background: rgba(103, 65, 255, 0.10); }
         .cfBtn:disabled{ opacity:.55; cursor:not-allowed; transform:none; filter:none; }
+        .cfPopupJoinWrap .cfCallBotBtn{
+          display:inline-flex;
+          justify-content:center;
+          align-items:center;
+          height:38px;
+          min-width:92px;
+          padding:0 22px;
+          border-radius:999px;
+          border:1px solid rgba(174,147,255,.36);
+          background:linear-gradient(160deg,rgba(149,122,255,.30),rgba(103,65,255,.16));
+          -webkit-backdrop-filter:blur(12px) saturate(130%);
+          backdrop-filter:blur(12px) saturate(130%);
+          color:#fff;
+          font-size:14px;
+          font-weight:800;
+          line-height:1;
+          box-shadow:inset 0 1px 0 rgba(255,255,255,.10),0 5px 18px rgba(0,0,0,.15);
+          transition:background .18s ease,border-color .18s ease,transform .18s ease;
+        }
+        .cfPopupJoinWrap .cfCallBotBtn:hover:not(:disabled){
+          background:linear-gradient(160deg,rgba(149,122,255,.43),rgba(103,65,255,.24));
+          border-color:rgba(190,166,255,.58);
+        }
+        .cfPopupJoinWrap .cfCallBotBtn:disabled{opacity:.5;cursor:not-allowed;transform:none;filter:none;}
+        .cfPopupJoinWrap .cfCallBotBtn:focus-visible{outline:2px solid #bfa8ff;outline-offset:3px;}
 
         /* =========================
            ✅ POPUP LAYOUT MATCH (colors updated to match main window)
@@ -3028,87 +2181,6 @@ const renderAvatar = (
           pointer-events:none;
           opacity: .9;
         }
-
-        .cfPopupHeader{
-          height: 72px;
-          display:flex;
-          align-items:center;
-          justify-content: space-between;
-          padding: 0 18px;
-          /* ✅ match topbar */
-          border-bottom: 1px solid var(--jpBorder);
-          background: var(--jpBg);
-          position: relative;
-          z-index: 1;
-          overflow:hidden;
-        }
-        .cfPopupHeader::after{
-          content:"";
-          position:absolute;
-          inset:0;
-          background:
-            radial-gradient(circle at 10% 30%, rgba(103, 65, 255, 0.22), rgba(0,0,0,0) 55%),
-            radial-gradient(circle at 90% 80%, rgba(149, 122, 255, 0.18), rgba(0,0,0,0) 60%);
-          pointer-events:none;
-        }
-
-        .cfPopupHeadLeft{ display:flex; align-items:center; gap:10px; min-width: 0; position:relative; z-index:1; }
-        .cfPopupIconImg{
-          width: 30px;
-          height: 30px;
-          flex: 0 0 auto;
-          object-fit: contain;
-          opacity: .92;
-          filter: drop-shadow(0px 2px 0px rgba(0,0,0,0.55));
-          user-select:none;
-          -webkit-user-drag:none;
-          pointer-events:none;
-        }
-        .cfPopupHeadTitle{
-          margin:0;
-          font-size: 20px;
-          font-weight: 950;
-          text-transform: uppercase;
-          letter-spacing: .02em;
-          color:#fff;
-          line-height: 1;
-        }
-        .cfPopupHeadId{
-          font-size: 18px;
-          font-weight: 800;
-          color: rgba(255,255,255,.55);
-          white-space: nowrap;
-          overflow:hidden;
-          text-overflow: ellipsis;
-          max-width: 42vw;
-        }
-
-        .cfPopupClose{
-          width: 36px;
-          height: 36px;
-          border-radius: 999px;
-          border: 1px solid var(--jpSoftBorder2);
-          background: rgba(103, 65, 255, 0.08);
-          backdrop-filter: blur(12px) saturate(150%);
-          -webkit-backdrop-filter: blur(12px) saturate(150%);
-          color: rgba(255,255,255,.72);
-          display:flex;
-          align-items:center;
-          justify-content:center;
-          cursor:pointer;
-          transition: background .18s ease, color .18s ease, transform .18s ease, filter .18s ease;
-          user-select:none;
-          position: relative;
-          z-index: 1;
-          box-shadow: 0 0 0 1px rgba(149, 122, 255, 0.10);
-        }
-        .cfPopupClose:hover{
-          background: rgba(103, 65, 255, 0.14);
-          color:#fff;
-          transform: translateY(-1px);
-          filter: brightness(1.05);
-        }
-        .cfPopupClose:disabled{ opacity:.55; cursor:not-allowed; transform:none; filter:none; }
 
         .cfPopupMain{
           position: relative;
@@ -3310,7 +2382,6 @@ const renderAvatar = (
 
           .cfPopupJoinBtn{ height: 36px; font-size: 13px; padding: 0 20px; }
           .cfPopupJoinWrap{ height: 46px; }
-          .cfPopupHeadId{ max-width: 36vw; }
 
           /* ✅ MOBILE GAME POPUP: TRIANGLE LAYOUT */
           .cfPopupMainGame{
@@ -3402,6 +2473,29 @@ const renderAvatar = (
           content:none !important;
           display:none !important;
         }
+        .cfPopupCoinShell .cfCoinStage.cfCoinBehindCountdown{opacity:.48;transition:opacity 160ms ease-out;}
+        .cfPopupCoinShell .cfCoinStage.cfCoinRevealing{animation:cfCoinReveal ${COIN_REVEAL_MS}ms ease-out both;}
+        @keyframes cfCoinReveal{from{opacity:.48}to{opacity:1}}
+        @media(prefers-reduced-motion:reduce){.cfPopupCoinShell .cfCoinStage.cfCoinRevealing{animation:none}}
+        .cfCountdownOverlay{
+          inset:0;
+          background:radial-gradient(circle,rgba(10,8,20,.45) 0%,rgba(10,8,20,.20) 36%,transparent 68%);
+        }
+        .cfCountdownNumber{
+          color:#fff;
+          font-size:clamp(48px,8vw,76px);
+          font-weight:900;
+          line-height:1;
+          font-variant-numeric:tabular-nums;
+          text-shadow:0 2px 4px #080611,0 0 18px #957aff,0 0 36px #6741ff;
+          animation:cfCountdownTick 1s cubic-bezier(.2,.7,.2,1) both;
+        }
+        @keyframes cfCountdownTick{
+          0%{opacity:0;transform:scale(1.12)}
+          15%,76%{opacity:1;transform:scale(1)}
+          100%{opacity:0;transform:scale(.96)}
+        }
+        @media(prefers-reduced-motion:reduce){.cfCountdownNumber{animation:none}}
         .cfCoinLoadingMark{
           position:relative;
           z-index:2;
@@ -3471,7 +2565,7 @@ const renderAvatar = (
           background: linear-gradient(180deg, rgba(239,68,68,.90), rgba(153,27,27,.78));
           text-shadow: 0 2px 0 rgba(0,0,0,.30);
         }
-        .cfOutcomeCoinPill .cfNearInlineIcon{ width: 15px; height: 15px; }
+        .cfOutcomeCoinPill .cfSolInlineIcon{ width: 15px; height: 15px; }
         @keyframes cfOutcomePopIn{
           from{ opacity:0; transform: translate(-50%, -50%) scale(.86); }
           to{ opacity:1; transform: translate(-50%, -50%) scale(1); }
@@ -3732,7 +2826,7 @@ const renderAvatar = (
           background: rgba(103,65,255,0.06);
           box-sizing: border-box;
         }
-        .cfNearPill{
+        .cfSolPill{
           width: 20px;
           height: 20px;
           border-radius: 0;
@@ -3744,7 +2838,7 @@ const renderAvatar = (
           flex: 0 0 auto;
           box-shadow: none;
         }
-        .cfNearIcon{ width: 18px; height: 18px; display:block; opacity: .96; filter: drop-shadow(0 2px 4px rgba(0,0,0,.45)); }
+        .cfSolIcon{ width: 18px; height: 18px; display:block; opacity: .96; filter: drop-shadow(0 2px 4px rgba(0,0,0,.45)); }
         .cfInput{
           flex: 1;
           border: 0;
@@ -4043,103 +3137,6 @@ const renderAvatar = (
   }
 }
 
-/* ✅ CoinFlip Profile Modal (same vibe as Jackpot/Chat) */
-.cfProfileOverlay{
-  position: fixed;
-  inset: 0;
-  z-index: 12000;
-  background: rgba(0,0,0,0.55);
-  backdrop-filter: blur(4px);
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  padding: 16px;
-  touch-action: none;
-}
-.cfProfileCard{
-  width: min(420px, 92vw);
-  border-radius: 18px;
-  border: 1px solid rgba(148,163,184,0.18);
-  background:
-    radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.18), transparent 55%),
-    radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.18), transparent 55%),
-    rgba(7, 12, 24, 0.98);
-  box-shadow: 0 24px 60px rgba(0,0,0,0.65);
-  overflow: hidden;
-}
-.cfProfileHeader{
-  padding: 14px 14px;
-  display:flex;
-  align-items:center;
-  justify-content: space-between;
-  border-bottom: 1px solid rgba(148,163,184,0.14);
-  background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(255,255,255,0.00));
-}
-.cfProfileTitle{ font-weight: 950; font-size: 14px; letter-spacing: .2px; color:#e5e7eb; }
-.cfProfileClose{
-  width: 34px; height: 34px; border-radius: 12px;
-  border: 1px solid rgba(148,163,184,0.18);
-  background: rgba(255,255,255,0.04);
-  color: #cbd5e1;
-  font-size: 16px;
-  cursor: pointer;
-}
-.cfProfileBody{ padding: 14px; }
-.cfProfileMuted{ color:#94a3b8; font-size: 13px; }
-
-.cfProfileTopRow{ display:flex; gap:12px; align-items:center; margin-bottom: 12px; }
-.cfProfileAvatar{
-  width: 64px; height: 64px; border-radius: 16px;
-  border: 1px solid rgba(148,163,184,0.18);
-  object-fit: cover;
-  background: rgba(255,255,255,0.04);
-}
-.cfProfileAvatarFallback{
-  width: 64px; height: 64px; border-radius: 16px;
-  border: 1px solid rgba(148,163,184,0.18);
-  background: radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.22), transparent 55%),
-    radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.20), transparent 55%),
-    rgba(255,255,255,0.04);
-}
-.cfProfileName{ font-size: 16px; font-weight: 950; color:#e5e7eb; line-height: 1.1; }
-.cfProfilePills{ margin-top: 8px; display:flex; gap:8px; align-items:center; flex-wrap: wrap; }
-.cfProfilePill{
-  font-size: 12px;
-  font-weight: 950;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid rgba(148,163,184,0.18);
-  background: rgba(255,255,255,0.04);
-  color: #e5e7eb;
-  white-space: nowrap;
-}
-
-.cfProfileStatsGrid{
-  display:grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-  margin-top: 10px;
-}
-.cfProfileStatBox{
-  padding: 10px 10px;
-  border-radius: 14px;
-  border: 1px solid rgba(148,163,184,0.14);
-  background: rgba(255,255,255,0.04);
-}
-.cfProfileStatLabel{
-  font-size: 11px;
-  font-weight: 900;
-  color: #94a3b8;
-  letter-spacing: .2px;
-  margin-bottom: 4px;
-}
-.cfProfileStatValue{
-  font-size: 13px;
-  font-weight: 950;
-  color: #e5e7eb;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
 .cfGUserClickable .cfGAvatarShell {
   transition: transform 0.12s ease, filter 0.12s ease;
 }
@@ -4156,45 +3153,20 @@ const renderAvatar = (
 .cfReplayLoser .cfGCornerCoin{
   opacity: .58;
 }
-/* inline NEAR unit (icon instead of text) */
-.cfNearInline {
+/* inline SOL unit (icon instead of text) */
+.cfSolInline {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   white-space: nowrap;
 }
-.cfNearInlineIcon {
+.cfSolInlineIcon {
   width: 14px;
   height: 14px;
   opacity: 0.95;
   flex: 0 0 auto;
   display: block;
   filter: drop-shadow(0px 2px 0px rgba(0,0,0,0.45));
-}
-/* ✅ Profile modal: use level theme vars */
-.cfProfileCard{
-  border: 1px solid var(--lvlBorder, rgba(148,163,184,0.18));
-  box-shadow:
-    0 24px 60px rgba(0,0,0,0.65),
-    0 0 0 1px rgba(255,255,255,0.04),
-    0 0 24px var(--lvlGlow, rgba(148,163,184,0.10));
-}
-
-/* PFP glow = level color */
-.cfProfileAvatar,
-.cfProfileAvatarFallback{
-  border: 1px solid var(--lvlBorder, rgba(148,163,184,0.18));
-  box-shadow:
-    0 0 0 3px var(--lvlGlow, rgba(148,163,184,0.12)),
-    0 14px 26px rgba(0,0,0,0.30);
-}
-
-/* Level pill matches level color */
-.cfProfilePill{
-  border: 1px solid var(--lvlBorder, rgba(148,163,184,0.18)) !important;
-  background: var(--lvlBg, rgba(255,255,255,0.04)) !important;
-  color: var(--lvlText, #e5e7eb) !important;
-  box-shadow: 0 0 16px var(--lvlGlow, rgba(148,163,184,0.14));
 }
 @media (max-width: 640px){
   /* keep toggle left + quick-add right on ONE row */
@@ -5300,37 +4272,272 @@ const renderAvatar = (
           }
         }
 
+
+/* ===== DRIPZ arena redesign: presentation only ===== */
+.cfPage .cfWrap{max-width:1200px;overflow:visible;padding-bottom:20px;box-sizing:border-box}
+.cfPage .cfTopBar{box-sizing:border-box;border-radius:22px;padding:20px;margin-bottom:18px;background:radial-gradient(ellipse at 90% 0%,rgba(103,65,255,.24),transparent 65%),linear-gradient(140deg,#151222,#0d0d0d 75%);box-shadow:0 18px 45px #0006,inset 0 1px 0 #ffffff0c;isolation:isolate}
+.cfArenaHeader{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}
+.cfArenaEyebrow,.cfArenaLabel{font-size:10px;font-weight:800;letter-spacing:.16em;text-transform:uppercase;color:#a99bcf}
+.cfArenaHeader h1{margin:5px 0 4px;font-size:clamp(27px,4vw,42px);line-height:1.08;font-weight:900;letter-spacing:-.045em;color:#fff}
+.cfArenaHeader p{margin:0;font-size:12px;color:#cfc8ff;opacity:.8}
+.cfArenaNetwork{display:flex;align-items:center;gap:7px;border:1px solid #957aff42;border-radius:10px;padding:8px 11px;background:#0d0d0d88;color:#cfc8ff;font-size:11px;font-weight:750;white-space:nowrap}
+.cfArenaNetwork img{width:17px;height:17px;object-fit:contain}
+.cfArenaMetrics{position:relative;z-index:1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.cfArenaMetric{min-width:0;border:1px solid #957aff32;border-radius:13px;background:linear-gradient(145deg,#957aff12,#0003);padding:12px 14px;box-shadow:inset 0 1px 0 #ffffff08}
+.cfArenaMetric strong{display:block;margin-top:5px;font-size:20px;line-height:1.15;font-weight:850;font-variant-numeric:tabular-nums;color:#fff;overflow-wrap:anywhere}
+.cfPage .cfCreatePanel{margin:0!important;padding:16px!important;border-radius:16px!important;border-color:#957aff42!important;background:linear-gradient(135deg,#201a35,#12101c)!important;box-shadow:inset 0 1px 0 #ffffff12,0 8px 24px #0004!important}
+.cfPage .cfCreatePanel::before,.cfPage .cfCreatePanel::after{opacity:.12!important;pointer-events:none}
+.cfArenaCreateTitle{position:relative;z-index:2;margin-bottom:13px;display:flex;justify-content:space-between;align-items:center;gap:10px;color:#fff;font-size:14px;font-weight:850}
+.cfArenaCreateTitle small{font-size:11px;font-weight:600;color:#cfc8ff}
+.cfPage .cfWagerLine{display:grid!important;grid-template-columns:minmax(120px,1.1fr) minmax(100px,.55fr) minmax(180px,1fr) minmax(130px,.8fr)!important;grid-template-areas:"input quick side create"!important;gap:12px!important;align-items:end!important;transform:none!important;padding:0!important}
+.cfPage .cfWagerLine>.cfCreateBetRowTop{grid-area:input!important;width:100%!important;min-width:0!important;transform:none!important;margin:0!important}
+.cfPage .cfWagerLine>.cfQuickAddInline{grid-area:quick!important;display:flex!important;align-items:center!important;justify-content:stretch!important;gap:6px!important;width:100%!important;min-width:0!important;max-width:none!important;transform:none!important;margin:0!important}
+.cfPage .cfWagerLine>.cfQuickAddInline .cfQuickAddBtn{flex:1!important;width:auto!important;min-width:0!important;max-width:none!important;height:48px!important;border-radius:10px!important;font-size:12px!important;background:linear-gradient(160deg,#957aff27,#6741ff10)!important;box-shadow:inset 0 1px 0 #ffffff15,0 3px 0 #080710!important}
+.cfPage .cfWagerLine>.cfSideMiniGroup{grid-area:side!important;display:grid!important;grid-template-columns:1fr 1fr!important;gap:8px!important;width:100%!important;min-width:0!important;max-width:none!important;padding:0!important;margin:0!important;transform:none!important}
+.cfPage .cfWagerLine .cfSideMiniBtn{display:flex!important;align-items:center!important;justify-content:center!important;gap:5px!important;width:100%!important;height:48px!important;border:1px solid #957aff36!important;border-radius:10px!important;background:linear-gradient(150deg,#957aff12,#0003)!important;transform:none!important;padding:4px!important;color:#cfc8ff!important;box-shadow:inset 0 1px 0 #ffffff0c!important}
+.cfPage .cfWagerLine .cfSideMiniBtn::before{display:none!important}
+.cfPage .cfWagerLine .cfSideMiniBtnActive{background:linear-gradient(150deg,#6741ff55,#957aff20)!important;border-color:#957affb0!important;color:white!important;box-shadow:inset 0 1px 0 #ffffff25,0 0 0 1px #957aff30!important}
+.cfPage .cfWagerLine .cfSideMiniCoin{width:29px!important;height:29px!important;transform:none!important;object-fit:contain}
+.cfArenaSideText{font-size:11px;font-weight:800;white-space:nowrap}
+.cfPage .cfWagerLine>.cfCreatePanelButton{grid-area:create!important;width:100%!important;min-width:0!important;max-width:none!important;height:48px!important;margin:0!important;transform:none!important;border-radius:11px!important;font-size:13px!important;box-shadow:inset 0 1px 0 #ffffff30,0 4px 0 #31206d,0 7px 18px #6741ff35!important;background:linear-gradient(160deg,#957aff,#6741ff 70%)!important;color:#fff!important}
+.cfPage .cfWagerLine .cfInputWrap{width:100%!important;min-width:0!important;min-height:48px!important;border-radius:11px!important;background:#0d0d16!important;border:1px solid #957aff55!important;box-shadow:inset 0 3px 10px #0007!important;box-sizing:border-box}
+.cfPage .cfInputWrap:focus-within{border-color:#957aff!important;box-shadow:0 0 0 3px #957aff23,inset 0 3px 10px #0007!important}
+.cfPage .cfInput{font-variant-numeric:tabular-nums;font-weight:800!important}
+.cfPage .cfCreateBalanceInline{color:#fff!important;font-variant-numeric:tabular-nums}
+.cfPage .cfGrid{display:grid!important;grid-template-columns:minmax(0,1fr) minmax(0,1fr)!important;gap:16px!important;align-items:start}
+.cfPage .cfCard{border-radius:18px!important;background:linear-gradient(145deg,#171323,#0d0d0d 80%)!important;border:1px solid #957aff35!important;box-shadow:0 12px 30px #0004,inset 0 1px 0 #ffffff0a;min-width:0}
+.cfPage .cfCardInner{padding:16px!important;min-width:0}
+.cfPage .cfArenaLobby{grid-column:1/-1;grid-row:1}
+.cfArenaSectionHead{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:12px;border-bottom:1px solid #957aff20}
+.cfPage .cfCardTitle{color:#fff!important;font-size:17px!important;letter-spacing:-.02em!important;font-weight:850!important}
+.cfArenaSectionDesc{font-size:11px;color:#a99bcf;margin-top:4px}
+.cfArenaCount{font-size:12px;font-weight:800;color:#cfc8ff;background:#6741ff18;border:1px solid #957aff30;border-radius:8px;padding:5px 9px;font-variant-numeric:tabular-nums}
+.cfPage .cfGameRowWrap{height:auto!important;min-width:0}
+.cfPage .cfGameItemOuter{height:auto!important;margin:0!important;padding:0!important;min-width:0}
+.cfPage .cfGameItemInner{height:auto!important;min-height:0!important;display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:11px!important;padding:12px!important;border-radius:12px!important;background:radial-gradient(ellipse at 0% 50%,#6741ff13,transparent 70%),linear-gradient(145deg,#1b1728,#101016)!important;border:1px solid #957aff30!important;box-shadow:inset 0 1px 0 #ffffff0a;transition:border-color .18s,background .18s;overflow:hidden!important}
+.cfArenaRowMeta{position:relative;z-index:2;display:flex;justify-content:space-between;align-items:center;gap:8px;color:#a99bcf;font-size:10px;font-weight:750;letter-spacing:.06em;text-transform:uppercase}
+.cfArenaState{display:inline-flex;align-items:center;gap:6px;color:#cfc8ff}
+.cfArenaState::before{content:"";width:6px;height:6px;border-radius:50%;background:#957aff;box-shadow:0 0 7px #957aff55}
+.cfArenaId{font-variant-numeric:tabular-nums;white-space:nowrap}
+.cfPage .cfGameLeft{display:grid!important;grid-template-columns:minmax(0,1fr) 30px minmax(0,1fr)!important;gap:8px!important;width:100%!important;max-width:none!important;padding:0!important;transform:none!important;justify-items:center!important}
+.cfPage .cfGameLeft>.cfGUser:first-child,.cfPage .cfGameLeft>.cfGUser:last-child{display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;justify-self:stretch!important;min-width:0!important;width:100%!important;max-width:none!important;gap:8px!important;padding:9px 3px!important;border:1px solid #957aff20;border-radius:10px;background:#0002}
+.cfPage .cfGameLeft .cfGAvatarWrap{width:48px!important;height:48px!important;flex:0 0 48px!important}
+.cfPage .cfGameLeft .cfGNameRow{width:100%!important;max-width:100%!important;justify-content:center!important;gap:5px!important;min-width:0!important}
+.cfPage .cfGameLeft .cfGNameText{max-width:100%!important;min-width:0!important;font-size:12px!important}
+.cfPage .cfGameLeft>.cfMidIconWrap{width:30px!important;height:30px!important;transform:none!important;margin:0!important}
+.cfPage .cfGameRight{width:100%!important;justify-content:space-between!important;flex-wrap:wrap!important;gap:6px!important;margin:0!important;transform:none!important}
+.cfPage .cfBetOuter{border-radius:9px!important;box-shadow:none!important;background:#957aff0c!important}
+.cfPage .cfBetInner{height:33px!important;border-radius:7px!important;padding:0 10px!important}
+.cfPage .cfBetAmt{font-size:13px!important}
+.cfPage .cfBtnFrame,.cfPage .cfBtnFace{border-radius:9px!important}
+.cfPage .cfBtnFrame{height:37px!important}
+.cfPage .cfJoinFace{background:linear-gradient(150deg,#957aff80,#6741ff80)!important;box-shadow:inset 0 1px 0 #ffffff25}
+.cfPage .cfWatchFace{background:linear-gradient(150deg,#957aff18,#0003)!important}
+.cfPage .cfCardInner>.cfArenaRows{display:grid;gap:12px;margin-top:12px}
+.cfPage .cfArenaLobby .cfArenaRows{grid-template-columns:repeat(2,minmax(0,1fr))}
+.cfPage .cfArenaRows>.cfTiny{grid-column:1/-1;padding:22px 12px;text-align:center;border:1px dashed #957aff32;border-radius:10px;color:#cfc8ff;font-weight:600}
+.cfPage .cfPopupOuter{border-radius:22px!important;background:linear-gradient(145deg,#957aff55,#2d254b)!important}
+.cfPage .cfPopupInner{border-radius:19px!important;overflow-y:auto!important;max-height:inherit}
+.cfArenaModalHeader{position:relative;z-index:3;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid #957aff26;background:#171323}
+.cfArenaModalHeader strong{display:block;color:#fff;font-size:16px;margin-top:3px}
+.cfArenaClose{border:1px solid #957aff40;border-radius:8px;background:#957aff15;color:white;width:34px;height:34px;font-size:22px;cursor:pointer}
+.cfArenaClose:disabled{opacity:.45;cursor:not-allowed}
+.cfPage .cfPopupMainGame{background:radial-gradient(ellipse at center,#6741ff26,transparent 65%),linear-gradient(145deg,#171323,#0d0d0d)!important}
+.cfPage .cfPopupCoinShell{isolation:isolate}
+.cfPage .cfPopupCoinShell::before{content:"";position:absolute;inset:9%;border-radius:50%;border:1px solid #957aff40;box-shadow:0 0 0 10px #957aff09,0 0 0 24px #957aff06,inset 0 0 30px #6741ff22;pointer-events:none;z-index:-1}
+.cfArenaModalStatus{position:relative;color:#cfc8ff;font-size:11px;font-weight:750;text-align:center;letter-spacing:.08em;text-transform:uppercase}
+.cfPage .cfPopupSide .cfGAvatarShell{border-radius:16px;box-shadow:0 0 0 3px var(--pfpGlow,#957aff20),0 12px 30px #0005}
+.cfPage button:focus-visible{outline:2px solid #cfc8ff!important;outline-offset:3px}
+.cfPage button:disabled{cursor:not-allowed!important;opacity:.5!important;filter:none!important}
+@media(hover:hover){.cfPage .cfGameItemInner:hover{border-color:#957aff65!important}.cfPage .cfWagerLine button:not(:disabled):hover,.cfPage .cfBtnFace:not(:disabled):hover{filter:brightness(1.13)!important}}
+.cfPage .cfWagerLine button:not(:disabled):active,.cfPage .cfBtnFace:not(:disabled):active{transform:translateY(2px)!important;filter:brightness(.96)!important}
+@media(max-width:850px){.cfPage .cfWagerLine{grid-template-columns:minmax(0,1fr) minmax(0,1fr)!important;grid-template-areas:"input quick" "side create"!important}.cfPage .cfGrid{grid-template-columns:minmax(0,1fr)!important}.cfPage .cfArenaLobby .cfArenaRows{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.cfPage .cfTopBar{padding:12px!important;border-radius:16px!important}.cfArenaHeader{gap:6px}.cfArenaHeader p{font-size:11px}.cfArenaNetwork{padding:6px;font-size:10px}.cfArenaMetrics{gap:6px}.cfArenaMetric{padding:9px 7px}.cfArenaMetric strong{font-size:17px}.cfArenaLabel{font-size:9px;letter-spacing:.04em}.cfPage .cfCreatePanel{padding:10px!important}.cfPage .cfWagerLine{grid-template-columns:minmax(0,1fr) minmax(0,1fr)!important;gap:8px!important}.cfPage .cfWagerLine .cfSideMiniBtn{gap:3px!important}.cfPage .cfWagerLine .cfSideMiniCoin{width:24px!important;height:24px!important}.cfArenaSideText{font-size:10px}.cfPage .cfArenaLobby .cfArenaRows{grid-template-columns:minmax(0,1fr)}.cfPage .cfCardInner{padding:12px!important}.cfPage .cfWrap{padding-bottom:calc(65px + env(safe-area-inset-bottom))}.cfArenaModalHeader{padding:10px 12px}}
+@media(prefers-reduced-motion:reduce){.cfPage .cfGameItemInner,.cfPage .cfWagerLine button,.cfPage .cfBtnFace{transition:none!important}}
+
+/* Arena V2: one lobby, standalone creation, temporary recent results. */
+.cfPage .cfCreateStandalone{margin-bottom:16px;min-width:0;position:relative;z-index:2}
+.cfPage .cfGrid{grid-template-columns:minmax(0,1fr)!important}
+.cfLobbyTools{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.cfRecentPill{display:inline-flex;align-items:center;gap:7px;border:1px solid #957aff55;background:linear-gradient(145deg,#957aff22,#6741ff12);border-radius:999px;padding:8px 12px;color:#e9e1ff;font:inherit;font-size:12px;font-weight:800;cursor:pointer;transition:background .15s,transform .15s}
+.cfRecentPill span{font-variant-numeric:tabular-nums;background:#957aff26;border-radius:999px;padding:2px 7px}
+.cfRecentPill:hover{background:#957aff35}.cfRecentPill:active{transform:translateY(1px)}
+.cfPage .cfPinnedGame .cfGameItemInner{border-color:#957aff85!important;box-shadow:inset 0 1px 0 #ffffff14,0 0 12px #6741ff15}
+.cfPage .cfPinnedGame .cfArenaState{color:#e2d7ff}
+.cfPage .cfRecentDialog{box-sizing:border-box;position:fixed;inset:0;margin:auto;width:min(700px,calc(100vw - 28px));max-height:calc(100dvh - 40px);padding:0;border:1px solid #957aff55;border-radius:18px;background:#171323;color:#fff;overflow:auto;overscroll-behavior:contain;box-shadow:0 25px 90px #0009}
+.cfRecentDialog::backdrop{background:#0009;backdrop-filter:blur(8px)}
+.cfPage .cfRecentDialog .cfCard{border:0!important;box-shadow:none!important}
+.cfPage .cfRecentDialog .cfArenaRows{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:600px){.cfPage .cfRecentDialog .cfArenaRows{grid-template-columns:minmax(0,1fr)}.cfLobbyTools{gap:5px}.cfRecentPill{padding:7px 9px}.cfPage .cfCreateStandalone{margin-bottom:12px}}
+@media(prefers-reduced-motion:reduce){.cfRecentPill{transition:none}}
+
+/* Arena V3: shared DRIPZ player identity layout. */
+.cfPage .cfGUser{flex-direction:column!important;align-items:center!important;min-width:0!important;gap:10px!important}
+.cfPage .cfGUser .cfGAvatarWrap{position:relative;overflow:visible;flex-shrink:0;isolation:isolate}
+.cfPage .cfGUser .cfAvatarLevelPill{position:absolute;top:-6px;right:-10px;z-index:12;display:inline-flex;align-items:center;justify-content:center;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:950;line-height:13px;white-space:nowrap;pointer-events:none;font-variant-numeric:tabular-nums}
+.cfPage .cfGUser .cfGCornerCoin{top:auto!important;bottom:-5px!important;right:-6px!important;left:auto!important;z-index:11;object-fit:contain;pointer-events:none;filter:drop-shadow(0 2px 3px #0009)}
+.cfPage .cfGUser .cfGNameRow{display:flex!important;justify-content:center!important;align-items:center!important;width:100%!important;max-width:100%!important;margin:0!important;padding:0!important;transform:none!important;text-align:center!important;min-width:0!important}
+.cfPage .cfGUser .cfGNameText{flex:0 1 auto!important;min-width:0!important;max-width:100%!important;text-align:center!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transform:none!important;margin:0!important}
+.cfPage .cfGameLeft>.cfGUser:first-child,.cfPage .cfGameLeft>.cfGUser:last-child{gap:10px!important}
+.cfPage .cfPopupMain .cfGUser{gap:10px!important}
+@media(max-width:640px){.cfPage .cfGUser .cfAvatarLevelPill{font-size:9px;padding:1px 5px;right:-8px}.cfPage .cfGUser .cfGCornerCoin{bottom:-4px!important;right:-5px!important}}
+
+/* Arena V4 — shared Jackpot surfaces and wager control palette. */
+.cfPage .cfCreatePanel {
+  border-radius:20px!important;border:1px solid #2d254b!important;
+  background:radial-gradient(circle at 50% -8%,rgba(103,65,255,.30),transparent 46%),radial-gradient(circle at 92% 24%,rgba(34,197,94,.10),transparent 42%),rgba(12,12,12,.78)!important;
+  box-shadow:0 22px 58px #0006,inset 0 1px 0 #ffffff14!important;
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+}
+.cfPage .cfCreatePanel::before,.cfPage .cfCreatePanel::after{opacity:0!important}
+.cfPage .cfCard,.cfPage .cfRecentDialog {
+  border-radius:22px!important;border:1px solid rgba(149,122,255,.24)!important;
+  background:radial-gradient(circle at 8% 0%,rgba(103,65,255,.18),transparent 42%),radial-gradient(circle at 92% 100%,rgba(34,197,94,.10),transparent 44%),rgba(13,13,13,.82)!important;
+  box-shadow:0 18px 52px #0005,inset 0 1px 0 #ffffff12!important;
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+}
+.cfPage .cfRecentDialog .cfCard{background:transparent!important;border:0!important;box-shadow:none!important;backdrop-filter:none!important}
+.cfPage .cfGameItemInner {
+  border-radius:16px!important;border-color:rgba(149,122,255,.20)!important;
+  background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.025)),rgba(0,0,0,.30)!important;
+  box-shadow:inset 0 1px 0 #ffffff0f,0 10px 22px #0003!important;
+  transition:border-color .16s ease,box-shadow .16s ease;
+}
+.cfPage .cfPinnedGame .cfGameItemInner{border-color:#957aff85!important}
+.cfPage .cfGameLeft>.cfGUser:first-child,.cfPage .cfGameLeft>.cfGUser:last-child{background:rgba(0,0,0,.30);border-color:#957aff20;border-radius:13px;box-shadow:inset 0 1px 0 #ffffff08}
+.cfPage .cfPopupOuter{background:#2d254b!important}
+.cfPage .cfPopupMainGame,.cfPage .cfArenaModalHeader{background:radial-gradient(circle at 50% 0%,rgba(103,65,255,.20),transparent 65%),#0c0c0c!important}
+.cfPage .cfInputWrap,.cfPage .cfWagerLine .cfInputWrap,.cfPage .cfBetInner {
+  background:linear-gradient(180deg,rgba(8,6,20,.66),rgba(103,65,255,.10))!important;
+  border-color:rgba(149,122,255,.38)!important;
+  box-shadow:inset 0 2px 5px #0006,inset 0 -1px 0 #957aff22,0 2px 7px #0003!important;
+  transition:border-color .18s ease,box-shadow .18s ease;
+}
+.cfPage .cfInputWrap:focus-within,.cfPage .cfWagerLine .cfInputWrap:focus-within{border-color:#a68aff!important;box-shadow:inset 0 2px 5px #0005,0 0 0 2px #957aff26,0 0 14px #6741ff30!important}
+.cfPage .cfInput{font-variant-numeric:tabular-nums;caret-color:#bcaaff;text-shadow:0 1px 2px #0005}
+.cfPage .cfInput::placeholder{color:#cfc8ff80}
+.cfPage .cfCreateBalanceInline{font-variant-numeric:tabular-nums;text-shadow:0 1px 3px #0009,0 0 10px #957aff33}
+.cfPage .cfCreateBalanceInline .cfSolInlineIcon{filter:drop-shadow(0 1px 3px #6741ff66)}
+.cfPage .cfCreateUsdInline{font-variant-numeric:tabular-nums;opacity:.9!important}
+.cfPage .cfBtnOuter,.cfPage .cfPopupJoinBtnOuter,.cfPage .cfBetOuter{background:linear-gradient(180deg,#957aff24,#6741ff08)!important;border-color:#957aff48!important;box-shadow:inset 0 1px 0 #ffffff10,0 3px 6px #0005!important}
+.cfPage .cfBtnFrame,.cfPage .cfPopupJoinBtnFrame{box-shadow:inset 0 1px 4px #0006}
+.cfPage .cfBtn,.cfPage .cfWagerLine>.cfQuickAddInline .cfQuickAddBtn,.cfPage .cfWatchFace,.cfPage .cfWagerLine .cfSideMiniBtn,.cfPage .cfRecentPill,.cfPage .cfToggleBtn {
+  background:linear-gradient(180deg,rgba(149,122,255,.30),rgba(103,65,255,.19) 48%,rgba(103,65,255,.26))!important;
+  border-color:#957aff66!important;box-shadow:inset 0 1px 0 #ffffff24,inset 0 -2px 0 #0004,0 2px 4px #0004!important;
+}
+.cfPage .cfCreateBtnPrimary,.cfPage .cfWagerLine>.cfCreatePanelButton,.cfPage .cfJoinFace,.cfPage .cfPopupJoinBtn,.cfPage .cfWagerLine .cfSideMiniBtnActive,.cfPage .cfToggleBtnActive {
+  background:linear-gradient(180deg,rgba(149,122,255,.75),rgba(103,65,255,.65) 49%,rgba(103,65,255,.48))!important;
+  border-color:#b29aff99!important;box-shadow:inset 0 1px 0 #ffffff45,inset 0 -2px 0 #0005,0 2px 5px #0005!important;color:#fff!important;
+}
+.cfPage .cfBtn,.cfPage .cfBtnFace,.cfPage .cfCreateBtnPrimary,.cfPage .cfPopupJoinBtn,.cfPage .cfSideMiniBtn,.cfPage .cfToggleBtn,.cfPage .cfRecentPill{
+  text-shadow:0 1px 2px #0007;transition:filter .16s ease,transform .13s ease,box-shadow .16s ease,border-color .16s ease;-webkit-tap-highlight-color:transparent;
+}
+@media(hover:hover) and (pointer:fine){
+ .cfPage .cfGameItemInner:hover{border-color:#957aff57!important;box-shadow:inset 0 1px 0 #ffffff14,0 14px 28px #0004,0 0 18px #6741ff1a!important}
+ .cfPage .cfBtn:not(:disabled):hover,.cfPage .cfBtnFace:not(:disabled):hover,.cfPage .cfCreateBtnPrimary:not(:disabled):hover,.cfPage .cfPopupJoinBtn:not(:disabled):hover,.cfPage .cfSideMiniBtn:not(:disabled):hover,.cfPage .cfToggleBtn:not(:disabled):hover{filter:brightness(1.13)!important;border-color:#c5b4ff!important}
+}
+.cfPage .cfBtn:not(:disabled):active,.cfPage .cfBtnFace:not(:disabled):active,.cfPage .cfCreateBtnPrimary:not(:disabled):active,.cfPage .cfPopupJoinBtn:not(:disabled):active,.cfPage .cfWagerLine button:not(:disabled):active,.cfPage .cfToggleBtn:not(:disabled):active{transform:translateY(1px)!important;filter:brightness(.91)!important;box-shadow:inset 0 2px 5px #0007!important}
+.cfPage .cfBtn:disabled,.cfPage .cfBtnFace:disabled,.cfPage .cfCreateBtnPrimary:disabled,.cfPage .cfPopupJoinBtn:disabled,.cfPage .cfSideMiniBtn:disabled,.cfPage .cfToggleBtn:disabled{opacity:.55!important;filter:saturate(.7)!important;cursor:not-allowed!important;transform:none!important}
+@media(prefers-reduced-motion:reduce){.cfPage .cfInputWrap,.cfPage .cfGameItemInner,.cfPage .cfBtn,.cfPage .cfBtnFace,.cfPage .cfCreateBtnPrimary,.cfPage .cfPopupJoinBtn,.cfPage .cfSideMiniBtn,.cfPage .cfToggleBtn,.cfPage .cfRecentPill{transition:none!important}.cfPage .cfWagerLine button:not(:disabled):active,.cfPage .cfBtnFace:not(:disabled):active,.cfPage .cfBtn:not(:disabled):active,.cfPage .cfPopupJoinBtn:not(:disabled):active,.cfPage .cfToggleBtn:not(:disabled):active{transform:none!important}}
+
+/* Arena V5: flush button frames and shared Jackpot light sweep. */
+.cfPage button {box-sizing:border-box;min-width:0;max-width:100%;}
+.cfPage .cfBtnOuter,.cfPage .cfPopupJoinBtnOuter {display:inline-flex;align-items:stretch;min-width:0;max-width:100%;padding:0!important;border:0!important;border-radius:11px!important;background:transparent!important;box-shadow:none!important;}
+.cfPage .cfBtnFrame,.cfPage .cfPopupJoinBtnFrame {display:flex;align-items:stretch;box-sizing:border-box;min-width:0;max-width:100%;height:40px!important;padding:2px!important;border:1px solid #957aff48!important;border-radius:11px!important;overflow:hidden;background:linear-gradient(180deg,#957aff24,#6741ff08)!important;}
+.cfPage .cfBtnFace,.cfPage .cfPopupJoinBtn {box-sizing:border-box;display:flex;align-items:center;justify-content:center;min-height:0!important;min-width:0!important;max-width:100%!important;height:100%!important;width:100%!important;flex:1 1 auto; margin:0!important;padding:0 12px!important;border:1px solid #957aff66!important;border-radius:8px!important;line-height:1.15;white-space:nowrap;overflow:hidden;transform:none!important;}
+.cfPage .cfBtnFace.cfJoinFace,.cfPage .cfPopupJoinBtn{border-color:#b29aff99!important;}
+.cfPage .cfBtnFace:not(:disabled):active,.cfPage .cfPopupJoinBtn:not(:disabled):active{transform:none!important;box-shadow:inset 0 2px 5px #0007!important;}
+.cfPage .cfBtnRadial {pointer-events:none;}
+.cfPage .cfBetOuter {box-sizing:border-box;max-width:100%;padding:2px!important;border:1px solid #957aff48!important;overflow:hidden;}
+.cfPage .cfBetInner {box-sizing:border-box;min-width:0;margin:0!important;}
+.cfPage .cfGameRight,.cfPage .cfPopupJoinWrap {height:auto!important;min-width:0;flex-wrap:wrap;align-items:center;}
+.cfPage .cfWagerLine button,.cfPage .cfToggleBtn,.cfPage .cfRecentPill,.cfPage .cfPopupJoinWrap>.cfBtn,.cfPage .cfCreateControlsRight>.cfBtn {box-sizing:border-box;position:relative;overflow:hidden;margin:0!important;line-height:1.2;}
+.cfPage .cfWagerLine>.cfQuickAddInline .cfQuickAddBtn,.cfPage .cfWagerLine .cfSideMiniBtn {padding:4px!important;min-width:0!important;}
+.cfPage .cfToggle {box-sizing:border-box;max-width:100%;overflow:hidden;gap:2px;}
+.cfPage .cfToggleBtn {flex:1 1 auto;border:1px solid transparent!important;border-radius:999px!important;}
+.cfPage .cfToggleBtnActive {border-color:#b29aff99!important;}
+.cfPage .cfLimitInfoBtn {box-sizing:border-box;flex-shrink:0;transform:none!important;}
+.cfPage .cfCreateBtnPrimary {position:relative;isolation:isolate;overflow:hidden;box-sizing:border-box;min-width:0;max-width:100%;border:1px solid #b29aff99!important;transform:none!important;}
+.cfPage .cfCreateBtnPrimary::after {content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(115deg,transparent 30%,#ffffff24 48%,transparent 65%);transform:translateX(-120%);opacity:0;transition:transform .45s ease,opacity .2s ease;}
+@media(hover:hover) and (pointer:fine){.cfPage .cfCreateBtnPrimary:hover:not(:disabled)::after{transform:translateX(120%);opacity:1;}}
+.cfPage .cfCreateBtnPrimary[aria-busy="true"]::after{opacity:.8;animation:cfControlBusySweep 1.6s linear infinite;}
+@keyframes cfControlBusySweep {from{transform:translateX(-120%)}to{transform:translateX(120%)}}
+.cfPage .cfCreateBtnPrimary:active:not(:disabled){filter:brightness(.91)!important;box-shadow:inset 0 2px 5px #0007!important;transform:none!important;}
+.cfPage .cfPopupOuter:focus{outline:none;}
+@media(max-width:400px){.cfPage .cfWagerLine .cfSideMiniCoin{width:18px!important;height:18px!important;flex-shrink:0}.cfPage .cfArenaSideText{font-size:9px}.cfPage .cfWagerLine .cfSideMiniBtn{gap:2px!important;padding:2px!important}.cfPage .cfBtnFace,.cfPage .cfPopupJoinBtn{padding:0 8px!important;font-size:12px!important}.cfPage .cfWagerLine>.cfCreatePanelButton{font-size:12px!important;padding:4px!important;white-space:normal;}}
+@media(prefers-reduced-motion:reduce){.cfPage .cfCreateBtnPrimary::after{animation:none!important;transition:none!important;opacity:0!important;}}
+
+/* Arena V10: result presentation and separate next-match review. */
+.cfPage .cfOutcomeCoinPill{
+  --cf-result-rgb:74,222,128; isolation:isolate; overflow:hidden;
+  flex-direction:column;gap:3px;min-width:124px;max-width:calc(100% - 16px);
+  box-sizing:border-box;padding:10px 17px;border-radius:17px;
+  border:1px solid rgba(var(--cf-result-rgb),.68);
+  box-shadow:0 10px 30px #0009,0 0 17px rgba(var(--cf-result-rgb),.18),inset 0 1px 0 #ffffff38,inset 0 -2px 5px #0006;
+  animation:cfOutcomeRefinedIn .32s cubic-bezier(.2,.72,.25,1) both;
+  text-shadow:0 1px 3px #0008;
+}
+.cfPage .cfOutcomeCoinPillWin{background:linear-gradient(165deg,#20543e,#123627 46%,#0b211b);color:#dcfce7;}
+.cfPage .cfOutcomeCoinPillLose{--cf-result-rgb:248,113,113;background:linear-gradient(165deg,#542b38,#351b28 46%,#211219);color:#fee2e2;border-radius:999px;min-width:88px;padding:9px 18px;}
+.cfPage .cfOutcomeCoinPillLose .cfOutcomeLabel{font-size:13px;}
+.cfPage .cfOutcomeCoinPill::before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(180deg,#ffffff16,transparent 42%);pointer-events:none;}
+.cfPage .cfOutcomeLabel{font-size:10px;letter-spacing:.22em;font-weight:900;color:rgb(var(--cf-result-rgb));}
+.cfPage .cfOutcomeAmount{display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:15px;font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.cfPage .cfOutcomeCaption{font-size:10px;font-weight:650;opacity:.78;}
+@keyframes cfOutcomeRefinedIn{from{opacity:0;transform:translate(-50%,-50%) scale(.94)}to{opacity:1;transform:translate(-50%,-50%) scale(1)}}
+.cfPage .cfNextMatchPanel{position:relative;z-index:2;flex:0 0 auto;display:grid;gap:9px;margin:0 14px 14px;padding:13px;box-sizing:border-box;border:1px solid #957aff44;border-radius:14px;background:linear-gradient(150deg,#1d172e,#11101a);box-shadow:inset 0 1px 0 #ffffff12;}
+.cfPage .cfNextMatchHeading{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:5px;color:#eee8ff;font-size:13px;}
+.cfPage .cfNextMatchHeading span,.cfPage .cfNextMatchNote{font-size:11px;color:#b9afcd;line-height:1.45;}
+.cfPage .cfNextMatchSides,.cfPage .cfNextMatchActions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}
+.cfPage .cfNextMatchPanel button{min-width:0;width:100%;height:auto!important;min-height:38px;display:flex;justify-content:center;align-items:center;gap:6px;padding:7px 8px!important;white-space:normal;line-height:1.2;overflow:hidden;border-radius:9px;}
+.cfPage .cfNextMatchSide img{width:23px;height:23px;object-fit:contain;flex:0 0 23px;}
+.cfPage .cfNextMatchSideActive{border-color:#b29aff!important;background:linear-gradient(180deg,#957aff77,#6741ff55)!important;}
+.cfPage .cfNextMatchPanel button:focus-visible{outline:2px solid #c4b5fd;outline-offset:2px;}
+@media(max-width:640px){.cfPage .cfNextMatchPanel{margin:0 9px 9px;padding:10px;}.cfPage .cfNextMatchPanel button{font-size:11px;}.cfPage .cfNextMatchHeading{font-size:12px;}.cfPage .cfOutcomeAmount{font-size:13px;}}
+@media(max-width:350px){.cfPage .cfNextMatchActions{grid-template-columns:1fr;}}
+@media(prefers-reduced-motion:reduce){.cfPage .cfOutcomeCoinPill,.cfPage .cfCoinSpin,.cfPage .cfCoin3D{animation:none!important;}}
+.cfPage .cfNextMatchPanel{width:100%;max-width:260px;margin:6px auto 0;padding:0;border:0;background:none;box-shadow:none;gap:8px;align-items:center;justify-items:stretch;}
+.cfPage .cfNextMatchPanel .cfNextMatchSide{border-radius:999px;min-height:36px;}
+.cfPage .cfNextMatchPanel .cfNextMatchCreate{width:fit-content;max-width:100%;min-width:130px;justify-self:center;flex-direction:column;gap:3px;padding:9px 16px!important;}
+.cfPage .cfNextMatchAmount{display:flex;align-items:center;justify-content:center;gap:5px;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
+.cfPage .cfNextMatchAmount img{width:13px;height:13px;object-fit:contain;}
+.cfPage .cfNextMatchNote{text-align:center;}
+.cfPage .cfPopupMainGame:has(.cfNextMatchPanel){height:auto!important;min-height:0!important;padding-bottom:16px!important;}
+.cfPage .cfPopupMainGame:has(.cfNextMatchPanel) .cfPopupCenter{height:auto!important;min-height:0!important;}
+
+
       `}</style>
 
-      <div className="cfWrap">
-        <div className="cfTopBar">
+      <div className="cfWrap" data-dripz-weather-content>
+        <div className="cfCreateStandalone">
           <div
-            className="cfCreatePanel"
+            data-dripz-weather-surface="coinflip-create" className="cfCreatePanel"
             aria-label="Create coinflip game"
             style={{ ["--cfCreateBg" as any]: `url(${COINFLIP_CREATE_BG_SRC})` } as any}
           >
+            <div className="cfArenaCreateTitle"><span>Create a match</span></div>
             <div className="cfWagerLine">
               <div className="cfCreateBetRow cfCreateBetRowTop">
                 <div className="cfWagerMetaRow">
-                  <div className="cfCreateBalanceInline" title="Usable balance">
-                    <span className="cfNearInline">
-                      <img src={NEAR_ICON_SRC} className="cfNearInlineIcon" alt="NEAR" draggable={false} />
-                      <b>{formatUsableNearBalance(balance)}</b>
+                  <div className="cfCreateBalanceInline">
+                    <span className="cfSolInline">
+                      <img src={SOLANA_ICON_SRC} className="cfSolInlineIcon" alt="SOL" draggable={false} />
+                      <b>{formatUsableSolBalance(balance)}</b>
                     </span>
                   </div>
 
-                  <div className="cfCreateUsdInline cfWagerUsdAbove" title="Estimated wager value">
+                  <div className="cfCreateUsdInline cfWagerUsdAbove">
                     <b>{wagerUsdText}</b>
                   </div>
                 </div>
 
                 <div className="cfWagerField">
                   <div className="cfInputWrap" aria-label="Wager amount">
-                    <div className="cfNearPill" title="NEAR">
+                    <div className="cfSolPill">
                       <img
-                        src={NEAR_ICON_SRC}
-                        className="cfNearIcon"
-                        alt="NEAR"
+                        src={SOLANA_ICON_SRC}
+                        className="cfSolIcon"
+                        alt="SOL"
                         draggable={false}
                       />
                     </div>
@@ -5339,9 +4546,9 @@ const renderAvatar = (
                       className="cfInput"
                       inputMode="decimal"
                       value={betInput}
-                      placeholder="0.01"
+                      placeholder={wagerMin > 0n ? formatWager(minBet) : "Loading limits…"}
                       disabled={!canPlayRow || busy || modalWorking}
-                      onChange={(e) => setBetInput(clampBetInput(e.target.value))}
+                      onChange={(e) => editWager(e.target.value)}
                     />
 
                     <div className="cfLimitInfoWrap cfLimitInfoWrapInInput">
@@ -5364,16 +4571,16 @@ const renderAvatar = (
                           <div className="cfLimitPopoverTitle">Limits</div>
                           <div className="cfLimitPopoverRow">
                             <span>Min</span>
-                            <span className="cfNearInline">
-                              <img src={NEAR_ICON_SRC} className="cfNearInlineIcon" alt="NEAR" draggable={false} />
-                              <b>{yoctoToNear(minBet)}</b>
+                            <span className="cfSolInline">
+                              <img src={SOLANA_ICON_SRC} className="cfSolInlineIcon" alt="SOL" draggable={false} />
+                              <b>{formatWager(minBet)}</b>
                             </span>
                           </div>
                           <div className="cfLimitPopoverRow">
                             <span>Max</span>
-                            <span className="cfNearInline">
-                              <img src={NEAR_ICON_SRC} className="cfNearInlineIcon" alt="NEAR" draggable={false} />
-                              <b>{yoctoToNear(maxBet)}</b>
+                            <span className="cfSolInline">
+                              <img src={SOLANA_ICON_SRC} className="cfSolInlineIcon" alt="SOL" draggable={false} />
+                              <b>{formatWager(maxBet)}</b>
                             </span>
                           </div>
                         </div>
@@ -5388,8 +4595,7 @@ const renderAvatar = (
                   type="button"
                   className="cfBtn cfQuickAddBtn"
                   disabled={!canPlayRow || busy || modalWorking}
-                  onClick={() => setBetInput((v) => addToBet(v, 0.1))}
-                  title="Add 0.10"
+                  onClick={() => quickWager(0.1)}
                 >
                   +0.1
                 </button>
@@ -5397,8 +4603,7 @@ const renderAvatar = (
                   type="button"
                   className="cfBtn cfQuickAddBtn"
                   disabled={!canPlayRow || busy || modalWorking}
-                  onClick={() => setBetInput((v) => addToBet(v, 1))}
-                  title="Add 1.00"
+                  onClick={() => quickWager(1)}
                 >
                   +1
                 </button>
@@ -5415,9 +4620,8 @@ const renderAvatar = (
                   disabled={!canPlayRow || busy || modalWorking}
                   aria-checked={createSide === "Heads"}
                   role="radio"
-                  title="Heads"
                 >
-                  <img src={CoinHeads} className="cfSideMiniCoin" alt="Heads" draggable={false} />
+                  <img src={CoinHeads} className="cfSideMiniCoin" alt="Heads" draggable={false} /><span className="cfArenaSideText">Heads</span>
                 </button>
                 <button
                   type="button"
@@ -5429,48 +4633,44 @@ const renderAvatar = (
                   disabled={!canPlayRow || busy || modalWorking}
                   aria-checked={createSide === "Tails"}
                   role="radio"
-                  title="Tails"
                 >
-                  <img src={CoinTails} className="cfSideMiniCoin" alt="Tails" draggable={false} />
+                  <img src={CoinTails} className="cfSideMiniCoin" alt="Tails" draggable={false} /><span className="cfArenaSideText">Tails</span>
                 </button>
               </div>
 
               <button
                 className="cfCreateBtnPrimary cfCreatePanelButton"
+                aria-busy={modalWorking}
                 disabled={!canPlayRow || busy || modalWorking}
-                onClick={createGame}
+                onClick={() => void createGame()}
               >
                 {modalWorking ? "Creating…" : "Create"}
               </button>
             </div>
 
-            {result ? <div className="cfCreateResultText">{result}</div> : null}
+            {!hasPrice ? <div className="cfCreateResultText" role="status">Wagering unavailable: price feed is not configured.</div> :
+              !configFresh ? <div className="cfCreateResultText" role="status">Refreshing wager limits…</div> : null}
+            {!modalMode && pendingReview}
           </div>
         </div>
 
         <div className="cfGrid">
 
-          {/* MY GAMES */}
-          <div className="cfCard">
+          {/* LOBBY */}
+          <div data-dripz-weather-surface="coinflip-lobby" className="cfCard cfArenaLobby">
             <div className="cfCardInner">
-              <div className="cfCardTitle">My Games</div>
-              <div className="cfCardSub" />
-
-              <div style={{ marginTop: 10, display: "grid", gap: 10 }}>
-                {!loggedIn ? (
-                  <div className="cfTiny">Connect wallet to see your games.</div>
-                ) : myGameRows.length === 0 ? (
-                  <div className="cfTiny">No active games.</div>
+              <div className="cfArenaSectionHead"><div><div className="cfCardTitle">Lobby</div></div><div className="cfLobbyTools"><span className="cfArenaCount">{unifiedLobbyRows.length}</span><button ref={recentButtonRef} type="button" className="cfRecentPill" aria-haspopup="dialog" onClick={() => recentDialogRef.current?.showModal()}>Recent <span>{replayRows.length}</span></button></div></div>
+              <div className="cfArenaRows">
+                {unifiedLobbyRows.length === 0 ? (
+                  <div className="cfTiny" style={{ opacity: 0.75 }}>
+                    No active matches.
+                  </div>
                 ) : (
-                  myGameRows.map(({ id, game }) => {
-                    const g = game as GameView;
-
-                    const expired = isExpiredJoin(g, height);
-                    if (expired && !resolvedAtRef.current.has(g.id))
-                      resolvedAtRef.current.set(g.id, Date.now());
-
+                  unifiedLobbyRows.map((g) => {
                     const creatorSide: Side = (g.creator_side as Side) || "Heads";
                     const joinSide: Side = oppositeSide(creatorSide);
+                    const isMine =
+                      Boolean(activeAccountId) && (g.creator === activeAccountId || g.joiner === activeAccountId);
 
                     const creatorCoin = coinFor(creatorSide);
                     const joinerCoin = coinFor(joinSide);
@@ -5478,10 +4678,13 @@ const renderAvatar = (
                     const creator = g.creator;
                     const joiner = g.joiner;
 
+                    const joinDisabled = !canPlayRow || !lobbyFresh || busy || modalWorking || !canJoinCoinflip(g,activeAccountId,tickNow);
+
                     return (
-                      <div className="cfGameRowWrap" key={`my_${id}`}>
+                      <div className={`cfGameRowWrap ${isMine ? "cfPinnedGame" : ""}`} key={`lobby_${g.id}`}>
                         <div className="cfGameItemOuter">
-                          <div className="cfGameItemInner">
+                          <div data-dripz-weather-surface="coinflip-match" className="cfGameItemInner">
+                            <div className="cfArenaRowMeta"><span className="cfArenaState">{isMine ? "Your match · " : ""}{g.claimable && isMine ? "Claim available" : g.status === "EXPIRED" || (g.status==="PENDING"&&(g.deadlineMs??0)<=tickNow) ? "Expired" : g.status === "PENDING" ? "Awaiting opponent" : g.status === "FINALIZED" ? "Settled" : g.status === "CANCELLED" ? "Cancelled" : "In progress"}</span></div>
                             <div className="cfGameMaskBorder" />
                             <div className="cfGameSoftGlow" />
 
@@ -5492,46 +4695,73 @@ const renderAvatar = (
                                 <div className="cfMidIconGlow" />
                                 <img
                                   className="cfMidIconImg"
-                                  src={DRIPZ_SRC}
+                                  src={battleFor(creatorSide)}
                                   alt="Dripz"
                                   draggable={false}
                                 />
                               </div>
 
                               {joiner
-                                ? renderAvatar(joiner, joinerCoin, false)
+                                ? renderAvatar(joiner, joinerCoin, true)
                                 : renderWaiting(joinerCoin)}
                             </div>
 
                             <div className="cfGameRight">
-                              <div className="cfBetOuter" title={`Game #${g.id}`}>
+                              <div className="cfBetOuter">
                                 <div className="cfBetInner">
                                   <img
-                                    src={NearLogo}
-                                    className="cfNearSvg"
-                                    alt="NEAR"
+                                    src={SolanaLogo}
+                                    className="cfSolSvg"
+                                    alt="SOL"
                                     draggable={false}
                                   />
                                   <div className="cfBetAmt">
-                                    {yoctoToNear(String(g.wager || "0"))}
+                                    {lamportsToSol(String(g.wager || "0"))}
                                   </div>
                                 </div>
                               </div>
 
-                              <div className="cfBtnOuter" style={{ opacity: busy ? 0.5 : 1 }}>
+                              {!isMine && g.status === "PENDING" && (
+                              <div
+                                className="cfBtnOuter"
+                                style={{ opacity: joinDisabled ? 0.5 : 1 }}
+                              >
+                                <div className="cfBtnFrame cfJoinFrame">
+                                  <button
+                                    className="cfBtnFace cfJoinFace"
+                                    disabled={joinDisabled}
+                                    onClick={() => openGameModal("join", g.id)}
+                                    style={{
+                                      width: "auto",
+                                      border: 0,
+                                      cursor: joinDisabled
+                                        ? "not-allowed"
+                                        : "pointer",
+                                    }}
+                                  >
+                                    Join
+                                  </button>
+                                </div>
+                              </div>
+
+                              )}
+                              <div
+                                className="cfBtnOuter"
+                                style={{ opacity: busy ? 0.5 : 1 }}
+                              >
                                 <div className="cfBtnFrame cfWatchFrame">
                                   <button
                                     className="cfBtnFace cfWatchFace"
-                                    disabled={busy}
+                                    disabled={busy || modalWorking}
                                     onClick={() => openGameModal("watch", g.id)}
-                                    title="Watch"
+                                    aria-label={isMine ? "Open your match" : "Watch match"}
                                     style={{
                                       width: "auto",
                                       border: 0,
                                       cursor: busy ? "not-allowed" : "pointer",
                                     }}
                                   >
-                                    <svg
+                                    {isMine ? (g.claimable ? "Claim / details" : "View") : <svg
                                       className="cfEyeIcon"
                                       viewBox="0 0 20 20"
                                       fill="none"
@@ -5541,16 +4771,10 @@ const renderAvatar = (
                                         d="M9.99992 7.5C9.33688 7.5 8.70099 7.76339 8.23215 8.23223C7.76331 8.70107 7.49992 9.33696 7.49992 10C7.49992 10.663 7.76331 11.2989 8.23215 11.7678C8.70099 12.2366 9.33688 12.5 9.99992 12.5C10.663 12.5 11.2988 12.2366 11.7677 11.7678C12.2365 11.2989 12.4999 10.663 12.4999 10C12.4999 9.33696 12.2365 8.70107 11.7677 8.23223C11.2988 7.76339 10.663 7.5 9.99992 7.5ZM9.99992 14.1667C8.89485 14.1667 7.83504 13.7277 7.05364 12.9463C6.27224 12.1649 5.83325 11.1051 5.83325 10C5.83325 8.89493 6.27224 7.83512 7.05364 7.05372C7.83504 6.27232 8.89485 5.83333 9.99992 5.83333C11.105 5.83333 12.1648 6.27232 12.9462 7.05372C13.7276 7.83512 14.1666 8.89493 14.1666 10C14.1666 11.1051 13.7276 12.1649 12.9462 12.9463C12.1648 13.7277 11.105 14.1667 9.99992 14.1667ZM9.99992 3.75C5.83325 3.75 2.27492 6.34167 0.833252 10C2.27492 13.6583 5.83325 16.25 9.99992 16.25C14.1666 16.25 17.7249 13.6583 19.1666 10C17.7249 6.34167 14.1666 3.75 9.99992 3.75Z"
                                         fill="currentColor"
                                       />
-                                    </svg>
+                                    </svg>}
                                   </button>
                                 </div>
                               </div>
-
-                              {expired && g.status === "JOINED" ? (
-                                <span className="cfTiny" style={{ opacity: 0.75 }}>
-                                  expired
-                                </span>
-                              ) : null}
                             </div>
                           </div>
                         </div>
@@ -5561,35 +4785,35 @@ const renderAvatar = (
               </div>
             </div>
           </div>
-
-          {/* REPLAYS */}
-          <div className="cfCard">
+        </div>
+      </div>
+      {/* Recent results are temporary, not the permanent transaction history. */}
+      <dialog data-dripz-weather-region="panel" ref={recentDialogRef} className="cfRecentDialog" aria-label="Recent coinflip games" onClose={() => {if(!visibleGameRef.current)recentButtonRef.current?.focus();}} onClick={e => { if (e.target === e.currentTarget) { const r=e.currentTarget.getBoundingClientRect(); if(e.clientX<r.left || e.clientX>r.right || e.clientY<r.top || e.clientY>r.bottom) e.currentTarget.close(); } }}>
+          <SeasonalBackdrop mode="panel" />
+          <div data-dripz-weather-surface="recent-games" className="cfCard">
             <div className="cfCardInner">
-              <div className="cfCardTitle">Replays</div>
-              <div className="cfCardSub" />
-
-              <div style={{ marginTop: 10, display: "grid", gap: 10 }}>
+              <div className="cfArenaSectionHead"><div><div className="cfCardTitle">Recent games</div></div></div>
+              <div className="cfArenaRows">
                 {replayRows.length === 0 ? (
-                  <div className="cfTiny">No replays yet.</div>
+                  <div className="cfTiny">No recent games.</div>
                 ) : (
                   replayRows.map((r) => {
-                    const fetched = replayGames[r.id];
-                    const replayCreatorSide: Side =
-                      ((fetched?.creator_side as Side) || r.creatorSide || r.outcome || "Heads") as Side;
+                    const replayCreatorSide: Side = r.creatorSide || "Heads";
                     const replayJoinSide: Side = oppositeSide(replayCreatorSide);
 
-                    const creator = fetched?.creator || r.creator || r.winner;
-                    const joiner = fetched?.joiner || r.joiner || "";
+                    const creator = r.creator || r.winner;
+                    const joiner = r.joiner || "";
                     const creatorLost = !!creator && !!r.winner && creator !== r.winner;
                     const joinerLost = !!joiner && !!r.winner && joiner !== r.winner;
                     const creatorCoin = coinFor(replayCreatorSide);
                     const joinerCoin = coinFor(replayJoinSide);
-                    const wagerYocto = String(fetched?.wager || r.wagerYocto || r.payoutYocto || "0");
+                    const wagerLamports = String(r.wagerLamports || "0");
 
                     return (
                       <div className="cfGameRowWrap" key={`rep_${r.id}_${r.ts}`}>
                         <div className="cfGameItemOuter">
-                          <div className="cfGameItemInner">
+                          <div data-dripz-weather-surface="coinflip-match" className="cfGameItemInner">
+                            <div className="cfArenaRowMeta"><span className="cfArenaState">{"Settled · " + r.outcome}</span><span className="cfArenaId">{Math.max(0, Math.ceil((GAME_HIDE_MS - (Date.now() - r.ts)) / 1000))}s left</span></div>
                             <div className="cfGameMaskBorder" />
                             <div className="cfGameSoftGlow" />
 
@@ -5600,7 +4824,7 @@ const renderAvatar = (
                                 <div className="cfMidIconGlow" />
                                 <img
                                   className="cfMidIconImg"
-                                  src={DRIPZ_SRC}
+                                  src={battleFor(r.creatorSide)}
                                   alt="Dripz"
                                   draggable={false}
                                 />
@@ -5612,16 +4836,16 @@ const renderAvatar = (
                             </div>
 
                             <div className="cfGameRight">
-                              <div className="cfBetOuter" title={`Replay #${r.id}`}>
+                              <div className="cfBetOuter">
                                 <div className="cfBetInner">
                                   <img
-                                    src={NearLogo}
-                                    className="cfNearSvg"
-                                    alt="NEAR"
+                                    src={SolanaLogo}
+                                    className="cfSolSvg"
+                                    alt="SOL"
                                     draggable={false}
                                   />
                                   <div className="cfBetAmt">
-                                    {yoctoToNear(wagerYocto)}
+                                    {lamportsToSol(wagerLamports)}
                                   </div>
                                 </div>
                               </div>
@@ -5630,9 +4854,8 @@ const renderAvatar = (
                                 <div className="cfBtnFrame cfWatchFrame">
                                   <button
                                     className="cfBtnFace cfWatchFace"
-                                    disabled={busy}
-                                    onClick={() => openGameModal("replay", r.id)}
-                                    title="Replay"
+                                    disabled={busy || modalWorking}
+                                    onClick={() => { recentDialogRef.current?.close(); openGameModal("replay", r.id); }}
                                     style={{
                                       width: "auto",
                                       border: 0,
@@ -5653,207 +4876,41 @@ const renderAvatar = (
               </div>
             </div>
           </div>
-          {/* LOBBY */}
-          <div className="cfCard">
-            <div className="cfCardInner">
-              <div className="cfCardTitle">Lobby</div>
-              <div className="cfCardSub" />
 
-              <div style={{ marginTop: 10, display: "grid", gap: 10 }}>
-                {lobbyRows.length === 0 ? (
-                  <div className="cfTiny" style={{ opacity: 0.75 }}>
-                    No pending games.
-                  </div>
-                ) : (
-                  lobbyRows.map((g) => {
-                    const creatorSide: Side = (g.creator_side as Side) || "Heads";
-                    const joinSide: Side = oppositeSide(creatorSide);
-                    const isMine =
-                      Boolean(activeAccountId) && g.creator === activeAccountId;
-
-                    const creatorCoin = coinFor(creatorSide);
-                    const joinerCoin = coinFor(joinSide);
-
-                    const creator = g.creator;
-                    const joiner = g.joiner;
-
-                    const joinDisabled = !canPlayRow || busy || isMine;
-
-                    return (
-                      <div className="cfGameRowWrap" key={`lobby_${g.id}`}>
-                        <div className="cfGameItemOuter">
-                          <div className="cfGameItemInner">
-                            <div className="cfGameMaskBorder" />
-                            <div className="cfGameSoftGlow" />
-
-                            <div className="cfGameLeft">
-                              {creator ? renderAvatar(creator, creatorCoin, false) : null}
-
-                              <div className="cfMidIconWrap" aria-hidden="true">
-                                <div className="cfMidIconGlow" />
-                                <img
-                                  className="cfMidIconImg"
-                                  src={DRIPZ_SRC}
-                                  alt="Dripz"
-                                  draggable={false}
-                                />
-                              </div>
-
-                              {joiner
-                                ? renderAvatar(joiner, joinerCoin, true)
-                                : renderWaiting(joinerCoin)}
-                            </div>
-
-                            <div className="cfGameRight">
-                              <div className="cfBetOuter" title={`Game #${g.id}`}>
-                                <div className="cfBetInner">
-                                  <img
-                                    src={NearLogo}
-                                    className="cfNearSvg"
-                                    alt="NEAR"
-                                    draggable={false}
-                                  />
-                                  <div className="cfBetAmt">
-                                    {yoctoToNear(String(g.wager || "0"))}
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div
-                                className="cfBtnOuter"
-                                style={{ opacity: joinDisabled ? 0.5 : 1 }}
-                              >
-                                <div className="cfBtnFrame cfJoinFrame">
-                                  <button
-                                    className="cfBtnFace cfJoinFace"
-                                    disabled={joinDisabled}
-                                    onClick={() => openGameModal("join", g.id)}
-                                    title={
-                                      isMine
-                                        ? "You can't join your own game"
-                                        : `Join as ${joinSide}`
-                                    }
-                                    style={{
-                                      width: "auto",
-                                      border: 0,
-                                      cursor: joinDisabled
-                                        ? "not-allowed"
-                                        : "pointer",
-                                    }}
-                                  >
-                                    Join
-                                  </button>
-                                </div>
-                              </div>
-
-                              <div
-                                className="cfBtnOuter"
-                                style={{ opacity: busy ? 0.5 : 1 }}
-                              >
-                                <div className="cfBtnFrame cfWatchFrame">
-                                  <button
-                                    className="cfBtnFace cfWatchFace"
-                                    disabled={busy}
-                                    onClick={() => openGameModal("watch", g.id)}
-                                    title="Watch"
-                                    style={{
-                                      width: "auto",
-                                      border: 0,
-                                      cursor: busy ? "not-allowed" : "pointer",
-                                    }}
-                                  >
-                                    <svg
-                                      className="cfEyeIcon"
-                                      viewBox="0 0 20 20"
-                                      fill="none"
-                                      xmlns="http://www.w3.org/2000/svg"
-                                    >
-                                      <path
-                                        d="M9.99992 7.5C9.33688 7.5 8.70099 7.76339 8.23215 8.23223C7.76331 8.70107 7.49992 9.33696 7.49992 10C7.49992 10.663 7.76331 11.2989 8.23215 11.7678C8.70099 12.2366 9.33688 12.5 9.99992 12.5C10.663 12.5 11.2988 12.2366 11.7677 11.7678C12.2365 11.2989 12.4999 10.663 12.4999 10C12.4999 9.33696 12.2365 8.70107 11.7677 8.23223C11.2988 7.76339 10.663 7.5 9.99992 7.5ZM9.99992 14.1667C8.89485 14.1667 7.83504 13.7277 7.05364 12.9463C6.27224 12.1649 5.83325 11.1051 5.83325 10C5.83325 8.89493 6.27224 7.83512 7.05364 7.05372C7.83504 6.27232 8.89485 5.83333 9.99992 5.83333C11.105 5.83333 12.1648 6.27232 12.9462 7.05372C13.7276 7.83512 14.1666 8.89493 14.1666 10C14.1666 11.1051 13.7276 12.1649 12.9462 12.9463C12.1648 13.7277 11.105 14.1667 9.99992 14.1667ZM9.99992 3.75C5.83325 3.75 2.27492 6.34167 0.833252 10C2.27492 13.6583 5.83325 16.25 9.99992 16.25C14.1666 16.25 17.7249 13.6583 19.1666 10C17.7249 6.34167 14.1666 3.75 9.99992 3.75Z"
-                                        fill="currentColor"
-                                      />
-                                    </svg>
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+      </dialog>
 
       {/* POPUP */}
       {modalMode ? (
         <div
           className="cfModalBackdrop"
-          onClick={() => {
-            if (modalWorking) return;
-            setModalMode(null);
-            setModalGameId(null);
-            setModalGame(null);
-            setModalReplay(null);
-            setResult("");
-            clearOutcomeForNonReplayActions();
-          }}
+          onClick={() => {if(!actionLock.current){clickSound();closeGameModal();}}}
         >
-          <div className="cfPopupOuter" onClick={(e) => e.stopPropagation()}>
-            <div className="cfPopupInner">
-              <div className="cfPopupHeader">
-                <div className="cfPopupHeadLeft">
-                  <img
-                    className="cfPopupIconImg"
-                    src={DRIPZ_SRC}
-                    alt="Dripz"
-                    draggable={false}
-                  />
-                  <h1 className="cfPopupHeadTitle">Coinflip</h1>
-                  <div className="cfPopupHeadId">
-                    {modalMode === "create" ? "" : `#${modalGameId ?? ""}`}
-                  </div>
-                </div>
-
-                <button
-                  className="cfPopupClose"
-                  disabled={modalWorking}
-                  onClick={() => {
-                    setModalMode(null);
-                    setModalGameId(null);
-                    setModalGame(null);
-                    setModalReplay(null);
-                    setResult("");
-                    clearOutcomeForNonReplayActions();
-                  }}
-                  aria-label="Close"
-                >
-                  <svg
-                    width="24"
-                    height="24"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    xmlns="http://www.w3.org/2000/svg"
-                  >
-                    <g opacity="0.9">
-                      <path
-                        d="M5.67871 5.67871L18.3213 18.3213M5.67871 18.3213L18.3213 5.67871"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </g>
-                  </svg>
-                </button>
-              </div>
-
+          <div
+            className="cfPopupOuter" data-dripz-weather-region="panel" data-dripz-weather-position="relative"
+            role="dialog"
+            aria-modal="true"
+            aria-label={modalMode === "create" ? "Create coinflip" : modalAction === "replay" ? "Coinflip replay" : "Coinflip game"}
+            tabIndex={-1}
+            ref={modalElementRef}
+            onKeyDown={e => {
+              if(e.key==="Tab"&&!profileModalAccountId){
+                const root=modalElementRef.current;
+                const controls=Array.from(root?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), [tabindex="0"]')??[]).filter(el=>el.offsetParent!==null);
+                const first=controls[0],last=controls[controls.length-1];
+                if(!first){e.preventDefault();root?.focus();}
+                else if(e.shiftKey&&(document.activeElement===first||document.activeElement===root)){e.preventDefault();last.focus();}
+                else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+              }
+              if(e.key!=="Escape"||actionLock.current||profileModalAccountId)return;
+              e.preventDefault();e.stopPropagation();if(!e.repeat)clickSound();closeGameModal();
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <SeasonalBackdrop mode="panel" />
+            <div className="cfPopupInner" data-dripz-weather-content>
+              {pendingReview}
               <div
-                className={`cfPopupMain ${
+                data-dripz-weather-surface="coinflip-modal-frame" className={`cfPopupMain ${
                   modalMode === "create" ? "cfPopupMainCreate" : "cfPopupMainGame"
                 }`}
               >
@@ -5862,18 +4919,18 @@ const renderAvatar = (
                     <div className="cfCreateMetaRow">
                       <div className="cfTiny">
                         {" "}
-                        <span className="cfNearInline">
-  <img src={NearLogo} className="cfNearInlineIcon" alt="NEAR" draggable={false} />
-  <b style={{ color: "#fff" }}>{formatUsableNearBalance(balance)}</b>
+                        <span className="cfSolInline">
+  <img src={SolanaLogo} className="cfSolInlineIcon" alt="SOL" draggable={false} />
+  <b style={{ color: "#fff" }}>{formatUsableSolBalance(balance)}</b>
 </span>
 
                       </div>
                       <div className="cfTiny">
                         Limits:{" "}
-                        <span className="cfNearInline">
-  <img src={NearLogo} className="cfNearInlineIcon" alt="NEAR" draggable={false} />
-    <b style={{ color: "#fff" }}>{yoctoToNear(minBet)}</b>–
-  <b style={{ color: "#fff" }}>{yoctoToNear(maxBet)}</b>
+                        <span className="cfSolInline">
+  <img src={SolanaLogo} className="cfSolInlineIcon" alt="SOL" draggable={false} />
+    <b style={{ color: "#fff" }}>{formatWager(minBet)}</b>–
+  <b style={{ color: "#fff" }}>{formatWager(maxBet)}</b>
 </span>
 
                       </div>
@@ -5949,8 +5006,7 @@ const renderAvatar = (
                           type="button"
                           className="cfBtn"
                           disabled={!canPlayRow || busy || modalWorking}
-                          onClick={() => setBetInput((v) => addToBet(v, 0.1))}
-                          title="Add 0.10"
+                          onClick={() => quickWager(0.1)}
                         >
                           +0.1
                         </button>
@@ -5959,8 +5015,7 @@ const renderAvatar = (
                           type="button"
                           className="cfBtn"
                           disabled={!canPlayRow || busy || modalWorking}
-                          onClick={() => setBetInput((v) => addToBet(v, 1))}
-                          title="Add 1.00"
+                          onClick={() => quickWager(1)}
                         >
                           +1
                         </button>
@@ -5969,11 +5024,11 @@ const renderAvatar = (
 
                     <div className="cfCreateBetRow">
                       <div className="cfInputWrap" aria-label="Bet amount">
-                        <div className="cfNearPill" title="NEAR">
+                        <div className="cfSolPill">
                           <img
-                            src={NEAR_ICON_SRC}
-                            className="cfNearIcon"
-                            alt="NEAR"
+                            src={SOLANA_ICON_SRC}
+                            className="cfSolIcon"
+                            alt="SOL"
                             draggable={false}
                           />
                         </div>
@@ -5982,28 +5037,25 @@ const renderAvatar = (
                           className="cfInput"
                           inputMode="decimal"
                           value={betInput}
-                          placeholder="1"
+                          placeholder={wagerMin > 0n ? formatWager(minBet) : "Loading limits…"}
                           disabled={!canPlayRow || busy || modalWorking}
                           onChange={(e) =>
-                            setBetInput(clampBetInput(e.target.value))
+                            editWager(e.target.value)
                           }
                         />
                       </div>
 
                       <button
                         className="cfCreateBtnPrimary"
+                        aria-busy={modalWorking}
                         disabled={!canPlayRow || busy || modalWorking}
-                        onClick={createGame}
+                        onClick={() => void createGame()}
                       >
                         {modalWorking ? "Creating…" : "Create"}
                       </button>
                     </div>
 
-                    {result ? (
-                      <div className="cfTiny" style={{ marginTop: 2 }}>
-                        {result}
-                      </div>
-                    ) : null}
+                    
                   </div>
                 ) : (
                   <>
@@ -6018,13 +5070,18 @@ const renderAvatar = (
                     </div>
 
                     <div className="cfPopupCenter">
+                      <div className="cfArenaModalStatus" role="status">{animating ? "Revealing result" : delayActive ? "Result received" : coinSettlingActive ? "Awaiting settlement" : modalAction === "replay" || modalGame?.status === "FINALIZED" ? "Settled match" : modalGame?.status === "CANCELLED" ? "Cancelled" : modalExpired ? "Awaiting cancellation" : modalGame?.status === "PENDING" ? "Awaiting opponent" : !modalGame ? "Refreshing game…" : "Match in progress"}</div>
                       <div className="cfPopupCoinShell">
-                        {coinSettlingActive ? (
+                        {delayActive ? (
+                          <div className="cfCoinSettleFx cfCountdownOverlay" role="status" aria-label={`Flip starts in ${Math.ceil(delayMsLeft / 1000)} seconds`}>
+                            <span key={Math.ceil(delayMsLeft / 1000)} className="cfCountdownNumber">{Math.ceil(delayMsLeft / 1000)}</span>
+                          </div>
+                        ) : coinSettlingActive ? (
                           <div className="cfCoinSettleFx" aria-label="Coinflip loading">
                             <div className="cfCoinLoadingMark" />
                           </div>
                         ) : null}
-                        <div className="cfCoinStage">
+                        <div className={`cfCoinStage ${delayActive || coinSettlingActive ? "cfCoinBehindCountdown" : coinRevealing ? "cfCoinRevealing" : ""}`} aria-hidden={delayActive || coinSettlingActive}>
                           <div
                             key={spinKey}
                             className={`cfCoin3D ${animating ? "cfCoinSpin" : ""}`}
@@ -6033,7 +5090,7 @@ const renderAvatar = (
                                 ["--from-rot" as any]: `${spinFrom}deg`,
                                 ["--to-rot" as any]: `${spinTo}deg`,
                                 transform: !animating
-                                  ? `rotateY(${coinRot}deg)`
+                                  ? `rotateY(${delayActive || coinSettlingActive || coinRevealing ? rotationForSide(modalGame?.creator_side || modalReplay?.creatorSide || (coinRot === 180 ? "Tails" : "Heads")) : coinRot}deg)`
                                   : undefined,
                               } as any
                             }
@@ -6047,31 +5104,49 @@ const renderAvatar = (
                           </div>
                         </div>
 
-                        {outcomePop && !animating && !coinSettlingActive ? (
+                        {outcomePop && !animating && !delayActive && !coinRevealing && !coinSettlingActive ? (
                           <div
                             className={`cfOutcomeCoinPill ${
-                              outcomePop.kind === "win"
-                                ? "cfOutcomeCoinPillWin"
-                                : "cfOutcomeCoinPillLose"
+                              outcomePop.kind === "win" ? "cfOutcomeCoinPillWin" : "cfOutcomeCoinPillLose"
                             }`}
+                            role="status"
                           >
+                            <span className="cfOutcomeLabel">{outcomePop.kind === "win" ? "WIN" : "LOSS"}</span>
                             {outcomePop.kind === "win" ? (
-                              <>
-                                <span>{outcomePop.text}</span>
-                                <img
-                                  src={NearLogo}
-                                  className="cfNearInlineIcon"
-                                  alt="NEAR"
-                                  draggable={false}
-                                />
-                              </>
-                            ) : (
-                              <span>Loss</span>
-                            )}
+                              <span className="cfOutcomeAmount">
+                                <img src={SolanaLogo} className="cfSolInlineIcon" alt="" draggable={false} />
+                                <span>{outcomePop.text.replace(/^\+/, "")} SOL</span>
+                              </span>
+                            ) : null}
+                            {outcomePop.kind === "win" && <span className="cfOutcomeCaption">Payout</span>}
                           </div>
                         ) : null}
                       </div>
 
+                      {ownFinishedWin && (
+                        <section className="cfNextMatchPanel" aria-label="New match">
+                          <div className="cfNextMatchSides" role="group" aria-label="Choose side for a new match">
+                            {(["Heads", "Tails"] as const).map(side => (
+                              <button key={side} type="button"
+                                className={`cfBtn cfNextMatchSide ${createSide === side ? "cfNextMatchSideActive" : ""}`}
+                                aria-pressed={createSide === side} disabled={paused || modalWorking}
+                                onClick={() => setCreateSide(side)}>
+                                <img src={coinFor(side)} alt="" draggable={false} />{side}
+                              </button>
+                            ))}
+                          </div>
+                          <button type="button" className="cfBtn cfNextMatchCreate" disabled={!nextReady}
+                            aria-busy={modalWorking} onClick={() => { if (nextReady) void createGame(formatWager(nextLamports.toString())); }}>
+                            {modalWorking ? "Creating…" : "Double Down"}
+                            {!modalWorking && <span className="cfNextMatchAmount"><img src={SolanaLogo} alt="" />{formatWager(nextLamports.toString())} SOL</span>}
+                          </button>
+                          <span className="cfNextMatchNote" role="status">{modalGame?.claimable ? "Waiting for payout · recovery available if needed" :
+                            paused ? "Wagering temporarily unavailable" :
+                            wagerMin <= 0n ? "Waiting for wager limits" :
+                            confirmedPayout <= 0n ? "Confirmed payout unavailable" :
+                            !freshness(balanceAt,Date.now(),35_000) ? "Refreshing balance…" : ""}</span>
+                        </section>
+                      )}
                       <div className="cfPopupJoinWrap">
                         {modalAction === "join" ? (
                           <div
@@ -6089,8 +5164,8 @@ const renderAvatar = (
                                   busy ||
                                   modalWorking ||
                                   !modalGameId ||
-                                  !modalGame ||
-                                  modalGame.status !== "PENDING"
+                                  !modalFresh ||
+                                  !canJoinCoinflip(modalGame,activeAccountId,tickNow)
                                 }
                                 onClick={() => {
                                   if (!modalGameId || !modalGame) return;
@@ -6099,9 +5174,6 @@ const renderAvatar = (
                                     String(modalGame.wager || "0")
                                   );
                                 }}
-                                title={
-                                  modalJoinerSide ? `Join as ${modalJoinerSide}` : "Join"
-                                }
                               >
                                 {modalWorking ? "Joining…" : "Join"}
                                 <span className="cfBtnRadial" />
@@ -6110,30 +5182,25 @@ const renderAvatar = (
                           </div>
                         ) : null}
 
-                        {modalGameId && modalExpired ? (
+                        {modalGameId &&
+                        modalGame &&
+                        modalAction!=="replay" && modalGame.claimable && !busy && !coinSettlingActive &&
+                        modalGame.status === "FINALIZED" && modalGame.winner === activeAccountId && (outcomePop?.kind === "win" || modalAction === "watch") ? (
                           <button
                             className="cfBtn"
-                            disabled={!canPlayRow || busy || modalWorking}
-                            onClick={() => refundStale(modalGameId)}
-                            title="Calls refund_stale(game_id)"
+                            disabled={!loggedIn || busy || modalWorking || submissionBlocked}
+                            onClick={() => claimGame(modalGameId)}
                           >
-                            {modalWorking ? "Refunding…" : "Refund"}
+                            {modalWorking ? "Claiming…" : "Recover unclaimed payout"}
                           </button>
                         ) : null}
+
+                        
+
+
                       </div>
 
-                      {result ? (
-                        <div
-                          className="cfTiny"
-                          style={{
-                            marginTop: 2,
-                            textAlign: "center",
-                            opacity: 0.9,
-                          }}
-                        >
-                          {result}
-                        </div>
-                      ) : null}
+                      
                     </div>
 
                     <div
@@ -6158,141 +5225,19 @@ const renderAvatar = (
                   </>
                 )}
               </div>
+
             </div>
           </div>
         </div>
       ) : null}
 
-      {profileModalOpen ? (
-  <div className="cfProfileOverlay" onMouseDown={closeProfileModal}>
-    <div
-  className="cfProfileCard"
-  onMouseDown={(e) => e.stopPropagation()}
-  style={
-    {
-      ["--lvlBorder" as any]: levelTheme(profileModalLevel).border,
-      ["--lvlGlow" as any]: levelTheme(profileModalLevel).glow,
-      ["--lvlBg" as any]: levelTheme(profileModalLevel).bg,
-      ["--lvlText" as any]: levelTheme(profileModalLevel).text,
-    } as any
-  }
->
-
-      <div className="cfProfileHeader">
-        <div className="cfProfileTitle">Profile</div>
-        <button type="button" className="cfProfileClose" onClick={closeProfileModal}>
-          ✕
-        </button>
-      </div>
-
-      <div className="cfProfileBody">
-        {profileModalLoading ? (
-          <div className="cfProfileMuted">Loading…</div>
-        ) : (
-          <>
-            <div className="cfProfileTopRow">
-              {normalizeMediaUrl((profileModalProfile as any)?.pfp_url) ? (
-                <img
-                  className="cfProfileAvatar"
-                  alt="pfp"
-                  src={normalizeMediaUrl((profileModalProfile as any)?.pfp_url) as string}
-                  draggable={false}
-                  referrerPolicy="no-referrer"
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).style.display = "none";
-                  }}
-                />
-              ) : (
-                <div className="cfProfileAvatarFallback" />
-              )}
-
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="cfProfileName">
-                  {profileModalName || shortAcct(profileModalAccountId) || "User"}
-                </div>
-
-
-
-                <div className="cfProfilePills">
-                  <span
-                    className="cfProfilePill"
-                    style={levelTheme(profileModalLevel).bg ? undefined : undefined}
-                  >
-                    Lvl {profileModalLevel || 1}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="cfProfileStatsGrid">
-<div className="cfProfileStatBox">
-  <div className="cfProfileStatLabel">Wagered</div>
-  <div className="cfProfileStatValue">
-    {profileModalStats ? (
-      <span className="cfNearInline">
-        
-        <img
-          src={NearLogo}
-          className="cfNearInlineIcon"
-          alt="NEAR"
-          draggable={false}
-        />
-        <span>{profileModalStats.totalWager.toFixed(4)}</span>
-      </span>
-    ) : (
-      "—"
-    )}
-  </div>
-</div>
-
-<div className="cfProfileStatBox">
-  <div className="cfProfileStatLabel">Biggest Win</div>
-  <div className="cfProfileStatValue">
-    {profileModalStats ? (
-      <span className="cfNearInline">
-        
-        <img
-          src={NearLogo}
-          className="cfNearInlineIcon"
-          alt="NEAR"
-          draggable={false}
-        />
-        <span>{profileModalStats.highestWin.toFixed(4)}</span>
-      </span>
-    ) : (
-      "—"
-    )}
-  </div>
-</div>
-
-<div className="cfProfileStatBox">
-  <div className="cfProfileStatLabel">PnL</div>
-  <div className="cfProfileStatValue">
-    {profileModalStats ? (
-      <span className="cfNearInline">
-        
-        <img
-          src={NearLogo}
-          className="cfNearInlineIcon"
-          alt="NEAR"
-          draggable={false}
-        />
-        <span>{profileModalStats.pnl.toFixed(4)}</span>
-      </span>
-    ) : (
-      "—"
-    )}
-  </div>
-
-
-              </div>
-            </div>
-          </>
-        )}
-      </div>
-    </div>
-  </div>
-) : null}
+      {profileModalAccountId && <PlayerProfilePopup
+        accountId={profileModalAccountId}
+        fallbackName={profileCache.current.get(profileModalAccountId)?.name}
+        fallbackAvatar={pfpUrl(profileModalAccountId)??undefined}
+        fallbackLevel={levelOf(profileModalAccountId)??undefined}
+        onClose={()=>{clickSound();setProfileModalAccountId(null);}}
+      />}
 
         </div>
     </div>

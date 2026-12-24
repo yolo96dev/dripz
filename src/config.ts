@@ -1,18 +1,8 @@
-const contractPerNetwork = {
-  mainnet: {
-    coinflip: "dripz_cf.near",
-    jackpot: "dripzjp.near",
-  },
-  testnet: {
-    coinflip: "dripzcf.testnet",
-    jackpot: "dripzjp.testnet",
-  },
-} as const;
-
-export const NetworkId = "mainnet" as const;
-
-// Export both
-export const Contracts = contractPerNetwork[NetworkId];
-
-// Export ONE “primary” contract for modules that require a single contractId
-export const HelloNearContract = Contracts.coinflip;
+import { PublicKey } from "@solana/web3.js";
+import { CORE, GAMES, RPC } from "@/solana/client";
+export type DripzNetwork = "mainnet-beta";
+export const NetworkId: DripzNetwork = "mainnet-beta";
+export const RpcEndpoint = RPC;
+export const ProgramIds = {coinflip:GAMES.toBase58(),jackpot:GAMES.toBase58(),core:CORE.toBase58()};
+export const PrimaryProgramId = ProgramIds.coinflip;
+export function getProgramPublicKey(id:string|null){return id?new PublicKey(id):null;}

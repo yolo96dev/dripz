@@ -1,0 +1,30 @@
+// The archive server is untrusted for integrity. A finalized/confirmed program-owned
+// Merkle page authenticates every retained round; missing entries fail closed.
+import { Buffer } from 'buffer';
+import { Connection,PublicKey } from '@solana/web3.js';
+import { GAMES,pda,le64,asBig,decode,getPrograms } from './client';
+import { b64,digest,stateDigest,recordDigest,tree,zero,validHex,summary } from './archive-format.mjs';
+type Summary={version:number;key:string;nonce:string;stateB64:string;supplementHash:string};
+type ArchivedRow={publicKey:PublicKey;account:any;summary:Summary};
+const urls=String(import.meta.env.VITE_DRIPZ_ARCHIVE_URLS||'').split(',').map(x=>x.trim()).filter(Boolean);
+const pageKey=(index:bigint)=>pda(GAMES,'jackpot-archive-page',le64(index));
+const archiveConfig=pda(GAMES,'jackpot-archive-config');
+const maxPage=600000;
+const fullPages=new WeakMap<Connection,Map<string,ArchivedRow[]>>();
+async function request(url:string,path:string,max:number){const base=new URL(url);if(base.username||base.password||base.search||base.hash||base.protocol!=='https:')throw Error('Invalid archive origin');const response=await fetch(new URL(path,base.href.endsWith('/')?base.href:base.href+'/'),{signal:AbortSignal.timeout(10000),redirect:'error',cache:'no-store'});if(response.status===404)return null;if(!response.ok)throw Error(`Archive HTTP ${response.status}`);const text=await response.text();if(text.length>max)throw Error('Archive response too large');return JSON.parse(text);}
+function fail():never{throw Error('Authenticated jackpot history unavailable. Do not treat missing history as zero.');}
+function readSummary(s:any,index:bigint,slot:number,games:any):ArchivedRow{
+ if(!s||s.version!==2||!validHex(s.supplementHash,32)||String(s.nonce)!==String(index*64n+BigInt(slot)))throw Error('Missing or malformed archive record');
+ const key=new PublicKey(s.key),data=b64(s.stateB64,5612),r=games.coder.accounts.decode('round',data);
+ if(r.kind!==1||![5,6,7,8].includes(r.version)||![2,3].includes(r.state)||asBig(r.nonce)!==index*64n+BigInt(slot)||data.length!==612+50*r.entries.length||!pda(GAMES,'round',Buffer.from([1]),r.creator.toBuffer(),le64(r.nonce)).equals(key))throw Error('Invalid archived jackpot account');
+ if(asBig(r.devPending)!==0n||!r.entries.every((e:any)=>r.state===3?e.claimed:e.xpCredited&&(!e.wallet.equals(r.winner)||e.claimed)))throw Error('Incomplete archived obligations');
+ Object.defineProperty(r,'__archived',{value:true,enumerable:false});return {publicKey:key,account:r,summary:s};
+}
+async function verifiedPage(c:Connection,index:bigint,p:any):Promise<ArchivedRow[]>{const {games}=getPrograms(c);if(p.version!==1||asBig(p.pageIndex)!==index)throw Error('Archive page identity mismatch');const bitmap=asBig(p.bitmap);if(bitmap===0n)return [];const cacheKey=`${index}:${Buffer.from(p.root).toString("hex")}`;let cache=fullPages.get(c);if(!cache){cache=new Map();fullPages.set(c,cache);}if(bitmap===((1n<<64n)-1n)&&cache.has(cacheKey))return cache.get(cacheKey)!;for(const url of urls){try{const raw=await request(url,`page/${index}.json`,maxPage);if(!Array.isArray(raw)||raw.length!==64)throw Error('Incomplete archive page');const leaves=Array.from({length:64},zero),rows:ArchivedRow[]=[];for(let i=0;i<64;i++)if(bitmap&(1n<<BigInt(i))){const row=readSummary(raw[i],index,i,games);leaves[i]=await recordDigest(await stateDigest(GAMES.toBuffer(),row.publicKey.toBuffer(),b64(row.summary.stateB64,5612)),Buffer.from(row.summary.supplementHash,'hex'));rows.push(row);}if(!(await tree(leaves)).root.equals(Buffer.from(p.root)))throw Error('Archive Merkle root mismatch');if(bitmap===((1n<<64n)-1n))cache.set(cacheKey,rows);return rows;}catch(e){console.warn('Archive mirror rejected',e instanceof Error?e.message:String(e));}}return fail();}
+export async function listArchivedJackpots(c:Connection,nonce?:bigint,commitment:'confirmed'|'finalized'='finalized'):Promise<ArchivedRow[]>{const {games}=getPrograms(c);if(nonce!==undefined){if(nonce<0n)return [];const index=nonce/64n,p=decode(games,'jackpotArchivePage',await c.getAccountInfo(pageKey(index),commitment),true);if(!p||!(asBig(p.bitmap)&(1n<<(nonce%64n))))return [];return (await verifiedPage(c,index,p)).filter(row=>asBig(row.account.nonce)===nonce);}
+ // Explicit discriminator and size, no dependency on provider default commitment.
+ const disc=(await digest('account:JackpotArchivePage')).subarray(0,8);
+ const {utils}=await import('@coral-xyz/anchor');const pages=await c.getProgramAccounts(GAMES,{commitment,filters:[{dataSize:57},{memcmp:{offset:0,bytes:utils.bytes.bs58.encode(disc)}}]});const result:ArchivedRow[]=[];for(const {pubkey,account} of pages){const p=decode(games,'jackpotArchivePage',account),index=asBig(p.pageIndex);if(!pageKey(index).equals(pubkey))throw Error('Invalid archive page PDA');result.push(...await verifiedPage(c,index,p));}return result;}
+export async function readArchivedJackpot(c:Connection,key:PublicKey,commitment:'confirmed'|'finalized'='finalized'):Promise<{account:any;supplement:any}|null>{const {games}=getPrograms(c);if(!urls.length){const config=decode(games,'jackpotArchiveConfig',await c.getAccountInfo(archiveConfig,commitment),true);if(config)throw Error('Archive mirror URLs must be configured to read closed jackpots');return null;}
+ let missing=0;for(const url of urls){try{const record=await request(url,`round/${key.toBase58()}.json`,600000);if(!record){missing++;continue;}const s=await summary(record);if(s.key!==key.toBase58())throw Error('Archive round key mismatch');const nonce=BigInt(s.nonce);const rows=await listArchivedJackpots(c,nonce,commitment);const row=rows.find(x=>x.publicKey.equals(key));if(!row||row.summary.stateB64!==s.stateB64||row.summary.supplementHash!==s.supplementHash)throw Error('Archive record not committed or differs from Merkle leaf');const supplement=JSON.parse(b64(record.supplementB64,400000).toString('utf8'));return {account:row.account,supplement};}catch(e){console.warn('Archive record rejected',e instanceof Error?e.message:String(e));}}
+ if(missing===urls.length)return null;return fail();}

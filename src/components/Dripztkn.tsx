@@ -1,1390 +1,326 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
+
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
-import Near2Img from "@/assets/near2.png";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { PublicKey, SystemProgram, Transaction, TransactionInstruction, SYSVAR_CLOCK_PUBKEY, type Connection } from "@solana/web3.js";
+import { Buffer } from "buffer";
+import { playSound, unlockAudio } from "@/audio";
+import { notify } from "../notifications/index";
+import { CORE, MINT, TOKEN, ATA, pda, decode } from "@/solana/client";
+import { playerKey, buildReward, sendChecked, checked } from "@/solana/actions";
 import DripzImg from "@/assets/dripz.png";
 import BgImg from "@/assets/bg.png";
 
-interface WalletSelectorHook {
-  signedAccountId: string | null;
-
-  viewFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-  }) => Promise<any>;
-
-  callFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-    deposit?: string;
-    gas?: string;
-  }) => Promise<any>;
-}
-
-// ✅ images (Vite/Next-safe)
-const NEAR2_SRC = (Near2Img as any)?.src ?? (Near2Img as any);
-const DRIPZ_SRC = (DripzImg as any)?.src ?? (DripzImg as any);
-const BG_SRC = (BgImg as any)?.src ?? (BgImg as any);
-
-// ============================================================
-// ✅ NEW ARCHITECTURE:
-//   - Token contract (NEP-141): DRIPZ_TOKEN_CONTRACT
-//   - XP + Rewards + Staking contract: XP_CONTRACT
-// ============================================================
-
-const XP_CONTRACT =
-  (typeof process !== "undefined" &&
-    (process as any)?.env?.NEXT_PUBLIC_XP_CONTRACT) ||
-  (typeof (globalThis as any)?.importMeta !== "undefined" &&
-    (globalThis as any).importMeta?.env?.VITE_XP_CONTRACT) ||
-  (typeof (import.meta as any) !== "undefined" &&
-    (import.meta as any)?.env?.VITE_XP_CONTRACT) ||
-  "dripzxp.near";
-
-const DRIPZ_TOKEN_CONTRACT =
-  (typeof process !== "undefined" &&
-    (process as any)?.env?.NEXT_PUBLIC_DRIPZ_TOKEN_CONTRACT) ||
-  (typeof (globalThis as any)?.importMeta !== "undefined" &&
-    (globalThis as any).importMeta?.env?.VITE_DRIPZ_TOKEN_CONTRACT) ||
-  (typeof (import.meta as any) !== "undefined" &&
-    (import.meta as any)?.env?.VITE_DRIPZ_TOKEN_CONTRACT) ||
-  "dripztoken.near";
-
-// ✅ force reads through your FastNEAR keyed RPC instead of wallet-selector viewFunction
-const READ_RPC =
-  import.meta.env.VITE_NEAR_RPC ||
-  "https://rpc.mainnet.near.org";
-// gas defaults
-const GAS_100_TGAS = "100000000000000";
-const GAS_150_TGAS = "150000000000000";
-const GAS_200_TGAS = "200000000000000";
-const GAS_300_TGAS = "300000000000000";
-
-// yocto helpers
-const YOCTO = 10n ** 24n;
-
-function bi(s: any): bigint {
-  try {
-    if (typeof s === "bigint") return s;
-    if (typeof s === "number" && Number.isFinite(s)) return BigInt(Math.trunc(s));
-    return BigInt(String(s ?? "0"));
-  } catch {
-    return 0n;
-  }
-}
-
-function yoctoToNear4(yoctoStr: string): string {
-  const y = bi(yoctoStr);
-  const sign = y < 0n ? "-" : "";
-  const abs = y < 0n ? -y : y;
-  const whole = abs / YOCTO;
-  const frac = abs % YOCTO;
-  const near4 = (whole * 10_000n + frac / 10n ** 20n).toString();
-  const w = near4.length > 4 ? near4.slice(0, -4) : "0";
-  const f = near4.length > 4 ? near4.slice(-4) : near4.padStart(4, "0");
-  return `${sign}${w}.${f}`;
-}
-
-function nearToYocto(near: string): string {
-  const s = String(near ?? "0").trim();
-  const [whole, frac = ""] = s.split(".");
-  const fracPadded = (frac + "0".repeat(24)).slice(0, 24);
-  return (BigInt(whole || "0") * YOCTO + BigInt(fracPadded || "0")).toString();
-}
-
-function fmtTokenAmount(raw: string, decimals: number): string {
-  const n = bi(raw);
-  const sign = n < 0n ? "-" : "";
-  const abs = n < 0n ? -n : n;
-
+import { UNIT, SCALE, min, parseAmount, normalizeDripzAmount, estimatedBurned, projectDripzRewards, quoteDripzConversion, conversionTerms, createTokenReadCache, readWithDeadline, freshSnapshot, TOKEN_POLL_MS, TOKEN_CACHE_MS, type RewardMath, type PlayerMath } from "@/lib/dripzTokenSafety";
+import { pendingSubmission, submissionInFlight, checkPendingSubmission, SUBMISSION_EVENT, SubmissionUncertainError, WalletContextChangedError } from "@/solana/submissionRecovery";
+export { normalizeDripzAmount, estimatedBurned, projectDripzRewards, quoteDripzConversion } from "@/lib/dripzTokenSafety";
+const LOGO = DripzImg as string;
+const BG = BgImg as string;
+const uint = (v: unknown): bigint => { const s = String(v); if (!/^\d{1,39}$/.test(s)) throw Error("Invalid reward account amount"); return BigInt(s); };
+const ataFor = (wallet: PublicKey) => pda(ATA,wallet.toBuffer(),TOKEN.toBuffer(),MINT.toBuffer());
+function format(n: bigint, decimals = 6, places = 4) {
   const base = 10n ** BigInt(decimals);
-  const whole = abs / base;
-  const frac = abs % base;
-
-  const show = Math.min(4, decimals);
-  if (show === 0) return `${sign}${whole.toString()}`;
-
-  const fracScaled = frac / (10n ** BigInt(decimals - show));
-  return `${sign}${whole.toString()}.${fracScaled.toString().padStart(show, "0")}`;
+  const whole = (n / base).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const f = (n % base).toString().padStart(decimals,"0").slice(0,places).replace(/0+$/,"");
+  if (n > 0n && n < base / 10n ** BigInt(places)) return `<0.${"0".repeat(places-1)}1`;
+  return whole + (f ? `.${f}` : "");
 }
+function exact(n: bigint, decimals = 6) { const base=10n**BigInt(decimals); return `${n/base}.${(n%base).toString().padStart(decimals,"0")}`; }
+function percent(n: bigint,d: bigint) { return d>0n ? Number(min(n,d)*10000n/d)/100 : 0; }
 
-function toRawTokenAmount(amount: string, decimals: number): string {
-  const s = String(amount ?? "").trim();
-  if (!s) return "0";
-  const [w, f = ""] = s.split(".");
-  const frac = (f + "0".repeat(decimals)).slice(0, decimals);
-  const base = 10n ** BigInt(decimals);
-  return (BigInt(w || "0") * base + BigInt(frac || "0")).toString();
+type Snapshot = { mintingEnabled: boolean; reward: RewardMath; player: PlayerMath; balance: bigint; supply: bigint; ataExists: boolean; paused: number; now: bigint; at: number };
+const emptyPlayer = ():PlayerMath => ({totalXp:0n,spentXp:0n,staked:0n,stakeIndex:0n,stakeFraction:0n,stakePending:0n});
+async function readDashboard(c:Connection,wallet:PublicKey|null):Promise<Snapshot>{
+  const at=Date.now();
+  const {core}=await checked(c);
+  const keys=[pda(CORE,"config"),pda(CORE,"rewards"),MINT,SYSVAR_CLOCK_PUBKEY];
+  if(wallet)keys.push(playerKey(wallet),ataFor(wallet));
+  const a=await c.getMultipleAccountsInfo(keys,"confirmed");
+  const config=decode(core,"config",a[0]),r=decode(core,"rewards",a[1]);
+  const paused=Number(config.pausedMask);if(!Number.isSafeInteger(paused)||paused<0)throw Error("Invalid DRIPZ pause state.");
+  if(r.version!==2 || !r.mint.equals(MINT)||!r.tokenProgram.equals(TOKEN)||uint(r.unit)!==UNIT)throw Error("Unexpected DRIPZ reward configuration.");
+  const mint=a[2],clock=a[3];
+  if(!mint||!mint.owner.equals(TOKEN)||mint.data.length!==82||mint.data[44]!==6||mint.data[45]!==1||![0,1].includes(mint.data.readUInt32LE(0)))throw Error("Unexpected DRIPZ mint.");
+  if(!clock||clock.data.length!==40||clock.owner.toBase58()!=="Sysvar1111111111111111111111111111111111111"||clock.data.readBigInt64LE(32)<=0n)throw Error("Unable to read Solana clock.");
+  const reward:RewardMath={cap:uint(r.stageCap),funded:uint(r.funded),allocated:uint(r.allocated),totalStaked:uint(r.totalStaked),index:uint(r.index),lastCheckpoint:BigInt(String(r.lastCheckpoint)),reserveFraction:uint(r.reserveFraction),cost:r.cost.map(uint),rates:r.rates.map(uint)};
+  if(reward.cap===0n||reward.funded>reward.cap*5n||reward.allocated>reward.funded||reward.cost.length!==5||reward.cost.some(v=>v===0n)||reward.rates.length!==5||reward.reserveFraction>=SCALE)throw Error("Invalid DRIPZ distribution state.");
+  let player=emptyPlayer(),balance=0n,ataExists=false;
+  if(wallet){
+    const p=decode(core,"player",a[4],true);
+    if(p){if(!p.wallet.equals(wallet))throw Error("Player wallet mismatch.");player={totalXp:uint(p.lifetimeUsdMicros),spentXp:uint(p.spentXpMicros),staked:uint(p.staked),stakeIndex:uint(p.stakeIndex),stakeFraction:uint(p.stakeFraction),stakePending:uint(p.stakePending)};if(player.spentXp>player.totalXp||player.stakeIndex>reward.index||player.stakeFraction>=SCALE)throw Error("Invalid player reward state.");}
+    const t=a[5];if(t){if(!t.owner.equals(TOKEN)||t.data.length!==165||![1,2].includes(t.data[108])||!new PublicKey(t.data.subarray(0,32)).equals(MINT)||!new PublicKey(t.data.subarray(32,64)).equals(wallet))throw Error("Unexpected DRIPZ token account.");balance=t.data.readBigUInt64LE(64);ataExists=true;}
+  }
+  return {mintingEnabled: mint.data.readUInt32LE(0)!==0,reward,player,balance,supply:mint.data.readBigUInt64LE(36),ataExists,paused,now:clock.data.readBigInt64LE(32),at};
 }
-
-function rawAmountForInput(raw: string, decimals: number): string {
-  // Round DOWN to two decimal places, so MAX can never exceed the balance.
-  const amount = bi(raw);
-  if (amount <= 0n) return "0.00";
-  const places = Math.max(0, Math.min(30, Math.trunc(decimals)));
-  const base = 10n ** BigInt(places);
-  if (places < 2) {
-    const whole = amount / base;
-    const frac = places === 1 ? (amount % base).toString() + "0" : "00";
-    return `${whole.toString()}.${frac}`;
-  }
-  const hundredths = amount / (10n ** BigInt(places - 2));
-  return `${hundredths / 100n}.${(hundredths % 100n).toString().padStart(2, "0")}`;
+const cache=new WeakMap<Connection,ReturnType<typeof createTokenReadCache<Snapshot>>>();
+function loadSnapshot(c:Connection,w:PublicKey|null,force=false){
+  let map=cache.get(c);if(!map){map=createTokenReadCache<Snapshot>();cache.set(c,map);}
+  return map.read(w?.toBase58()||"public",()=>readWithDeadline(()=>readDashboard(c,w)),force);
 }
-
-function fmtMilliXp(milli: string): string {
-  const m = bi(milli);
-  const sign = m < 0n ? "-" : "";
-  const abs = m < 0n ? -m : m;
-  const whole = abs / 1000n;
-  const frac = abs % 1000n;
-  return `${sign}${whole.toString()}.${frac.toString().padStart(3, "0")}`;
+function invalidateSnapshot(c:Connection){cache.get(c)?.invalidate();}
+function Token({value,large=false}:{value:string;large?:boolean}){return <span className={`drxToken${large?" drxTokenLarge":""}`}><img src={LOGO} alt="$DRIPZ" draggable={false}/><span>{value}</span></span>;}
+function Icon({kind}:{kind:string}){const paths:Record<string,ReactNode>={convert:<><path d="M3 7h17l-4-4M21 17H4l4 4M20 7l-4 4M4 17l4-4"/></>,stake:<><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></>,burn:<path d="M12 22c-5 0-8-3-8-7 0-4 3-6 5-9 0 3 2 4 3 4 2-3 3-6 2-8 5 4 6 8 6 12 0 5-3 8-8 8Z"/>,distribution:<><path d="M4 20V11h3v9M10 20V7h3v13M16 20V3h3v17M3 20h18"/></>,wallet:<><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M21 10h-5a2 2 0 0 0 0 4h5"/></>,arrow:<path d="M4 12h16m-6-6 6 6-6 6"/>,check:<path d="m5 12 5 5L20 7"/>};return <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[kind]||paths.wallet}</svg>;}
+function Metric({label,children}:{label:string;children:ReactNode}){return <div data-dripz-weather-surface="token-stat" className="drxMetric"><span>{label}</span><strong>{children}</strong></div>;}
+function Progress({label,value,detail}:{label:string;value:number;detail:string}){return <div className="drxProgress"><div><span>{label}</span><b>{value.toFixed(2)}%</b></div><div className="drxTrack" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={value}><i style={{width:`${value}%`}}/></div><small>{detail}</small></div>;}
+type Modal = "convert"|"staking"|"distribution"|"stake"|"unstake"|"burn";
+type Action = "convert"|"stake"|"unstake"|"burn"|"claim"|"register";
+export default function DripzRewardsPanel(){
+  const {connection}=useConnection();const {publicKey,connected,sendTransaction}=useWallet();
+  const wallet=connected?publicKey:null;const address=wallet?.toBase58()||"public";
+  const current=useRef({address,connection,version:0});
+  if(current.current.address!==address||current.current.connection!==connection)current.current={address,connection,version:current.current.version+1};
+  const scope=current.current;
+  return <Dashboard key={scope.version} connection={connection} wallet={wallet} sendTransaction={sendTransaction} isCurrent={()=>current.current===scope}/>;
 }
-
-function clamp01(n: number) {
-  if (!Number.isFinite(n)) return 0;
-  if (n < 0) return 0;
-  if (n > 1) return 1;
-  return n;
-}
-
-function pctFromRatio(numer: bigint, denom: bigint): { text: string; ratio01: number } {
-  if (denom <= 0n) return { text: "0.00%", ratio01: 0 };
-  if (numer <= 0n) return { text: "0.00%", ratio01: 0 };
-
-  const bps = (numer * 10000n + denom / 2n) / denom;
-  const bpsClamped = bps < 0n ? 0n : bps > 10000n ? 10000n : bps;
-
-  const ratio01 = clamp01(Number(bpsClamped) / 10000);
-  const whole = bpsClamped / 100n;
-  const frac = bpsClamped % 100n;
-  const text = `${whole.toString()}.${frac.toString().padStart(2, "0")}%`;
-
-  return { text, ratio01 };
-}
-
-type PlayerXPViewNew = {
-  player: string;
-  xp_total_milli: string;
-  xp_claimed_milli: string;
-  xp_available_milli: string;
-  level?: number | string;
-};
-
-type XPConfigView = {
-  owner: string;
-  dripz_token: string;
-  dripz_decimals: number;
-  total_token_supply_whole: string;
-  pool_distribution_whole: string;
-  pool_received_units: string;
-  pool_distributed_units: string;
-  pool_remaining_units: string;
-  stage_index: number;
-  stage_distributed_units: string;
-  total_staked_units: string;
-};
-
-type StakeStateView = {
-  player: string;
-  staked_units: string;
-  pending_reward_units_estimated: string;
-  last_reward_ts_sec: string;
-};
-
-type FTMeta = {
-  spec: string;
-  name: string;
-  symbol: string;
-  icon?: string;
-  reference?: string;
-  reference_hash?: string;
-  decimals: number;
-};
-
-type StorageBounds = { min: string; max?: string };
-type StorageBal = { total: string; available: string } | null;
-
-type Banner = {
-  kind: "success" | "error" | "info";
-  title: string;
-  detail?: string;
-};
-
-type ModalKind = "none" | "stake" | "unstake" | "burn";
-
-type StorageDepositArgs = {
-  account_id?: string;
-  registration_only?: boolean;
-};
-
-const PULSE_CSS = `
-@keyframes dripzPulse {
-  0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(124, 58, 237, 0.45); opacity: 1; }
-  70% { transform: scale(1.08); box-shadow: 0 0 0 10px rgba(124, 58, 237, 0); opacity: 1; }
-  100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(124, 58, 237, 0); opacity: 1; }
-}
-.dripzPulseDot { animation: dripzPulse 1.4s ease-out infinite; }
-`;
-
-const DRIPZ_JP_THEME_CSS = `
-  .drOuter{
-    width:100%;
-    min-height:100vh;
-    display:flex;
-    justify-content:center;
-    padding:18px 12px 40px;
-    box-sizing:border-box;
-    overflow-x:hidden;
-    position:relative;
-    isolation:isolate;
-    background:#000;
-  }
-  .drOuter::before{
-    content:"";
-    position:fixed;
-    inset:0;
-    background-image: var(--dripz-bg);
-    background-size:cover;
-    background-position:center;
-    background-repeat:no-repeat;
-    transform:scale(1.03);
-    filter:brightness(0.45);
-    z-index:-2;
-    pointer-events:none;
-  }
-  .drOuter::after{
-    content:"";
-    position:fixed;
-    inset:0;
-    background:linear-gradient(180deg, rgba(4,14,30,0.42) 0%, rgba(3,8,20,0.72) 100%);
-    z-index:-1;
-    pointer-events:none;
-  }
-  .drInner{ width:100%; max-width:920px; display:flex; flex-direction:column; align-items:center; gap:12px; position:relative; z-index:1; }
-
-  .drTopBar{
-    width:100%; max-width:520px; border-radius:18px; border:1px solid #2d254b; background:rgba(12,12,12,0.86);
-    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-    padding:12px 14px; display:flex; justify-content:space-between; align-items:center; position:relative; overflow:hidden; box-sizing:border-box;
-  }
-  .drTopBar::after{
-    content:""; position:absolute; inset:0;
-    background:
-      radial-gradient(circle at 10% 30%, rgba(103,65,255,0.22), rgba(0,0,0,0) 55%),
-      radial-gradient(circle at 90% 80%, rgba(149,122,255,0.18), rgba(0,0,0,0) 60%);
-    pointer-events:none;
-  }
-  .drTopLeft{ display:flex; flex-direction:column; line-height:1.1; position:relative; z-index:1; min-width:0; }
-  .drTitle{ font-size:15px; font-weight:1000; letter-spacing:.4px; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:240px; }
-  .drSub{ font-size:12px; opacity:.88; color:#cfc8ff; margin-top:3px; font-weight:900; }
-  .drTopRight{ display:flex; align-items:center; gap:10px; position:relative; z-index:1; flex:0 0 auto; }
-
-  .drPill{
-    display:flex; align-items:center; gap:8px; font-size:12px; color:#cfc8ff; opacity:.96;
-    padding:7px 10px; border-radius:12px; border:1px solid rgba(149,122,255,0.30); background: rgba(103,65,255,0.06);
-    font-weight:950; user-select:none; white-space:nowrap;
-  }
-  .drPillDot{ width:9px; height:9px; border-radius:999px; background:linear-gradient(135deg,#7c3aed,#2563eb); box-shadow:0 0 0 3px rgba(124,58,237,0.18); }
-
-  .drBtnTiny{
-    height:34px; padding:0 12px; border-radius:12px;
-    border:1px solid rgba(149,122,255,0.28);
-    background: rgba(103,65,255,0.12);
-    color:#fff; font-weight:1000; cursor:pointer; white-space:nowrap;
-    display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box;
-    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-    box-shadow: 0 10px 18px rgba(0,0,0,0.18);
-  }
-  .drBtnTiny:hover{ filter: brightness(1.05); }
-  .drBtnTiny:active{ transform: translateY(1px); }
-  .drBtnTiny:disabled{ opacity:.6; cursor:not-allowed; }
-
-  .drBanner{ width:100%; max-width:520px; padding:12px; border-radius:14px; border:1px solid rgba(149,122,255,0.18); background: rgba(103,65,255,0.06); box-sizing:border-box; }
-  .drBannerTitle{ font-weight:1000; color:#fff; }
-  .drBannerDetail{ margin-top:6px; font-size:12px; color:#cfc8ff; opacity:.9; font-weight:850; line-height:1.35; }
-  .drBannerSuccess{ border-color: rgba(149,122,255,0.26); background: rgba(103,65,255,0.08); }
-  .drBannerError{ border-color: rgba(149,122,255,0.30); background: rgba(103,65,255,0.10); }
-  .drBannerInfo{ border-color: rgba(149,122,255,0.18); background: rgba(103,65,255,0.06); }
-
-  .drCard{
-    width:100%; max-width:520px; padding:12px 14px; border-radius:14px; background:rgba(13,13,13,0.88); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border:1px solid #2d254b;
-    position:relative; overflow:hidden; box-sizing:border-box;
-  }
-  .drCard::after{ content:""; position:absolute; inset:0; background:linear-gradient(90deg, rgba(103,65,255,0.14), rgba(103,65,255,0)); pointer-events:none; }
-  .drCardInner{ position:relative; z-index:1; }
-
-  .drRow{ display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; margin-bottom:10px; }
-  .drLabel{ font-size:12px; color:#a2a2a2; font-weight:900; min-width:110px; letter-spacing:.18px; }
-  .drMono{ font-size:12px; color:#fff; opacity:.95; font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; word-break:break-all; font-weight:900; }
-
-  .drGrid3{ display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; margin-top:10px; }
-  .drGrid2{ display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; margin-top:10px; }
-
-  .drStat{
-    border-radius:14px; border:1px solid rgba(149,122,255,0.18);
-    background: rgba(103,65,255,0.06);
-    padding:10px 10px; display:flex; flex-direction:column; gap:3px;
-  }
-  .drStatLbl{ font-size:11px; color:#cfc8ff; opacity:.85; font-weight:900; }
-  .drStatVal{ font-size:14px; color:#fff; font-weight:1100; }
-
-  .drActions{ display:flex; gap:10px; flex-wrap:wrap; margin-top:10px; }
-  .drBtn{
-    height:40px; padding:0 14px; border-radius:14px;
-    border:1px solid rgba(149,122,255,0.28);
-    background: rgba(103,65,255,0.12);
-    color:#fff; font-weight:1000; cursor:pointer;
-    display:inline-flex; align-items:center; justify-content:center;
-    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-    box-shadow: 0 12px 18px rgba(0,0,0,0.18);
-  }
-  .drBtn:hover{ filter: brightness(1.05); }
-  .drBtn:active{ transform: translateY(1px); }
-  .drBtn:disabled{ opacity:.6; cursor:not-allowed; }
-
-  .drSep{ height:1px; width:100%; background: rgba(149,122,255,0.10); margin:10px 0; }
-
-  .drMini{ font-size:12px; color:#cfc8ff; opacity:.88; font-weight:900; line-height:1.35; }
-
-  .drModalBack{
-    position:fixed; inset:0; background:rgba(0,0,0,0.55); display:flex; align-items:center; justify-content:center;
-    padding:18px; z-index:99999;
-  }
-  .drModal{
-    width:100%; max-width:520px; border-radius:18px; border:1px solid rgba(149,122,255,0.22);
-    background:rgba(11,11,11,0.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); position:relative; overflow:hidden;
-  }
-  .drModal::after{
-    content:""; position:absolute; inset:0;
-    background:
-      radial-gradient(circle at 15% 20%, rgba(103,65,255,0.22), rgba(0,0,0,0) 55%),
-      radial-gradient(circle at 85% 80%, rgba(149,122,255,0.18), rgba(0,0,0,0) 60%);
-    pointer-events:none;
-  }
-  .drModalInner{ position:relative; z-index:1; padding:14px; }
-  .drModalTop{ display:flex; align-items:center; justify-content:space-between; gap:10px; }
-  .drModalTitle{ font-weight:1100; color:#fff; }
-  .drModalClose{ width:36px; height:36px; border-radius:12px; border:1px solid rgba(149,122,255,0.20); background: rgba(103,65,255,0.08); color:#fff; cursor:pointer; font-weight:1100; }
-  .drModalClose:hover{ filter:brightness(1.05); }
-  .drInputRow{ display:flex; flex-direction:column; gap:8px; margin-top:12px; }
-  .drInput{
-    height:42px; border-radius:14px; border:1px solid rgba(149,122,255,0.22);
-    background: rgba(255,255,255,0.04); color:#fff; padding:0 12px; font-weight:1000;
-    outline:none;
-  }
-  .drInput:focus{ border-color: rgba(149,122,255,0.36); }
-  .drModalErr{ margin-top:10px; font-size:12px; color:#cfc8ff; opacity:.9; font-weight:950; }
-
-  .drProgWrap{
-    height:10px; border-radius:999px; border:1px solid rgba(149,122,255,0.18);
-    background: rgba(103,65,255,0.06);
-    overflow:hidden;
-  }
-  .drProgFill{
-    height:100%;
-    background: linear-gradient(90deg, rgba(124,58,237,0.55), rgba(37,99,235,0.35));
-    width:0%;
-  }
-  .drProgFillSoft{
-    height:100%;
-    background: linear-gradient(90deg, rgba(124,58,237,0.45), rgba(37,99,235,0.25));
-    width:0%;
-  }
-
-  /* Preserve stacked mobile layout; use the width better on desktop. */
-  .drInner{max-width:1120px;gap:14px;}
-  .drOuter{padding-bottom:60px;min-height:calc(100vh);}
-  .drDashboard{width:100%;display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start;}
-  .drDashboard>.drCard{max-width:none;width:100%;}
-  .drInner>.drBanner{max-width:none;}
-  .drAmountField{position:relative;display:flex;width:100%;align-items:center;}
-  .drAmountField .drInput{width:100%;min-width:0;box-sizing:border-box;padding-left:46px;padding-right:78px;}
-  .drAmountToken{position:absolute;left:13px;top:50%;transform:translateY(-50%);width:22px;height:22px;object-fit:contain;pointer-events:none;z-index:1;}
-  .drMaxPill{position:absolute;right:8px;top:50%;transform:translateY(-50%);height:27px;padding:0 12px;border-radius:999px;border:1px solid rgba(167,139,250,.44);background:rgba(103,65,255,.23);color:#ded5ff;font-size:11px;font-weight:950;cursor:pointer;}
-  .drMaxPill:hover:not(:disabled){background:rgba(103,65,255,.34);}
-  .drMaxPill:disabled{opacity:.45;cursor:not-allowed;}
-  .drToastArea{position:fixed;left:12px;right:12px;bottom:max(20px,env(safe-area-inset-bottom));z-index:100005;display:flex;justify-content:center;pointer-events:none;}
-  .drToast{max-width:min(500px,100%);display:flex;align-items:center;gap:9px;border-radius:999px;padding:12px 18px;background:rgba(114,16,30,.96);border:1px solid rgba(255,110,125,.53);box-shadow:0 14px 38px rgba(0,0,0,.48);color:#fff;font-weight:850;font-size:13px;line-height:1.3;overflow-wrap:anywhere;text-align:center;}
-  .drToastInfo{background:rgba(35,30,71,.96);border-color:rgba(167,139,250,.4);}
-  .drToastSuccess{background:rgba(14,77,55,.96);border-color:rgba(90,220,154,.4);}
-  .drToastIcon{font-size:16px;line-height:1;flex:0 0 auto;}
- @media (min-width:800px){
-  .drOuter{
-    height: calc(100dvh - 70px);
-    min-height: 0;
-    padding: 10px 24px;
-    overflow-y: hidden;
-    box-sizing: border-box;
-  }
-    .drDashboard{grid-template-columns:minmax(0,1.22fr) minmax(0,1fr);grid-template-rows:auto auto;gap:16px;}
-    .drDashboard>.drCard:nth-child(1){grid-column:1;grid-row:1 / span 2;}
-    .drDashboard>.drCard:nth-child(2){grid-column:2;grid-row:1;}
-    .drDashboard>.drCard:nth-child(3){grid-column:2;grid-row:2;}
-    .drCard{padding:20px 22px;border-radius:20px;}
-    .drGrid3,.drGrid2{gap:12px;}
-    .drStat{padding:14px 13px;}
-    .drActions{gap:10px;margin-top:16px;}
-  }
-`;
-
-function Stat({ label, value }: { label: string; value: React.ReactNode }) {
-  return (
-    <div className="drStat">
-      <div className="drStatLbl">{label}</div>
-      <div className="drStatVal">{value}</div>
-    </div>
-  );
-}
-
-function NearInline({ value }: { value: string }) {
-  return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-      <img
-        src={NEAR2_SRC}
-        alt="NEAR"
-        style={{ width: 16, height: 16, borderRadius: 999 }}
-      />
-      <span className="drMono">{value}</span>
-    </span>
-  );
-}
-
-function DripzInline({ value }: { value: string }) {
-  return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-      <img
-        src={DRIPZ_SRC}
-        alt="DRIPZ"
-        style={{
-          width: 16,
-          height: 16,
-          borderRadius: 999,
-          boxShadow: "0 0 0 3px rgba(124,58,237,0.14)",
-        }}
-      />
-      <span className="drMono">{value}</span>
-    </span>
-  );
-}
-
-export default function DripzRewardsPanel() {
-  const wallet = useWalletSelector() as unknown as WalletSelectorHook;
-  const signedAccountId = wallet?.signedAccountId || null;
-  const callFunction = wallet?.callFunction;
-
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const [banner, setBanner] = useState<Banner | null>(null);
-
-  const [meta, setMeta] = useState<FTMeta | null>(null);
-  const [ftBal, setFtBal] = useState("0");
-  const [totalSupply, setTotalSupply] = useState("0");
-  const [storageBal, setStorageBal] = useState<StorageBal>(null);
-  const [storageMin, setStorageMin] = useState<string>(nearToYocto("0.00125"));
-
-  const [xpCfg, setXpCfg] = useState<XPConfigView | null>(null);
-  const [xpState, setXpState] = useState<{
-    total_milli: string;
-    claimed_milli: string;
-    available_milli: string;
-  }>({ total_milli: "0", claimed_milli: "0", available_milli: "0" });
-
-  const [stake, setStake] = useState<{
-    total_staked_raw: string;
-    total_staked_display: string;
-    your_staked_raw: string;
-    your_staked_display: string;
-    your_rewards_raw: string;
-    your_rewards_display: string;
-  }>({
-    total_staked_raw: "0",
-    total_staked_display: "—",
-    your_staked_raw: "0",
-    your_staked_display: "—",
-    your_rewards_raw: "0",
-    your_rewards_display: "—",
-  });
-
-  const [modal, setModal] = useState<ModalKind>("none");
-  const [modalAmount, setModalAmount] = useState("");
-  const [modalError, setModalError] = useState("");
-  const [toastRevision, setToastRevision] = useState(0);
-  const pendingWalletKey = "dripz_rewards_pending_wallet_action";
-  const showCancellationToast = useCallback(() => {
-    setErr("");
-    setBanner({ kind: "error", title: "Transaction cancelled", detail: "User cancelled the action" });
-    setToastRevision((n) => n + 1);
-  }, []);
-
-  // Display transaction notifications as one transient toast (not two inline banners).
-  useEffect(() => {
-    if (!banner && !err) return;
-    const timer = window.setTimeout(() => {
-      setBanner(null);
-      setErr("");
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [banner, err, toastRevision]);
-
-  // Some wallet adapters report a cancelled request through an unhandled rejection
-  // instead of rejecting the callFunction promise. Surface those as a short toast.
-  useEffect(() => {
-    if (!busy) return;
-    const onWalletRejection = (event: PromiseRejectionEvent) => {
-      const reason = event.reason;
-      const message = String(reason?.message || reason?.reason || reason || "");
-      if (!/cancel(?:led|ed)?|reject(?:ed)?|user denied|user closed|closed by user|abort/i.test(message)) return;
-      event.preventDefault();
-      showCancellationToast();
+function Dashboard({connection,wallet,sendTransaction,isCurrent}:{connection:Connection;wallet:PublicKey|null;sendTransaction:ReturnType<typeof useWallet>["sendTransaction"];isCurrent:()=>boolean}){
+  const [snapshot,setSnapshot]=useState<Snapshot|null>(null);const [loading,setLoading]=useState(true);const [error,setError]=useState("");const [busy,setBusy]=useState<Action|null>(null);const [modal,setModal]=useState<Modal|null>(null);const [input,setInput]=useState("");
+  const outer=useRef<HTMLDivElement>(null);
+  const lock=useRef(false),active=useRef(true),seq=useRef(0),dialog=useRef<HTMLDivElement>(null),focusBefore=useRef<HTMLElement|null>(null);
+  // Wallet approval can temporarily hide the tab; defer outcome audio until it returns.
+  const currentRef=useRef(isCurrent);currentRef.current=isCurrent;
+  const loadFailed=useRef(false);
+  const lastSnapshot=useRef<Snapshot|null>(null);
+  const refreshing=useRef(false);
+  const [now,setNow]=useState(Date.now);
+  const [reviewing,setReviewing]=useState(false),reviewLock=useRef(false);
+  const [,setSubmissionVersion]=useState(0);
+  const walletId=wallet?.toBase58()??null;
+  const unresolved=walletId?pendingSubmission(walletId):null;
+  const inFlight=walletId?submissionInFlight(walletId):false;
+  useEffect(()=>{
+    const update=()=>setSubmissionVersion(v=>v+1);
+    window.addEventListener(SUBMISSION_EVENT,update);
+    window.addEventListener("storage",update);
+    return()=>{window.removeEventListener(SUBMISSION_EVENT,update);window.removeEventListener("storage",update);};
+  },[]);
+  const queuedNotices=useRef<{kind:"success"|"error";message:string;at:number}[]>([]);
+  const showNotice=useCallback((kind:"success"|"error",message:string)=>{
+    if(!active.current||!currentRef.current())return;
+    if(document.hidden){queuedNotices.current=[...queuedNotices.current.slice(-7),{kind,message,at:Date.now()}];return;}
+    notify[kind](message);
+  },[]);
+  const queuedSound=useRef<"uiSuccess"|"uiError"|null>(null);
+  const feedback=useCallback((sound:"uiSuccess"|"uiError")=>{
+    if(!active.current||!currentRef.current())return;
+    if(document.hidden){queuedSound.current=sound;return;}
+    queuedSound.current=null;
+    playSound(sound);
+  },[]);
+  useEffect(()=>{
+    const flush=()=>{
+      if(document.hidden)return;
+      const pending=queuedNotices.current.splice(0);
+      if(active.current&&currentRef.current())for(const item of pending){if(Date.now()-item.at<30_000)notify[item.kind](item.message);}
+      if(!queuedSound.current)return;
+      const sound=queuedSound.current;queuedSound.current=null;
+      void unlockAudio().then(()=>{if(active.current&&currentRef.current()){if(document.hidden)queuedSound.current=sound;else playSound(sound);}});
     };
-    window.addEventListener("unhandledrejection", onWalletRejection);
-    return () => window.removeEventListener("unhandledrejection", onWalletRejection);
-  }, [busy, showCancellationToast]);
-
-  // Wallets can signal cancellation via a rejected promise, a returned failure,
-  // or a redirect back to this page (which remounts the React component).
-  const isWalletCancellation = (value: unknown) => {
-    let msg = "";
-    try {
-      msg = typeof value === "string" ? value : ((value as any)?.message || (value as any)?.reason || "") + " " + (JSON.stringify(value) || "");
-    } catch {
-      msg = String(value ?? "");
-    }
-    return /cancel(?:led|ed)?|reject(?:ed)?|user denied|user closed|closed by user|aborted|request denied|errorcode.*userreject/i.test(msg);
-  };
-
-  useEffect(() => {
-    const checkWalletReturn = () => {
-      try {
-        const pending = window.sessionStorage.getItem(pendingWalletKey);
-        if (!pending) return;
-        const timestamp = Number(pending.split(":")[0]);
-        if (!timestamp || Date.now() - timestamp > 5 * 60_000) {
-          window.sessionStorage.removeItem(pendingWalletKey);
-          return;
-        }
-        const query = window.location.search + window.location.hash;
-        const params = new URLSearchParams(window.location.search);
-        const reason = [params.get("errorCode"), params.get("errorMessage"), params.get("error"), params.get("message"), query].filter(Boolean).join(" ");
-        if (isWalletCancellation(reason)) {
-          window.sessionStorage.removeItem(pendingWalletKey);
-          showCancellationToast();
-        }
-      } catch { /* session storage may be unavailable */ }
-    };
-    checkWalletReturn();
-    window.addEventListener("pageshow", checkWalletReturn);
-    window.addEventListener("focus", checkWalletReturn);
-    document.addEventListener("visibilitychange", checkWalletReturn);
-    return () => {
-      window.removeEventListener("pageshow", checkWalletReturn);
-      window.removeEventListener("focus", checkWalletReturn);
-      document.removeEventListener("visibilitychange", checkWalletReturn);
-    };
-  }, [showCancellationToast]);
-
-  const executeTransaction = async (params: Parameters<NonNullable<WalletSelectorHook["callFunction"]>>[0]) => {
-    if (!callFunction) throw new Error("Connect your wallet first.");
-    try {
-      window.sessionStorage.setItem(pendingWalletKey, `${Date.now()}:${params.method}`);
-    } catch { /* storage optional */ }
-    try {
-      const result = await callFunction(params);
-      const payload = result as any;
-      const outcome = payload?.status?.Failure ?? payload?.final_execution_status === "FAILURE";
-      const failure = payload?.error ?? payload?.failure ?? outcome;
-      if (failure) {
-        const detail = typeof failure === "string" ? failure : (failure?.message || failure?.error_message || JSON.stringify(failure));
-        throw new Error(detail || "Transaction failed");
+    document.addEventListener("visibilitychange",flush);
+    return()=>{document.removeEventListener("visibilitychange",flush);queuedSound.current=null;queuedNotices.current=[];};
+  },[]);
+  const refresh=useCallback(async(force=false,audible=false,internal=false)=>{
+    if(!active.current||!currentRef.current()||(!internal&&(lock.current||reviewLock.current)))return;
+    if(refreshing.current&&!internal)return;
+    refreshing.current=true;
+    const n=++seq.current;
+    if(force||!lastSnapshot.current)setLoading(true);
+    const current=()=>active.current&&currentRef.current()&&n===seq.current;
+    try{
+      const next=await loadSnapshot(connection,wallet,force);
+      if(!freshSnapshot(next.at))throw Error("Stale reward data.");
+      if(current()){lastSnapshot.current=next;setSnapshot(next);setNow(Date.now());setError("");loadFailed.current=false;if(audible){feedback("uiSuccess");showNotice("success","DRIPZ balances refreshed successfully.");}}
+    }catch{
+      if(current()){
+        const message="Unable to load DRIPZ data. Please retry.";
+        setError(message);
+        if(audible)feedback("uiError");
+        if(audible||!loadFailed.current)showNotice("error",message);
+        loadFailed.current=true;
       }
-      if (isWalletCancellation(payload)) throw new Error("User cancelled the action");
-      return result;
-    } catch (error) {
-      if (isWalletCancellation(error)) showCancellationToast();
-      throw error;
-    } finally {
-      try { window.sessionStorage.removeItem(pendingWalletKey); } catch { /* optional */ }
+    }finally{if(current()){refreshing.current=false;setLoading(false);}}
+  },[connection,wallet,feedback,showNotice]);
+  useLayoutEffect(()=>{active.current=true;return()=>{active.current=false;seq.current++;refreshing.current=false;};},[]);
+  useEffect(()=>{
+    void refresh();
+    const tick=()=>{if(!document.hidden)setNow(Date.now());};
+    const resume=()=>{if(!document.hidden){tick();if(!freshSnapshot(lastSnapshot.current?.at,Date.now(),TOKEN_CACHE_MS)||loadFailed.current)void refresh();}};
+    const poll=()=>{if(!document.hidden){tick();void refresh();}};
+    const timer=window.setInterval(poll,TOKEN_POLL_MS),clock=window.setInterval(tick,5000);
+    document.addEventListener("visibilitychange",resume);window.addEventListener("focus",resume);window.addEventListener("online",resume);
+    return()=>{window.clearInterval(timer);window.clearInterval(clock);document.removeEventListener("visibilitychange",resume);window.removeEventListener("focus",resume);window.removeEventListener("online",resume);};
+  },[refresh]);
+  const wasBlocked=useRef(false);
+  const blocked=!!unresolved||inFlight;
+  useEffect(()=>{
+    if(wasBlocked.current&&!blocked&&!lock.current&&!reviewLock.current&&!document.hidden){
+      invalidateSnapshot(connection);void refresh(true);
     }
-  };
+    wasBlocked.current=blocked;
+  },[blocked,connection,refresh]);
+  useEffect(()=>{
+    const el=outer.current;if(!el)return;
+    // Keep the page inside the visible shell, without changing global body or chat scrolling.
+    const fit=()=>{
+      const top=Math.max(0,el.getBoundingClientRect().top);
+      const height=Math.max(0,Math.floor((window.visualViewport?.height??window.innerHeight)-top));
+      el.style.setProperty("--drx-space",`${height}px`);
+    };
+    fit();window.addEventListener("resize",fit);window.visualViewport?.addEventListener("resize",fit);
+    const observer=typeof ResizeObserver!=="undefined"?new ResizeObserver(fit):null;
+    if(el.parentElement)observer?.observe(el.parentElement);
+    return()=>{window.removeEventListener("resize",fit);window.visualViewport?.removeEventListener("resize",fit);observer?.disconnect();};
+  },[]);
 
-  const refreshInFlightRef = useRef(false);
-
-  const decimals = meta?.decimals ?? xpCfg?.dripz_decimals ?? 24;
-  const symbol = meta?.symbol ?? "DRIPZ";
-
-  const balNumText = meta ? `${fmtTokenAmount(ftBal, decimals)}` : "—";
-  const supplyNumText = meta ? `${fmtTokenAmount(totalSupply, decimals)}` : "—";
-
-  const xpAvailText = fmtMilliXp(xpState.available_milli);
-  const xpTotalText = fmtMilliXp(xpState.total_milli);
-  const xpClaimedText = fmtMilliXp(xpState.claimed_milli);
-
-  const stageText =
-    xpCfg && typeof xpCfg.stage_index === "number" ? `${xpCfg.stage_index + 1}/5` : "—";
-
-  const poolRemainingNum =
-    xpCfg && meta ? `${fmtTokenAmount(xpCfg.pool_remaining_units, decimals)}` : "—";
-
-  const isRegistered = useMemo(() => storageBal !== null, [storageBal]);
-
-  const unitPow = useMemo(() => {
-    try {
-      return 10n ** BigInt(decimals);
-    } catch {
-      return 10n ** 24n;
-    }
-  }, [decimals]);
-
-  const stageCapWhole = 150000n;
-  const poolCapWhole = 750000n;
-
-  const stageCapUnits = stageCapWhole * unitPow;
-  const poolCapUnits = poolCapWhole * unitPow;
-
-  const stageDistUnits = xpCfg ? bi(xpCfg.stage_distributed_units) : 0n;
-  const poolDistUnits = xpCfg ? bi(xpCfg.pool_distributed_units) : 0n;
-
-  const stageRemUnits =
-    stageCapUnits > stageDistUnits ? stageCapUnits - stageDistUnits : 0n;
-
-  const stagePct = pctFromRatio(stageDistUnits, stageCapUnits);
-  const poolPct = pctFromRatio(poolDistUnits, poolCapUnits);
-
-  const stageRemainingNum =
-    xpCfg && meta ? `${fmtTokenAmount(stageRemUnits.toString(), decimals)}` : "—";
-
-  const stageClaimedLine =
-    xpCfg && meta
-      ? `${fmtTokenAmount(stageDistUnits.toString(), decimals)} / ${stageCapWhole.toString()}`
-      : "—";
-
-  const overallClaimedLine =
-    xpCfg && meta
-      ? `${fmtTokenAmount(poolDistUnits.toString(), decimals)} / ${poolCapWhole.toString()}`
-      : "—";
-
-  const rpcView = useCallback(
-    async <T = any>(contractId: string, method: string, args: Record<string, unknown> = {}): Promise<T> => {
-      const res = await fetch(READ_RPC, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: `${contractId}:${method}`,
-          method: "query",
-          params: {
-            request_type: "call_function",
-            finality: "optimistic",
-            account_id: contractId,
-            method_name: method,
-            args_base64: btoa(JSON.stringify(args ?? {})),
-          },
-        }),
+  useEffect(()=>{if(!modal)return;focusBefore.current=document.activeElement instanceof HTMLElement?document.activeElement:null;dialog.current?.focus({preventScroll:true});const key=(e:KeyboardEvent)=>{if(e.key==="Escape"&&!lock.current&&!e.repeat){playSound("uiClick");setModal(null);}if(e.key==="Tab"&&dialog.current){const a=Array.from(dialog.current.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)"));if(!a.length){e.preventDefault();dialog.current.focus();return;}if(a.length&&(!a.includes(document.activeElement as HTMLElement)||(e.shiftKey?document.activeElement===a[0]:document.activeElement===a[a.length-1]))){e.preventDefault();(e.shiftKey?a[a.length-1]:a[0]).focus();}}};document.addEventListener("keydown",key);return()=>{document.removeEventListener("keydown",key);if(focusBefore.current?.isConnected)focusBefore.current.focus({preventScroll:true});};},[modal]);
+  useEffect(()=>{
+    if(!modal)return;
+    const overlay=dialog.current?.parentElement;if(!overlay)return;
+    const fit=()=>{
+      const viewport=window.visualViewport;
+      overlay.style.setProperty("--drx-modal-space",`${viewport?.height??window.innerHeight}px`);
+      overlay.style.top=`${viewport?.offsetTop??0}px`;
+      overlay.style.bottom="auto";
+      overlay.style.height="var(--drx-modal-space)";
+    };
+    fit();window.addEventListener("resize",fit);window.visualViewport?.addEventListener("resize",fit);window.visualViewport?.addEventListener("scroll",fit);
+    return()=>{window.removeEventListener("resize",fit);window.visualViewport?.removeEventListener("resize",fit);window.visualViewport?.removeEventListener("scroll",fit);};
+  },[modal]);
+  const s=snapshot,p=s?.player,r=s?projectDripzRewards(s.reward,s.now):null;
+  const available=p?p.totalXp-p.spentXp:0n;const quote=r?quoteDripzConversion(r,available):null;
+  const pending=p&&r?p.stakePending+((r.index-p.stakeIndex)*p.staked+p.stakeFraction)/SCALE:0n;
+  const stage=r?Number(min(5n,r.allocated/r.cap)):0;
+  const stale=!!s&&!freshSnapshot(s.at,now);
+  const disabled=!wallet||!s||stale||loading||!!busy||!!error||!!unresolved||inFlight||reviewing;
+  const token=(n:bigint|undefined)=> <Token value={n===undefined?"—":format(n)}/>;
+  const open=(kind:Modal)=>{playSound("uiClick");setInput("");setModal(kind);};
+  const modalMax=modal==="unstake"?p?.staked??0n:s?.balance??0n;
+  async function act(action:Action,raw?:bigint){
+    if(!wallet||!walletId||!s||loading||error||lock.current||reviewLock.current||!isCurrent())return;
+    if(pendingSubmission(walletId)||submissionInFlight(walletId)){showNotice("error","Review the previous wallet transaction before continuing.");return;}
+    if(!freshSnapshot(s.at)){showNotice("error","Balances are being refreshed. Try again shortly.");void refresh(true);return;}
+    lock.current=true;setBusy(action);
+    try{
+      // Never submit using a cached balance or quote. Wallet approval still required.
+      const fresh=await loadSnapshot(connection,wallet,true).catch(()=>{if(active.current&&isCurrent())setError("Unable to load DRIPZ data. Please retry.");throw Error("Unable to load DRIPZ data. Please retry.");});if(!active.current||!isCurrent())return;
+      if(!freshSnapshot(fresh.at)){setError("DRIPZ data is stale. Please retry.");throw Error("DRIPZ data is stale. Please retry.");}
+      lastSnapshot.current=fresh;setSnapshot(fresh);setNow(Date.now());setError("");
+      const fp=fresh.player,fr=projectDripzRewards(fresh.reward,fresh.now);let tx:Transaction;
+      if(action==="convert"){
+        if(fresh.paused&8)throw Error("XP conversion is currently paused.");
+        const maxXp=fp.totalXp-fp.spentXp;const q=quoteDripzConversion(fr,maxXp);
+        const terms=conversionTerms(available,quote?.minimum??0n,maxXp,q);
+        tx=await buildReward(connection,wallet,"redeemXp",terms.maxXp,terms.minimum);
+      }else if(action==="stake"||action==="unstake"){
+        if(action==="stake"&&(fresh.paused&16))throw Error("Staking is currently paused.");
+        if(!raw||raw<=0n||raw>(action==="stake"?fresh.balance:fp.staked))throw Error("Amount exceeds your current balance.");
+        tx=await buildReward(connection,wallet,action,raw);
+      }else if(action==="claim"){
+        const due=fp.stakePending+((fr.index-fp.stakeIndex)*fp.staked+fp.stakeFraction)/SCALE;
+        if(due===0n)throw Error("No staking rewards are available yet.");tx=await buildReward(connection,wallet,"claimStake");
+      }else if(action==="burn"){
+        if(!raw||raw<=0n||raw>fresh.balance||!fresh.ataExists)throw Error("Amount exceeds your current DRIPZ balance.");
+        const data=Buffer.alloc(10);data[0]=15;data.writeBigUInt64LE(raw,1);data[9]=6;
+        tx=new Transaction().add(new TransactionInstruction({programId:TOKEN,keys:[{pubkey:ataFor(wallet),isSigner:false,isWritable:true},{pubkey:MINT,isSigner:false,isWritable:true},{pubkey:wallet,isSigner:true,isWritable:false}],data}));
+      }else{
+        if(fresh.ataExists){feedback("uiSuccess");showNotice("success","Token account is ready.");return;}
+        tx=new Transaction().add(new TransactionInstruction({programId:ATA,keys:[{pubkey:wallet,isSigner:true,isWritable:true},{pubkey:ataFor(wallet),isSigner:false,isWritable:true},{pubkey:wallet,isSigner:false,isWritable:false},{pubkey:MINT,isSigner:false,isWritable:false},{pubkey:SystemProgram.programId,isSigner:false,isWritable:false},{pubkey:TOKEN,isSigner:false,isWritable:false}],data:Buffer.from([1])}));
+      }
+      if(!active.current||!isCurrent())return;
+      await sendChecked(connection,wallet,tx,(transaction,c,options)=>{
+        if(!active.current||!isCurrent()||c!==connection)throw new WalletContextChangedError("Wallet changed. Reopen the action with your current wallet.");
+        if(!freshSnapshot(fresh.at))throw new WalletContextChangedError("DRIPZ data expired before wallet approval. Refresh and try again.");
+        return sendTransaction(transaction,c,options);
       });
-
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(text || `RPC HTTP ${res.status}`);
-      }
-
-      const json = await res.json();
-      if (json?.error) {
-        throw new Error(
-          json?.error?.data ||
-            json?.error?.message ||
-            "RPC query failed"
-        );
-      }
-
-      const raw = json?.result?.result;
-      const bytes = Array.isArray(raw) ? new Uint8Array(raw) : new Uint8Array([]);
-      const text = new TextDecoder().decode(bytes);
-      return (text ? JSON.parse(text) : null) as T;
-    },
-    []
-  );
-
-  const refreshStaking = useCallback(
-    async (metaVal: FTMeta | null, cfg: XPConfigView | null) => {
-      if (!signedAccountId) return;
-
-      const dec = metaVal?.decimals ?? cfg?.dripz_decimals ?? 24;
-
-      try {
-        const [cfgRes, stakeRes] = await Promise.allSettled([
-          cfg
-            ? Promise.resolve(cfg)
-            : rpcView<XPConfigView>(XP_CONTRACT, "get_config", {}),
-          rpcView<StakeStateView>(XP_CONTRACT, "get_stake_state", {
-            player: signedAccountId,
-          }),
-        ]);
-
-        const cfgVal =
-          cfgRes.status === "fulfilled" ? (cfgRes.value as XPConfigView) : null;
-        const stVal =
-          stakeRes.status === "fulfilled" ? (stakeRes.value as StakeStateView) : null;
-
-        const totalStakedRaw = cfgVal ? String(cfgVal.total_staked_units ?? "0") : "0";
-        const yourStakedRaw = stVal ? String(stVal.staked_units ?? "0") : "0";
-        const yourRewardsRaw = stVal
-          ? String(stVal.pending_reward_units_estimated ?? "0")
-          : "0";
-
-        setStake({
-          total_staked_raw: totalStakedRaw,
-          total_staked_display: `${fmtTokenAmount(totalStakedRaw, dec)}`,
-          your_staked_raw: yourStakedRaw,
-          your_staked_display: `${fmtTokenAmount(yourStakedRaw, dec)}`,
-          your_rewards_raw: yourRewardsRaw,
-          your_rewards_display: `${fmtTokenAmount(yourRewardsRaw, dec)}`,
-        });
-      } catch {
-        // optional UI
-      }
-    },
-    [rpcView, signedAccountId]
-  );
-
-  const refreshAll = useCallback(async () => {
-    if (!signedAccountId) return;
-    if (refreshInFlightRef.current) return;
-
-    refreshInFlightRef.current = true;
-    setLoading(true);
-    setErr("");
-
-    try {
-      const [xpRes, cfgRes, metaRes, balRes, supplyRes, sbRes, boundsRes] =
-        await Promise.allSettled([
-          rpcView<PlayerXPViewNew>(XP_CONTRACT, "get_player_xp", {
-            player: signedAccountId,
-          }),
-          rpcView<XPConfigView>(XP_CONTRACT, "get_config", {}),
-          rpcView<FTMeta>(DRIPZ_TOKEN_CONTRACT, "ft_metadata", {}),
-          rpcView<string>(DRIPZ_TOKEN_CONTRACT, "ft_balance_of", {
-            account_id: signedAccountId,
-          }),
-          rpcView<string>(DRIPZ_TOKEN_CONTRACT, "ft_total_supply", {}),
-          rpcView<StorageBal>(DRIPZ_TOKEN_CONTRACT, "storage_balance_of", {
-            account_id: signedAccountId,
-          }),
-          rpcView<StorageBounds>(DRIPZ_TOKEN_CONTRACT, "storage_balance_bounds", {}),
-        ]);
-
-      const px =
-        xpRes.status === "fulfilled" ? (xpRes.value as PlayerXPViewNew) : null;
-
-      if (px) {
-        setXpState({
-          total_milli: String(px.xp_total_milli ?? "0"),
-          claimed_milli: String(px.xp_claimed_milli ?? "0"),
-          available_milli: String(px.xp_available_milli ?? "0"),
-        });
-      } else {
-        setXpState({
-          total_milli: "0",
-          claimed_milli: "0",
-          available_milli: "0",
-        });
-      }
-
-      const cfgVal =
-        cfgRes.status === "fulfilled" ? (cfgRes.value as XPConfigView) : null;
-      if (cfgVal) setXpCfg(cfgVal);
-
-      const metaVal =
-        metaRes.status === "fulfilled" ? (metaRes.value as FTMeta) : null;
-      if (metaVal) setMeta(metaVal);
-
-      if (balRes.status === "fulfilled") setFtBal(String(balRes.value ?? "0"));
-      if (supplyRes.status === "fulfilled") setTotalSupply(String(supplyRes.value ?? "0"));
-      if (sbRes.status === "fulfilled") setStorageBal((sbRes.value ?? null) as StorageBal);
-
-      if (boundsRes.status === "fulfilled") {
-        const b = boundsRes.value as StorageBounds;
-        if (b?.min) setStorageMin(String(b.min));
-      }
-
-      await refreshStaking(metaVal, cfgVal);
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Failed to load DRIPZ panel data.");
-    } finally {
-      refreshInFlightRef.current = false;
-      setLoading(false);
-    }
-  }, [refreshStaking, rpcView, signedAccountId]);
-
-  useEffect(() => {
-    if (!signedAccountId) return;
-    refreshAll();
-  }, [signedAccountId, refreshAll]);
-
-  function openModal(kind: ModalKind) {
-    setModal(kind);
-    setModalAmount("");
-    setModalError("");
+      invalidateSnapshot(connection);
+      if(!active.current||!isCurrent())return;
+      feedback("uiSuccess");
+      setModal(action==="stake"||action==="unstake"||action==="claim"?"staking":null);showNotice("success",({convert:"XP conversion confirmed",stake:"Stake confirmed",unstake:"Unstake confirmed",burn:"Burn confirmed",claim:"Staking reward claimed",register:"Token account ready"})[action]);await refresh(true,false,true);
+    }catch(e){if(active.current&&isCurrent()){feedback("uiError");const rawMessage=e instanceof Error?e.message:"";
+      const known=["Unable to load DRIPZ data. Please retry.","Your available XP changed. Review the updated quote and try again.","DRIPZ data is stale. Please retry.","XP conversion is currently paused.","No XP can be converted with the available reward pool.","The conversion quote changed. Review the updated amount and try again.","Staking is currently paused.","Amount exceeds your current balance.","No staking rewards are available yet.","Amount exceeds your current DRIPZ balance.","Wallet changed. Reopen the action with your current wallet."];
+      const ambiguous=e instanceof SubmissionUncertainError||!!pendingSubmission(walletId);
+      const message=ambiguous?"Transaction status is unknown. Review the previous transaction before continuing.":known.includes(rawMessage)?rawMessage:/user (?:rejected|declined|cancelled|canceled|denied)|(?:request|signature) rejected by (?:the )?user/i.test(rawMessage)?"Wallet approval cancelled or rejected.":"Action could not be completed. Check your wallet and refresh.";
+      if(!ambiguous&&!known.includes(rawMessage)){invalidateSnapshot(connection);await refresh(true,false,true);}
+      showNotice("error",message);}}
+    finally{lock.current=false;if(active.current&&isCurrent())setBusy(null);}
   }
-
-  function closeModal() {
-    setModal("none");
-    setModalAmount("");
-    setModalError("");
-  }
-
-  useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") closeModal();
-    }
-    if (modal !== "none") window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [modal]);
-
-  async function registerStorageIfNeeded() {
-    if (!signedAccountId) return;
-    if (!callFunction) return;
-
-    setBusy(true);
-    setErr("");
-    setBanner(null);
-
-    try {
-      const sb = await rpcView<StorageBal>(DRIPZ_TOKEN_CONTRACT, "storage_balance_of", {
-        account_id: signedAccountId,
-      });
-
-      if (sb !== null) {
-        setStorageBal(sb as StorageBal);
-        setBanner({ kind: "success", title: "Storage already registered" });
+  async function reviewTransaction(){
+    if(!walletId||!active.current||!isCurrent()||lock.current||reviewLock.current||submissionInFlight(walletId))return;
+    reviewLock.current=true;setReviewing(true);
+    try{
+      const result=await checkPendingSubmission(connection,walletId);
+      if(!active.current||!isCurrent())return;
+      if(result==="pending"){
+        showNotice("error","Status is still unknown. Check wallet history. If no signature was returned, use Jackpot transaction recovery for manual review.");
         return;
       }
-
-      let min = storageMin;
-      try {
-        const b = await rpcView<StorageBounds>(
-          DRIPZ_TOKEN_CONTRACT,
-          "storage_balance_bounds",
-          {}
-        );
-        if (b?.min) min = String(b.min);
-      } catch {}
-
-      await executeTransaction({
-        contractId: DRIPZ_TOKEN_CONTRACT,
-        method: "storage_deposit",
-        args: {
-          account_id: signedAccountId,
-          registration_only: true,
-        } as StorageDepositArgs,
-        deposit: min,
-        gas: GAS_100_TGAS,
-      });
-
-      setBanner({
-        kind: "success",
-        title: "Storage registered",
-        detail: `Deposit: ${yoctoToNear4(min)}`,
-      });
-      await refreshAll();
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Storage registration failed.");
-      setBanner({
-        kind: "error",
-        title: "Storage registration failed",
-        detail: isWalletCancellation(e) ? "User cancelled the action" : (e?.message ? String(e.message) : undefined),
-      });
-    } finally {
-      setBusy(false);
-    }
+      // Any recovered result can change balances or pool allocation.
+      invalidateSnapshot(connection);setModal(null);
+      await refresh(true,false,true);
+      showNotice(result==="failed"?"error":"success",result==="confirmed"?"Previous transaction confirmed. Do not repeat it.":result==="failed"?"Previous transaction failed.":"No unresolved transaction remains.");
+    }catch{showNotice("error","Could not check transaction status. Try again later.");}
+    finally{reviewLock.current=false;if(active.current&&isCurrent())setReviewing(false);}
   }
-
-  async function convertMaxXpToDripz() {
-    if (!signedAccountId) return;
-    if (!callFunction) return;
-
-    setBusy(true);
-    setErr("");
-    setBanner(null);
-
-    try {
-      const sb = await rpcView<StorageBal>(DRIPZ_TOKEN_CONTRACT, "storage_balance_of", {
-        account_id: signedAccountId,
-      });
-      if (sb === null) await registerStorageIfNeeded();
-
-      const maxXp = String(xpState.available_milli ?? "0");
-      if (bi(maxXp) <= 0n) throw new Error("No XP available to convert.");
-
-      await executeTransaction({
-        contractId: XP_CONTRACT,
-        method: "convert_xp_to_dripz",
-        args: { max_xp_milli: maxXp },
-        deposit: "0",
-        gas: GAS_200_TGAS,
-      });
-
-      setBanner({ kind: "success", title: "Conversion submitted" });
-      await refreshAll();
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Conversion failed.");
-      setBanner({
-        kind: "error",
-        title: "Conversion failed",
-        detail: isWalletCancellation(e) ? "User cancelled the action" : (e?.message ? String(e.message) : undefined),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function stakeDripz(amountToken: string) {
-    if (!callFunction) return;
-
-    setBusy(true);
-    setErr("");
-    setBanner(null);
-
-    try {
-      if (!meta) throw new Error("Token metadata not loaded yet.");
-      const amt = String(amountToken || "").trim();
-      if (!amt) throw new Error("Enter an amount to stake.");
-
-      const raw = toRawTokenAmount(amt, meta.decimals);
-
-      await executeTransaction({
-        contractId: DRIPZ_TOKEN_CONTRACT,
-        method: "ft_transfer_call",
-        args: {
-          receiver_id: XP_CONTRACT,
-          amount: raw,
-          msg: "stake",
-        },
-        deposit: "1",
-        gas: GAS_300_TGAS,
-      });
-
-      setBanner({
-        kind: "success",
-        title: "Stake submitted",
-        detail: `Amount: ${amt} ${meta.symbol}`,
-      });
-      await refreshAll();
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Stake failed.");
-      setBanner({
-        kind: "error",
-        title: "Stake failed",
-        detail: isWalletCancellation(e) ? "User cancelled the action" : (e?.message ? String(e.message) : undefined),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function unstakeDripz(amountToken: string) {
-    if (!callFunction) return;
-
-    setBusy(true);
-    setErr("");
-    setBanner(null);
-
-    try {
-      if (!meta) throw new Error("Token metadata not loaded yet.");
-      const amt = String(amountToken || "").trim();
-      if (!amt) throw new Error("Enter an amount to unstake.");
-
-      const raw = toRawTokenAmount(amt, meta.decimals);
-
-      await executeTransaction({
-        contractId: XP_CONTRACT,
-        method: "unstake",
-        args: { amount_units: raw },
-        deposit: "0",
-        gas: GAS_200_TGAS,
-      });
-
-      setBanner({
-        kind: "success",
-        title: "Unstake submitted",
-        detail: `Amount: ${amt} ${meta.symbol}`,
-      });
-      await refreshAll();
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Unstake failed.");
-      setBanner({
-        kind: "error",
-        title: "Unstake failed",
-        detail: isWalletCancellation(e) ? "User cancelled the action" : (e?.message ? String(e.message) : undefined),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function claimStakeRewards() {
-    if (!signedAccountId) return;
-    if (!callFunction) return;
-
-    setBusy(true);
-    setErr("");
-    setBanner(null);
-
-    try {
-      const sb = await rpcView<StorageBal>(DRIPZ_TOKEN_CONTRACT, "storage_balance_of", {
-        account_id: signedAccountId,
-      });
-      if (sb === null) await registerStorageIfNeeded();
-
-      await executeTransaction({
-        contractId: XP_CONTRACT,
-        method: "claim_stake_rewards",
-        args: {},
-        deposit: "0",
-        gas: GAS_200_TGAS,
-      });
-
-      setBanner({
-        kind: "success",
-        title: "Rewards claim submitted",
-        detail: "Confirm in wallet. Rewards update after finalization.",
-      });
-      await refreshAll();
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Claim failed.");
-      setBanner({
-        kind: "error",
-        title: "Claim failed",
-        detail: isWalletCancellation(e) ? "User cancelled the action" : (e?.message ? String(e.message) : undefined),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function burnDripz(amountToken: string) {
-    if (!callFunction) return;
-
-    setBusy(true);
-    setErr("");
-    setBanner(null);
-
-    try {
-      if (!meta) throw new Error("Token metadata not loaded yet.");
-      const amt = String(amountToken || "").trim();
-      if (!amt) throw new Error("Enter an amount to burn.");
-      if (!/^\d+(\.\d+)?$/.test(amt)) throw new Error("Enter a valid number.");
-
-      const raw = toRawTokenAmount(amt, meta.decimals);
-      const rawBi = bi(raw);
-      if (rawBi <= 0n) throw new Error("Burn amount must be > 0.");
-
-      const balBi = bi(ftBal);
-      if (balBi < rawBi) throw new Error("Insufficient balance to burn that amount.");
-
-      await executeTransaction({
-        contractId: DRIPZ_TOKEN_CONTRACT,
-        method: "ft_burn",
-        args: {
-          amount: raw,
-          memo: "user_burn",
-        },
-        deposit: "1",
-        gas: GAS_100_TGAS,
-      });
-
-      setBanner({
-        kind: "success",
-        title: "Burn submitted",
-        detail: `Amount: ${amt} ${meta.symbol}`,
-      });
-      await refreshAll();
-    } catch (e: any) {
-      console.error(e);
-      setErr(e?.message || "Burn failed.");
-      setBanner({
-        kind: "error",
-        title: "Burn failed",
-        detail: isWalletCancellation(e) ? "User cancelled the action" : (e?.message ? String(e.message) : undefined),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const modalMaxRaw = modal === "unstake" ? stake.your_staked_raw : ftBal;
-  const modalMaxAmount = rawAmountForInput(modalMaxRaw, decimals);
-
-  async function confirmModal() {
-    if (busy) return;
-    setModalError("");
-
-    const amt = String(modalAmount || "").trim();
-    if (!amt) return setModalError("Amount required.");
-    if (!/^\d+(\.\d+)?$/.test(amt)) return setModalError("Enter a valid number.");
-    if (!meta) return setModalError("Token metadata not loaded.");
-    if (amt.split(".")[1]?.length > decimals) return setModalError(`Maximum ${decimals} decimal places.`);
-    const rawAmount = toRawTokenAmount(amt, decimals);
-    if (bi(rawAmount) <= 0n) return setModalError("Enter an amount greater than zero.");
-    if (bi(rawAmount) > bi(modalMaxRaw)) return setModalError("Amount exceeds available balance.");
-
-    const kind = modal;
-    closeModal();
-
-    if (kind === "stake") await stakeDripz(amt);
-    if (kind === "unstake") await unstakeDripz(amt);
-    if (kind === "burn") await burnDripz(amt);
-  }
-
-  return (
-    <div
-      className="drOuter"
-      style={{ "--dripz-bg": `url(${BG_SRC})` } as React.CSSProperties}
-    >
-      <style>{PULSE_CSS + DRIPZ_JP_THEME_CSS}</style>
-      {(banner || err) && typeof document !== "undefined" ? createPortal((
-        <div className="drToastArea" role="status" aria-live="polite">
-          <div className={`drToast ${banner?.kind === "success" ? "drToastSuccess" : banner?.kind === "info" ? "drToastInfo" : ""}`}>
-            <span className="drToastIcon" aria-hidden="true">{banner?.kind === "success" ? "✓" : banner?.kind === "info" ? "ℹ" : "!"}</span>
-            <span>{banner?.kind === "error" ? (banner.detail || banner.title) : banner ? (banner.detail ? `${banner.title} · ${banner.detail}` : banner.title) : err}</span>
-          </div>
-        </div>
-      ), document.body) : null}
-
-      <div className="drInner">
-        <div className="drDashboard">
-        <div className="drCard">
-          <div className="drCardInner">
-            <div className="drRow">
-              <div className="drLabel">Rewards</div>
-            </div>
-
-            <div className="drGrid3">
-              <Stat label="XP Available" value={xpAvailText} />
-              <Stat label="XP Total" value={xpTotalText} />
-              <Stat label="XP Claimed" value={xpClaimedText} />
-            </div>
-
-            <div className="drSep" />
-
-            <div className="drGrid2">
-              <Stat label="Stage" value={stageText} />
-              <Stat label="Pool" value={<DripzInline value={poolRemainingNum} />} />
-            </div>
-
-            <div className="drSep" />
-
-            <div className="drGrid2">
-              <Stat
-                label="Claimed"
-                value={
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <DripzInline value={stageClaimedLine} />
-                  </div>
-                }
-              />
-              <Stat label="Remaining" value={<DripzInline value={stageRemainingNum} />} />
-            </div>
-
-            <div style={{ marginTop: 10 }}>
-              <div className="drMini" style={{ marginBottom: 6 }}>
-                Stage Progress: <b>{stagePct.text}</b>
-              </div>
-              <div className="drProgWrap">
-                <div className="drProgFill" style={{ width: `${stagePct.ratio01 * 100}%` }} />
-              </div>
-            </div>
-
-            <div style={{ marginTop: 12 }}>
-              <div className="drMini" style={{ marginBottom: 6 }}>
-                Overall Pool Progress: <b>{poolPct.text}</b>
-              </div>
-
-              <div style={{ marginBottom: 8 }}>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <DripzInline value={overallClaimedLine} />
-                </div>
-              </div>
-
-              <div className="drProgWrap">
-                <div
-                  className="drProgFillSoft"
-                  style={{ width: `${poolPct.ratio01 * 100}%` }}
-                />
-              </div>
-            </div>
-
-            <div className="drActions">
-              <button
-                className="drBtn"
-                disabled={busy || loading || !signedAccountId || !callFunction}
-                onClick={convertMaxXpToDripz}
-                title="Convert all available XP into DRIPZ (stage-based rate)"
-              >
-                Convert
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="drCard">
-          <div className="drCardInner">
-            <div className="drRow">
-              <div className="drLabel">$DRIPZ</div>
-            </div>
-
-            <div className="drGrid3">
-              <Stat label="Balance" value={<DripzInline value={balNumText} />} />
-              <Stat label="Supply" value={<DripzInline value={supplyNumText} />} />
-              <Stat label="Storage" value={isRegistered ? "Registered" : "Not registered"} />
-            </div>
-
-            <div className="drActions">
-              {!isRegistered ? (
-                <button
-                  className="drBtn"
-                  disabled={busy || loading || !signedAccountId || !callFunction}
-                  onClick={registerStorageIfNeeded}
-                  title="Register storage on the DRIPZ token contract so you can receive transfers"
-                >
-                  Register Storage
-                </button>
-              ) : null}
-
-              <button
-                className="drBtn"
-                disabled={busy || loading || !meta || !callFunction}
-                onClick={() => openModal("burn")}
-                title="Burn DRIPZ (calls token contract ft_burn). This permanently reduces your balance and total supply."
-              >
-                Burn
-              </button>
-            </div>
-
-            {!isRegistered ? (
-              <div className="drMini" style={{ marginTop: 10 }}>
-                Storage needed to receive {symbol}. Minimum deposit:
-                <span style={{ marginLeft: 8 }}>
-                  <NearInline value={yoctoToNear4(storageMin)} />
-                </span>
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="drCard">
-          <div className="drCardInner">
-            <div className="drRow">
-              <div className="drLabel">Staking</div>
-            </div>
-
-            <div className="drGrid3">
-              <Stat label="TVL" value={<DripzInline value={stake.total_staked_display} />} />
-              <Stat label="Staked" value={<DripzInline value={stake.your_staked_display} />} />
-              <Stat
-                label="Pending"
-                value={<DripzInline value={stake.your_rewards_display} />}
-              />
-            </div>
-
-            <div className="drActions">
-              <button
-                className="drBtn"
-                disabled={busy || loading || !meta || !callFunction}
-                onClick={() => openModal("stake")}
-                title="Stake DRIPZ (uses ft_transfer_call to XP contract)"
-              >
-                Stake
-              </button>
-
-              <button
-                className="drBtn"
-                disabled={busy || loading || !meta || !callFunction}
-                onClick={() => openModal("unstake")}
-                title="Unstake DRIPZ (calls XP contract)"
-              >
-                Unstake
-              </button>
-
-              <button
-                className="drBtn"
-                disabled={busy || loading || !signedAccountId || !callFunction}
-                onClick={claimStakeRewards}
-                title="Claim staking rewards (paid from the reward pool)"
-              >
-                Claim
-              </button>
-            </div>
-          </div>
-        </div>
-        </div>
-      </div>
-
-      {modal !== "none" ? (
-        <div className="drModalBack" onMouseDown={closeModal}>
-          <div className="drModal" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="drModalInner">
-              <div className="drModalTop">
-                <div className="drModalTitle">
-                  {modal === "stake"
-                    ? `Stake ${symbol}`
-                    : modal === "unstake"
-                    ? `Unstake ${symbol}`
-                    : `Burn ${symbol}`}
-                </div>
-                <button className="drModalClose" onClick={closeModal}>
-                  ✕
-                </button>
-              </div>
-
-              <div className="drInputRow">
-                <div className="drAmountField">
-                  <img className="drAmountToken" src={DRIPZ_SRC} alt="" aria-hidden="true" draggable={false} />
-                  <input
-                    className="drInput"
-                    value={modalAmount}
-                    onChange={(e) => { setModalAmount(e.target.value); setModalError(""); }}
-                    placeholder="0.00"
-                    inputMode="decimal"
-                    aria-label={`${symbol} amount`}
-                  />
-                  <button
-                    type="button"
-                    className="drMaxPill"
-                    disabled={busy || bi(modalMaxRaw) <= 0n}
-                    onClick={() => { setModalAmount(modalMaxAmount); setModalError(""); }}
-                    title={modal === "unstake" ? "Use staked amount rounded down to two decimals" : "Use wallet balance rounded down to two decimals"}
-                  >MAX</button>
-                </div>
-
-                <div className="drActions">
-                  <button className="drBtn" disabled={busy} onClick={confirmModal}>
-                    Confirm
-                  </button>
-                  <button className="drBtn" disabled={busy} onClick={closeModal}>
-                    Cancel
-                  </button>
-                </div>
-
-                {modalError ? <div className="drModalErr">{modalError}</div> : null}
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
+  const recoveryNotice=unresolved?<div className="drxNotice" role="status"><span>Previous wallet transaction needs review.</span><button type="button" disabled={inFlight||!!busy||reviewing} onClick={()=>void reviewTransaction()}>{reviewing?"Checking…":"Check status"}</button></div>:null;
+  function confirm(){if(lock.current)return;playSound("uiClick");try{if(modal!=="stake"&&modal!=="unstake"&&modal!=="burn")return;const raw=parseAmount(input);if(raw>modalMax)throw Error("Amount exceeds available balance.");void act(modal,raw);}catch(e){feedback("uiError");showNotice("error",e instanceof Error?e.message:"Invalid amount");}}
+  const viewAmount=(n:bigint|undefined)=>n===undefined?"—":format(n,6,6);
+  const burnt=s?estimatedBurned(s.supply):null;
+  const amountModal=modal==="stake"||modal==="unstake"||modal==="burn";
+  const modalTitle=modal==="convert"?"Convert XP":modal==="staking"?"Staking":modal==="distribution"?"Distribution":modal==="burn"?"Burn $DRIPZ":modal==="unstake"?"Unstake $DRIPZ":"Stake $DRIPZ";
+  return <div ref={outer} className="drxOuter" data-dripz-weather-region="page" style={{"--drx-bg":`url(${BG})`} as CSSProperties}><style>{CSS}</style><SeasonalBackdrop /><main className="drxMain" data-dripz-weather-content>
+    <section data-dripz-weather-surface="token-overview" className="drxOverview" aria-label="Token overview">
+      <Metric label="Total supply">{token(s?.supply)}</Metric>
+      <Metric label="Estimated burned">{token(burnt??undefined)}<small className="drxBurnNote">{!s?"Awaiting mint data":burnt===null?"Supply exceeds original baseline":s.mintingEnabled?"Net supply change · minting enabled":"Based on 1M initial supply"}</small></Metric>
+    </section>
+    <section data-dripz-weather-surface="token-balance" className="drxBalance"><div><span className="drxLabel">Balance</span><Token value={wallet?viewAmount(s?.balance):"—"} large/><small>{wallet?`${wallet.toBase58().slice(0,6)}…${wallet.toBase58().slice(-5)}`:"Connect your wallet to manage tokens"}</small></div><button className="drxDanger" disabled={disabled||!s?.balance} onClick={()=>open("burn")}><Icon kind="burn"/> Burn</button></section>
+    <nav data-dripz-weather-surface="token-actions" className="drxNav" aria-label="Token actions">
+      {([ ["convert","Convert","XP to $DRIPZ","convert"], ["staking","Staking","Manage tokens & rewards","stake"], ["distribution","Distribution","Reward pool & stages","distribution"] ] as const).map(([id,label,detail,icon])=><button type="button" key={id} disabled={!!busy||reviewing} onClick={()=>open(id)}><span className="drxIcon"><Icon kind={icon}/></span><span><strong>{label}</strong><small>{detail}</small></span><Icon kind="arrow"/></button>)}
+    </nav>
+    {wallet&&s&&!s.ataExists&&<button className="drxRegister" disabled={disabled} onClick={()=>{playSound("uiClick");void act("register");}}>{busy==="register"?"Creating…":"Create token account"}</button>}
+    {!modal&&recoveryNotice}
+    {stale&&!error&&!loading&&<div className="drxNotice" role="status"><span>Balances need refreshing.</span><button type="button" disabled={!!busy||reviewing} onClick={()=>void refresh(true,true)}>Refresh</button></div>}
+    {loading&&<div className="drxStatus" role="status"><span className="drxSpinner"/> {s?"Updating balances…":"Loading on-chain balances…"}</div>}
+    {error&&<div className="drxNotice" role="status"><span>{error} {s?"Showing last loaded values. Actions disabled until refreshed.":""}</span><button type="button" onClick={()=>{playSound("uiClick");void refresh(true,true);}} disabled={loading||!!busy}>Retry</button></div>}
+    <footer className="drxFooter"></footer>
+  </main>{modal&&typeof document!=="undefined"&&createPortal(<div className="drxOverlay" onMouseDown={e=>{if(e.target===e.currentTarget&&!lock.current){playSound("uiClick");setModal(null);}}}><div className="drxDialog" data-dripz-weather-region="panel" data-dripz-weather-position="relative" ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="drx-dialog-title">
+      <SeasonalBackdrop mode="panel" /><div data-dripz-weather-surface="token-dialog-header" className="drxHead"><span className="drxIcon"><Icon kind={modal==="burn"?"burn":modal==="convert"?"convert":modal==="distribution"?"distribution":"stake"}/></span><h2 id="drx-dialog-title">{modalTitle}</h2><button className="drxClose" type="button" aria-label="Close" disabled={!!busy} onClick={()=>{playSound("uiClick");setModal(null);}}><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+      {modal==="convert"&&<><div className="drxExchange"><div><span>Available XP</span><strong>{wallet&&p?format(available,6,6):"—"}<small> XP</small></strong></div><span className="drxArrow"><Icon kind="arrow"/></span><div><span>Estimated receive</span><strong><Token value={wallet&&quote?format(quote.tokens,6,6):"—"}/></strong></div></div><div className="drxMetrics"><Metric label="Lifetime XP">{wallet&&p?format(p.totalXp,6,6):"—"}</Metric><Metric label="Converted XP">{wallet&&p?format(p.spentXp,6,6):"—"}</Metric></div>{quote&&wallet&&quote.tokens>0n&&<div className="drxQuote"><span>Minimum receive <Token value={exact(quote.minimum)}/></span><span>Estimated XP used: {format(quote.spent,6,6)}</span>{quote.remaining>0n&&<span>Estimated XP remaining: {format(quote.remaining,6,6)}</span>}</div>}<button className="drxPrimary" disabled={disabled||!quote||quote.tokens===0n||!!((s?.paused??0)&8)} onClick={()=>{playSound("uiClick");void act("convert");}}>{busy==="convert"?"Confirming conversion…":"Convert all XP"}<Icon kind="arrow"/></button><p className="drxNote">{s&&(s.paused&8)?"Conversions paused.":""}</p></>}
+      {modal==="staking"&&<><div className="drxStakeBalance"><span>Your staked balance</span><Token value={wallet?viewAmount(p?.staked):"—"} large/></div><div className="drxMetrics"><Metric label="Estimated claimable">{token(wallet&&s?pending:undefined)}</Metric><Metric label="Network staked">{token(r?.totalStaked)}</Metric></div><div className="drxRate"><span>Configured daily rate</span><b>{r?(stage<5&&r.funded>r.allocated?format(r.rates[stage],2,2) : "0") : "—"}{r?"%":""}</b></div><div className="drxButtons"><button className="drxPrimary" disabled={disabled||!s?.balance||!!((s?.paused??0)&16)} onClick={()=>open("stake")}>Stake</button><button disabled={disabled||!p?.staked} onClick={()=>open("unstake")}>Unstake</button></div><button className="drxClaim" disabled={disabled||pending===0n} onClick={()=>{playSound("uiClick");void act("claim");}}>{busy==="claim"?"Claiming…":"Claim staking rewards"}<Icon kind="arrow"/></button><p className="drxNote"></p></>}
+      {modal==="distribution"&&<><div className="drxStageBadge">{r?stage===5?"Complete":`Stage ${stage+1} / 5`:"Awaiting pool data"}</div><div className="drxStages">{[0,1,2,3,4].map(i=>{const allocated=r?min(r.cap,r.allocated>r.cap*BigInt(i)?r.allocated-r.cap*BigInt(i):0n):0n;return <div key={i} className={`drxStage ${r&&i===stage?"drxStageActive":""} ${r&&i<stage?"drxStageDone":""}`}><span>{r&&i<stage?<Icon kind="check"/>:String(i+1).padStart(2,"0")}</span><div><b>Stage {i+1}</b><small>{r?`${format(r.cost[i]*1000n)} XP / DRIPZ · ${format(r.rates[i],2,2)}% daily`:"—"}</small></div><div className="drxStageTrack"><i style={{width:`${r?percent(allocated,r.cap):0}%`}}/></div></div>;})}</div><Progress label="Overall allocation" value={r?percent(r.allocated,r.cap*5n):0} detail={r?`${format(r.allocated)} / ${format(r.cap*5n)} DRIPZ allocated`:"Awaiting pool data"}/><div className="drxMetrics"><Metric label="Funded pool remaining">{token(r?r.funded-r.allocated:undefined)}</Metric><Metric label="Current stage remaining">{token(r?stage===5?0n:r.cap-r.allocated%r.cap:undefined)}</Metric></div><p className="drxNote"></p></>}
+      {amountModal&&<>
+        <p className="drxNote">{modal==="burn"?"Burning permanently removes tokens from your wallet and reduces supply. This cannot be undone.":""}</p>
+        <div className="drxAmountLabel"><span>Available</span><Token value={exact(modalMax)}/></div>
+        <div className="drxAmount"><img src={LOGO} alt="DRIPZ"/><input aria-label="Token amount" value={input} onChange={e=>{const next=normalizeDripzAmount(e.target.value);if(next!==null){setInput(next);}}} placeholder="0.00" inputMode="decimal" disabled={!!busy} maxLength={32}/><button type="button" disabled={!!busy||modalMax===0n} onClick={()=>{playSound("uiClick");setInput(exact(modalMax));}}>MAX</button></div>
+        <button className={modal==="burn"?"drxDanger":"drxPrimary"} disabled={disabled||!input||!!(modal==="stake"&&((s?.paused??0)&16))} onClick={confirm}>{busy?"Confirming…":modal==="burn"?"Permanently burn tokens":`Confirm ${modal}`}</button>
+        {modal!=="burn"&&<button type="button" disabled={!!busy} onClick={()=>open("staking")}>Back to staking</button>}
+      </>}
+      {recoveryNotice}
+      {stale&&!error&&<div className="drxNotice" role="status"><span>Balances need refreshing.</span><button type="button" disabled={loading||!!busy||reviewing} onClick={()=>void refresh(true,true)}>Refresh</button></div>}
+      {error&&<div className="drxNote" role="status">{error}<button type="button" disabled={loading||!!busy} onClick={()=>{playSound("uiClick");void refresh(true,true);}}>Retry</button></div>}
+      {!wallet&&modal!=="distribution"&&<p className="drxNote">Connect your wallet to use this feature.</p>}
+    </div></div>,document.body)}</div>;
 }
+const CSS = `
+.drxOuter{--drx-space:calc(100dvh - 70px);position:relative;isolation:isolate;height:var(--drx-space);min-height:0;width:100%;box-sizing:border-box;padding:clamp(10px,2vh,22px) clamp(10px,2vw,24px);background:#080b13;color:#f2f3f8;display:flex;justify-content:center;align-items:flex-start;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.drxOuter:before,.drxOuter:after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none}.drxOuter:before{background:var(--drx-bg) center/cover no-repeat}.drxOuter:after{background:linear-gradient(180deg,rgba(5,9,20,.34),rgba(5,9,20,.68))}
+.drxMain,.drxDialog{font-family:inherit;font-variant-numeric:tabular-nums;color:#f2f3f8}.drxMain *, .drxDialog *{box-sizing:border-box}.drxMain{width:min(100%,760px);min-width:0;display:flex;flex-direction:column;gap:12px;margin-block:auto;flex:none}
+.drxOverview,.drxBalance,.drxNav>button,.drxNotice{background:linear-gradient(135deg,rgba(29,36,55,.68),rgba(12,17,30,.72));border:1px solid rgba(193,207,239,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.055),0 14px 35px rgba(0,0,0,.22);backdrop-filter:blur(18px) saturate(125%);-webkit-backdrop-filter:blur(18px) saturate(125%)}
+.drxOverview{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:18px 10px;border-radius:24px;animation:drxAppear .35s ease-out both}.drxOverview>.drxMetric{padding:3px 18px;background:none;border:none;border-radius:0}.drxOverview>.drxMetric+.drxMetric{border-left:1px solid rgba(192,207,239,.13)}.drxOverview .drxMetric>strong{font-size:clamp(17px,3vw,27px);display:flex;flex-direction:column;gap:5px}.drxBurnNote{display:block;font-size:10px;color:#a4aec3;font-weight:500;line-height:1.35}
+.drxBalance{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:20px 24px;border-radius:24px;animation:drxAppear .42s ease-out both}.drxBalance>div{min-width:0;display:flex;flex-direction:column;gap:7px}.drxLabel,.drxBalance small{font-size:12px;color:#adb8ce}.drxBalance small{font-size:11px;overflow-wrap:anywhere}.drxToken{display:inline-flex;align-items:center;gap:7px;max-width:100%;min-width:0;vertical-align:middle}.drxToken img{width:18px;height:18px;object-fit:contain;flex:none}.drxToken>span{overflow-wrap:anywhere;min-width:0}.drxTokenLarge{font-size:clamp(22px,4vw,32px);letter-spacing:-.03em;font-weight:850}.drxTokenLarge img{width:28px;height:28px}
+.drxMain button,.drxDialog button{appearance:none;font:inherit;font-size:13px;font-weight:750;cursor:pointer;color:#eff2fa;border:1px solid rgba(185,198,225,.22);border-radius:999px;background:rgba(164,180,217,.09);padding:9px 17px;min-height:40px;transition:background .18s,border-color .18s,transform .18s;max-width:100%;line-height:1.3}.drxMain button:hover:not(:disabled),.drxDialog button:hover:not(:disabled){background:rgba(177,191,222,.18);border-color:rgba(190,205,238,.42)}.drxMain button:active:not(:disabled),.drxDialog button:active:not(:disabled){transform:translateY(1px)}.drxMain button:disabled,.drxDialog button:disabled{opacity:.4;cursor:not-allowed}.drxMain button:focus-visible,.drxMain a:focus-visible,.drxDialog button:focus-visible{outline:2px solid #c6d4e9;outline-offset:3px}.drxMain .drxDanger,.drxDialog .drxDanger{display:flex;justify-content:center;align-items:center;gap:7px;background:rgba(155,70,84,.12);border-color:rgba(222,139,151,.3);color:#f4b9c0}.drxMain .drxDanger:hover:not(:disabled),.drxDialog .drxDanger:hover:not(:disabled){background:rgba(155,70,84,.23);border-color:#d58d97}.drxDanger svg{width:16px;height:16px;flex:none}
+.drxNav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.drxNav>button{display:flex;align-items:center;text-align:left;gap:10px;position:relative;padding:10px 13px;min-width:0;min-height:67px;border-radius:999px;animation:drxAppear .48s ease-out both}.drxNav>button>span:nth-child(2){display:flex;flex:1;flex-direction:column;gap:4px;min-width:0}.drxNav strong{font-size:14px;color:#f0f2fa;letter-spacing:-.02em}.drxNav small{font-size:10px;color:#aab5ca;font-weight:500;line-height:1.3}.drxNav>button>svg{width:15px;height:15px;flex:none;color:#aab6cb}.drxIcon{display:grid;place-items:center;flex:none;width:37px;height:37px;background:rgba(175,191,224,.08);border:1px solid rgba(185,198,225,.15);color:#c0cce4;border-radius:50%}.drxIcon svg{width:19px;height:19px}
+.drxRegister{align-self:center}.drxFooter{text-align:center;font-size:10px;color:#9ca9bf;padding:3px}.drxStatus{font-size:12px;display:flex;align-items:center;justify-content:center;gap:8px;color:#b7c3d8}.drxSpinner{width:13px;height:13px;border:2px solid rgba(190,204,230,.2);border-top-color:#c0cce4;border-radius:50%;animation:drxSpin .7s linear infinite}.drxNotice{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;border-radius:18px;font-size:12px;overflow-wrap:anywhere}.drxNotice a{color:#cfdbf3}.drxNotice button{min-height:30px;padding:4px 12px;flex:none}.drxError,.drxDialogError{color:#f4b4bf}.drxSuccess{color:#b0dec8;border-color:rgba(128,181,160,.2)}
+.drxOverlay{position:fixed;inset:0;z-index:100000;display:flex;align-items:flex-start;justify-content:center;background:rgba(3,6,13,.65);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);padding:12px;box-sizing:border-box;color:#f1f0f6;overflow:auto;overscroll-behavior:contain}.drxDialog{width:min(470px,100%);flex:none;max-height:calc(var(--drx-modal-space,100dvh) - 24px);overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;display:flex;flex-direction:column;gap:12px;padding:19px;margin-block:auto;border:1px solid rgba(201,215,244,.21);background:linear-gradient(145deg,rgba(33,41,62,.88),rgba(12,17,30,.92));backdrop-filter:blur(24px) saturate(130%);-webkit-backdrop-filter:blur(24px) saturate(130%);border-radius:25px;box-shadow:inset 0 1px 0 rgba(255,255,255,.07),0 26px 90px rgba(0,0,0,.48);outline:none;animation:drxAppear .22s ease-out both;scrollbar-width:thin}.drxDialog>*{flex-shrink:0}.drxHead{display:flex;align-items:center;gap:10px}.drxHead h2{margin:0;flex:1;font-size:19px;letter-spacing:-.025em}.drxDialog .drxClose{display:flex;align-items:center;justify-content:center;width:34px;height:34px;min-height:34px;min-width:34px;padding:0;flex:none;border-radius:50%;line-height:1;box-sizing:border-box}.drxDialog .drxClose svg{display:block;width:18px;height:18px;flex:none}
+.drxMetric{display:flex;flex-direction:column;gap:6px;background:rgba(7,12,23,.29);border:1px solid rgba(185,198,225,.11);border-radius:15px;padding:11px;min-width:0}.drxMetric>span{font-size:11px;font-weight:650;color:#adb9cf}.drxMetric>strong{font-size:15px;min-width:0;overflow-wrap:anywhere}.drxMetrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.drxExchange{display:grid;grid-template-columns:minmax(0,1fr) 24px minmax(0,1fr);align-items:center;gap:8px;padding:13px 11px;background:rgba(7,12,23,.35);border:1px solid rgba(185,198,225,.13);border-radius:16px}.drxExchange>div{display:flex;flex-direction:column;gap:7px;min-width:0}.drxExchange>div>span,.drxStakeBalance>span:first-child{font-size:11px;color:#adb9cf}.drxExchange strong{font-size:18px;overflow-wrap:anywhere;min-width:0}.drxExchange strong small{font-size:11px;color:#adb9cf}.drxArrow{display:grid;place-items:center;color:#b9c6df}.drxQuote{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#b5bfd1}.drxQuote>span:first-child,.drxRate,.drxProgress>div:first-child{display:flex;align-items:center;justify-content:space-between;gap:8px}.drxDialog .drxPrimary{background:linear-gradient(110deg,rgba(102,117,158,.68),rgba(72,87,126,.75));border-color:rgba(191,207,242,.3);color:#fff;display:flex;align-items:center;justify-content:center;gap:8px}.drxDialog .drxPrimary:hover:not(:disabled){background:linear-gradient(110deg,rgba(125,143,186,.75),rgba(87,104,148,.8))}.drxNote{margin:0;font-size:11px;line-height:1.45;color:#b0bdd1}.drxStakeBalance{padding:13px;background:rgba(7,12,23,.35);border:1px solid rgba(185,198,225,.13);border-radius:16px;display:flex;flex-direction:column;gap:7px}.drxRate{font-size:12px;color:#b4bed0}.drxRate b{color:#eeeef5}.drxButtons{display:grid;grid-template-columns:1fr 1fr;gap:9px}.drxClaim{display:flex;align-items:center;justify-content:center;gap:8px}
+.drxStageBadge{font-size:12px;color:#c1cce2}.drxStages{display:flex;flex-direction:column;gap:5px}.drxStage{display:grid;grid-template-columns:26px minmax(0,1fr) 42px;align-items:center;gap:8px;padding:7px;border:1px solid rgba(185,198,225,.11);border-radius:12px;background:rgba(7,12,23,.24)}.drxStage>span{display:grid;place-items:center;border-radius:50%;height:26px;background:rgba(185,198,225,.1);color:#c0cce2;font-size:11px;font-weight:800}.drxStage>span svg{width:15px;height:15px}.drxStage>div:nth-child(2){display:flex;flex-direction:column;gap:3px;min-width:0}.drxStage b{font-size:12px}.drxStage small{font-size:10px;color:#aebbd0;overflow-wrap:anywhere}.drxStageActive{border-color:rgba(185,198,225,.4);background:rgba(185,198,225,.075)}.drxStageActive>span{background:rgba(133,153,197,.45);color:#fff}.drxStageDone>span{color:#b0dec8}.drxStageTrack,.drxTrack{height:5px;overflow:hidden;background:rgba(255,255,255,.09);border-radius:999px}.drxStageTrack i,.drxTrack i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#788cae,#becbe2)}.drxProgress{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#c6d0e2}.drxProgress small{font-size:11px;color:#a9b7cc}.drxTrack{height:7px}
+.drxAmountLabel{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:#b6c2d5}.drxAmount{display:flex;align-items:center;gap:10px;border:1px solid rgba(177,193,220,.22);background:rgba(5,10,20,.38);border-radius:999px;padding:9px 12px;box-shadow:none;transition:border-color .18s,background .18s}.drxAmount:focus-within{border-color:rgba(198,214,237,.52);background:rgba(5,10,20,.48);box-shadow:none}.drxAmount img{width:23px;height:23px;object-fit:contain;flex:none}.drxDialog .drxAmount input,.drxDialog .drxAmount input:focus,.drxDialog .drxAmount input:focus-visible{appearance:none;min-width:0;width:100%;background:transparent!important;border:0!important;box-shadow:none!important;outline:0!important;filter:none!important;font:inherit;font-size:21px;line-height:1.35;color:#f5f7fb;padding:0;margin:0;caret-color:#e1e9f8}.drxDialog .drxAmount input::placeholder{color:#8492ab}.drxAmount button{min-height:29px;padding:5px 12px;font-size:11px;flex:none}.drxDialogError{font-size:12px;line-height:1.4;overflow-wrap:anywhere}.drxDialogError button{margin-left:8px}
+@keyframes drxSpin{to{transform:rotate(360deg)}}@keyframes drxAppear{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:650px){.drxMain{gap:10px}.drxOverview{padding:14px 3px;border-radius:20px}.drxOverview>.drxMetric{padding:3px 10px}.drxOverview .drxMetric>strong{font-size:clamp(14px,4vw,21px)}.drxBalance{padding:15px;border-radius:20px}.drxNav{gap:7px}.drxNav>button{flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:5px;min-height:76px;padding:9px 5px}.drxNav>button>span:nth-child(2){flex:none}.drxNav strong{font-size:12px}.drxNav small,.drxNav>button>svg{display:none}.drxNav .drxIcon{width:30px;height:30px}.drxNav .drxIcon svg{width:17px;height:17px}.drxDialog{padding:15px;gap:10px}.drxDialog .drxMetric{padding:9px}.drxDialog .drxToken{gap:5px}.drxDialog .drxToken img{width:15px;height:15px}.drxDialog .drxTokenLarge img{width:23px;height:23px}.drxExchange strong{font-size:16px}}
+@media(max-height:720px){.drxOuter{padding-block:10px}.drxMain{gap:9px}.drxOverview{padding-block:12px}.drxBalance{padding-block:13px}.drxDialog{gap:9px;padding:15px}.drxStages{gap:4px}.drxStage{padding:5px 7px}.drxStage>span{height:24px}.drxDialog .drxMetric{padding:8px 10px}.drxProgress{gap:4px}.drxDialog .drxNote{line-height:1.35}}
+@media(max-height:560px){.drxOuter{padding-block:6px}.drxMain{gap:6px}.drxOverview{padding-block:9px}.drxBalance{padding-block:9px}.drxNav>button{min-height:53px}.drxFooter{padding:1px}.drxOverlay{padding:7px}.drxDialog{max-height:calc(var(--drx-modal-space,100dvh) - 14px);gap:7px;padding:12px}.drxStage{padding:4px 6px}.drxStage>span{height:22px}.drxDialog .drxMetric{gap:3px;padding:7px}.drxHead h2{font-size:17px}}
+@media(prefers-reduced-motion:reduce){.drxOuter *,.drxDialog,.drxDialog *{animation:none!important;transition:none!important}}
+`;

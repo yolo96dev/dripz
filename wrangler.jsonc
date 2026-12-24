@@ -1,15 +1,8 @@
 {
-  "name": "dripz",
+  "name": "dripz-mainnet",
   "compatibility_date": "2026-01-03",
   "main": "worker/index.js",
-  "assets": { 
-    "directory": "./dist", 
-    "binding": "ASSETS" 
-  },
-  "routes": [
-    {
-      "pattern": "dripz.win",
-      "custom_domain": true
-    }
-  ]
+  "assets": { "directory": "./dist", "binding": "ASSETS" },
+  "workers_dev": false,
+  "routes": []
 }

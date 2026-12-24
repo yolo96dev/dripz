@@ -1,0 +1,26 @@
+import { playEffect } from './engine';
+import { entry as jpEntry } from './jackpot/entry';
+import { timerEnd as jpTimerEnd } from './jackpot/timerEnd';
+import { waiting as jpWaiting } from './jackpot/waiting';
+import { starting as jpStarting } from './jackpot/starting';
+import { spinning as jpSpinning } from './jackpot/spinning';
+import { landing as jpLanding } from './jackpot/landing';
+import { counter as jpCounter } from './jackpot/counter';
+import { winner as jpWinner } from './jackpot/winner';
+import { click as uiClick } from './ui/click';
+import { success as uiSuccess } from './ui/success';
+import { error as uiError } from './ui/error';
+import { countdownTick as jpCountdownTick } from './jackpot/countdownTick';
+import { send as chatSend } from './chat/send';
+import { receive as chatReceive } from './chat/receive';
+import { swoosh as cfSwoosh } from './coinflip/swoosh';
+import { flip as cfFlip } from './coinflip/flip';
+import { landing as cfLand } from './coinflip/landing';
+import { win as cfWin } from './coinflip/win';
+import { loss as cfLoss } from './coinflip/loss';
+import { waiting as cfWaiting } from './coinflip/waiting';
+const effects = { jpEntry, jpTimerEnd, jpWaiting, jpStarting, jpSpinning, jpLanding, jpWinner, jpCounter, uiClick, uiSuccess, uiError, chatSend, chatReceive, jpCountdownTick, cfSwoosh, cfFlip, cfLand, cfWin, cfLoss, cfWaiting };
+export type SoundName = keyof typeof effects;
+export function playSound(name: SoundName) { playEffect(effects[name]); }
+export { installAudioUnlock, unlockAudio, setAudioSettings } from './engine';
+export { getSoundSettings } from './settings';

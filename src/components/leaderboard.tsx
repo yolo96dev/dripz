@@ -1,138 +1,73 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
+
+
+import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
+import { playSound, unlockAudio } from "@/audio";
+import { notify } from "../notifications/index";
 import type { CSSProperties } from "react";
-import { useWalletSelector } from "@near-wallet-selector/react-hook";
+import { asBig } from "@/solana/client";
+import { cachedRounds } from "@/solana/actions";
+import { sharedSolPrice, type SolPrice } from "@/solana/sharedSolPrice";
+import { safeProfileImage } from "@/lib/jackpotSafety";
+import { createLeaderboardReadCache, validateRows, rankRows, metricLamports, isFresh, LEADERBOARD_POLL_MS, LEADERBOARD_CACHE_MS, LEADERBOARD_STALE_MS, LEADERBOARD_PROFILE_DEBOUNCE_MS, MIN_REFRESH_GAP_MS, type Row, type Mode } from "@/lib/leaderboardSafety";
+import { playerRows, xpView, statsFor } from "@/solana/restored";
+import { useConnection } from "@solana/wallet-adapter-react";
+import PlayerProfilePopup from "@/components/PlayerProfilePopup";
 import DripzImg from "@/assets/dripz.png";
-import NearLogo from "@/assets/near2.png";
+import SolanaLogo from "@/assets/solana.png";
 import BgImg from "@/assets/bg.png";
 
 const DRIPZ_FALLBACK_SRC = (DripzImg as any)?.src ?? (DripzImg as any);
-const NEAR_SRC = (NearLogo as any)?.src ?? (NearLogo as any);
+const SOLANA_SRC = (SolanaLogo as any)?.src ?? (SolanaLogo as any);
 const BG_SRC = (BgImg as any)?.src ?? (BgImg as any);
 
-interface WalletSelectorHook {
-  viewFunction: (params: {
-    contractId: string;
-    method: string;
-    args?: Record<string, unknown>;
-  }) => Promise<any>;
+const LEADERBOARD_DRIP_SHAPES = [
+  "M0 0H120V16Q114 7 108 16C102 24 110 33 103 34S100 12 92 13Q83 10 79 19T70 18Q63 5 54 14C46 22 52 38 44 38S41 13 30 14Q20 9 17 23T9 23L0 16Z",
+  "M0 0H120V12Q108 8 96 19T72 23Q61 23 53 15T29 13Q14 22 0 18Z",
+  "M0 0H120V20Q111 7 106 18T97 22Q90 7 81 14C72 20 78 39 69 39S68 13 57 13Q47 8 42 20T32 23Q25 8 17 16T8 30L0 17Z",
+  "M0 0H120V16Q112 9 106 19T94 21Q86 10 78 20T64 29Q57 29 56 19T39 15Q32 23 24 19T12 14L0 23Z",
+  "M0 0H120V24Q112 10 104 20T90 28Q83 28 81 18T64 16Q54 33 43 22T25 15Q13 33 6 21L0 17Z M13 6a6 4 0 1 0 12 0a6 4 0 1 0 -12 0 M70 6a7 4 0 1 0 14 0a7 4 0 1 0 -14 0"
+] as const;
+
+function LeaderboardSignatureDrip({ shape }: { shape: 0 | 2 | 4 }) {
+  const id = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const path = LEADERBOARD_DRIP_SHAPES[shape];
+  return (
+    <svg className="leaderboardSignatureDrip" viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id={`${id}-shade`} x1="0" y1="0" x2="0" y2="1">
+          <stop stopColor="#fff" stopOpacity=".76"/><stop offset=".09" stopColor="#fff" stopOpacity=".22"/><stop offset=".24" stopColor="#000" stopOpacity=".36"/><stop offset=".44" stopColor="#fff" stopOpacity=".08"/><stop offset=".78" stopColor="#000" stopOpacity=".48"/><stop offset=".94" stopColor="#fff" stopOpacity=".2"/><stop offset="1" stopColor="#fff" stopOpacity=".65"/>
+        </linearGradient>
+        <linearGradient id={`${id}-rim`} x1="0" y1="0" x2="0" y2="1"><stop stopColor="#fff"/><stop offset=".35" stopColor="#fff" stopOpacity=".25"/><stop offset=".8" stopColor="#fff" stopOpacity=".65"/><stop offset="1" stopColor="#fff"/></linearGradient>
+      </defs>
+      <path d={path} fill="currentColor" fillRule="evenodd" stroke="#060510" strokeOpacity=".8" strokeWidth="3" transform="translate(0 1.6)"/>
+      <path d={path} fill="currentColor" fillRule="evenodd"/>
+      <path d={path} fill={`url(#${id}-shade)`} fillRule="evenodd" stroke={`url(#${id}-rim)`} strokeWidth="1.5" strokeLinejoin="round"/>
+      <path d={path} fill="none" stroke="#fff" strokeOpacity=".42" strokeWidth=".65" transform="translate(0 -.65)"/>
+      <path d="M4 5C15 1 24 5 36 3S60 1 74 4 101 1 116 5" stroke="#fff" strokeOpacity=".87" strokeWidth="2.2" fill="none" strokeLinecap="round"/>
+      <path d="M8 8Q21 4 32 7M82 7Q98 4 110 8" stroke="#fff" strokeOpacity=".35" strokeWidth="1.5" fill="none" strokeLinecap="round"/>
+    </svg>
+  );
 }
 
-type ProfileView =
-  | {
-      account_id: string;
-      username: string;
-      pfp_url: string;
-      pfp_hash?: string;
-      updated_at_ns: string;
-    }
-  | null;
+const LAMPORTS_PER_SOL_BIGINT = 1_000_000_000n;
 
-type PlayerXPView = {
-  player: string;
-  xp_milli: string;
-  xp: string;
-  level: string;
-};
-
-type PlayerStatsView = {
-  total_wagered_yocto: string;
-  highest_payout_yocto: string;
-  pnl_yocto: string;
-};
-
-type ProfileStatsState = {
-  totalWager: number;
-  highestWin: number;
-  pnl: number;
-};
-
-type Mode = "wagered" | "win" | "pnl";
-
-type Row = {
-  account_id: string;
-  username: string;
-  pfp_url: string | null;
-  level: number;
-
-  total_wagered_yocto: string;
-  biggest_win_yocto: string;
-  pnl_yocto: string;
-};
-
-const PROFILE_CONTRACT = "dripzpf.near";
-const XP_CONTRACT = "dripzxp.near";
-const COINFLIP_CONTRACT = "dripzcf.near";
-const JACKPOT_CONTRACT = "dripzjp.near";
-
-const YOCTO = 10n ** 24n;
-
-function yoctoToNear4(yoctoStr: string): string {
+function lamportsToSol4(lamportsStr: string): string {
   try {
-    const y = BigInt(yoctoStr || "0");
-    const sign = y < 0n ? "-" : "";
-    const abs = y < 0n ? -y : y;
-    const whole = abs / YOCTO;
-    const frac = (abs % YOCTO).toString().padStart(24, "0").slice(0, 4);
+    const value = BigInt(lamportsStr || "0");
+    const sign = value < 0n ? "-" : "";
+    const abs = value < 0n ? -value : value;
+    const whole = abs / LAMPORTS_PER_SOL_BIGINT;
+    const frac = (abs % LAMPORTS_PER_SOL_BIGINT)
+      .toString()
+      .padStart(9, "0")
+      .slice(0, 4);
     return `${sign}${whole.toString()}.${frac}`;
   } catch {
     return "0.0000";
   }
-}
-
-function yoctoToNearNumber4(yoctoStr: string): number {
-  try {
-    const y = BigInt(yoctoStr || "0");
-    const sign = y < 0n ? -1 : 1;
-    const abs = y < 0n ? -y : y;
-
-    const whole = abs / YOCTO;
-    const frac = abs % YOCTO;
-
-    const near4 = Number(whole) + Number(frac / 10n ** 20n) / 10_000;
-    return sign * near4;
-  } catch {
-    return 0;
-  }
-}
-
-function sumYocto(a: string, b: string): string {
-  try {
-    return (BigInt(a || "0") + BigInt(b || "0")).toString();
-  } catch {
-    return "0";
-  }
-}
-
-function maxYocto(a: string, b: string): string {
-  try {
-    const A = BigInt(a || "0");
-    const B = BigInt(b || "0");
-    return (A >= B ? A : B).toString();
-  } catch {
-    return "0";
-  }
-}
-
-function normalizeMediaUrl(u: string | null): string | null {
-  if (!u) return null;
-  const s = String(u).trim();
-  if (!s) return null;
-  if (s.startsWith("ipfs://")) {
-    const raw = s.replace("ipfs://", "");
-    const path = raw.startsWith("ipfs/") ? raw.slice("ipfs/".length) : raw;
-    return `https://ipfs.io/ipfs/${path}`;
-  }
-  return s;
-}
-
-function initialsFromName(name: string) {
-  const s = String(name || "").replace(/^@/, "").trim();
-  if (!s) return "U";
-  const parts = s.split(/[\s._-]+/).filter(Boolean);
-  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-  return (parts[0]?.slice(0, 2) || "U").toUpperCase();
 }
 
 function levelBadgeStyle(level: number) {
@@ -194,53 +129,28 @@ function levelPfpTheme(level: number) {
   } as const;
 }
 
-function clampInt(n: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, Math.trunc(n)));
+async function buildLeaderboardRowsDirect(
+  connection: ReturnType<typeof useConnection>["connection"]
+): Promise<Row[]> {
+  const [players,flips,jacks]=await Promise.all([playerRows(connection),cachedRounds(connection,0),cachedRounds(connection,1)]);
+  return validateRows(players.map((p:any)=>{
+    const wallet=p.wallet.toBase58();
+    const st=statsFor([...flips,...jacks],wallet);
+    return {account_id:wallet,username:typeof p.username==="string"&&p.username?p.username:wallet,pfp_url:typeof p.url==="string"?safeProfileImage(p.url)||null:null,level:xpView(p,wallet).level,total_wagered_lamports:asBig(p.lifetimeLamports).toString(),biggest_win_lamports:st.highest_payout_lamports,pnl_lamports:st.pnl_lamports};
+  }));
 }
 
-function levelHexColor(level: number): string {
-  const lv = clampInt(level, 0, 100);
-  if (lv >= 66) return "#ef4444";
-  if (lv >= 41) return "#f59e0b";
-  if (lv >= 26) return "#3b82f6";
-  if (lv >= 10) return "#22c55e";
-  return "#9ca3af";
+type LeaderboardConnection=ReturnType<typeof useConnection>["connection"];
+const reads=new WeakMap<LeaderboardConnection,ReturnType<typeof createLeaderboardReadCache<Row[]>>>();
+function loadLeaderboard(connection:LeaderboardConnection,force=false){
+  let cache=reads.get(connection);
+  if(!cache){cache=createLeaderboardReadCache(()=>buildLeaderboardRowsDirect(connection));reads.set(connection,cache);}
+  return cache.read(force);
 }
-
-function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace("#", "");
-  const full =
-    clean.length === 3
-      ? clean
-          .split("")
-          .map((c) => c + c)
-          .join("")
-      : clean;
-  const r = parseInt(full.slice(0, 2), 16);
-  const g = parseInt(full.slice(2, 4), 16);
-  const b = parseInt(full.slice(4, 6), 16);
-  const a = Math.max(0, Math.min(1, alpha));
-  return `rgba(${r}, ${g}, ${b}, ${a})`;
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  worker: (item: T, idx: number) => Promise<R>
-): Promise<R[]> {
-  const out: R[] = new Array(items.length) as any;
-  let next = 0;
-
-  const runners = Array.from({ length: Math.max(1, limit) }, async () => {
-    while (true) {
-      const i = next++;
-      if (i >= items.length) break;
-      out[i] = await worker(items[i], i);
-    }
-  });
-
-  await Promise.all(runners);
-  return out;
+function Avatar({url,lazy=false}:{url:string|null;lazy?:boolean}){
+  const src=url||DRIPZ_FALLBACK_SRC;
+  const [failed,setFailed]=useState<string|null>(null);
+  return <img src={failed===src?DRIPZ_FALLBACK_SRC:src} alt="" loading={lazy?"lazy":"eager"} decoding="async" referrerPolicy="no-referrer" onError={()=>{if(src!==DRIPZ_FALLBACK_SRC)setFailed(src);}}/>;
 }
 
 const THEME = `
@@ -509,7 +419,7 @@ const THEME = `
     border-radius: 999px;
     background: rgba(0,0,0,0.35);
   }
-  .lbNearIcon{
+  .lbSolIcon{
     width: 18px;
     height: 18px;
     opacity: .95;
@@ -542,134 +452,6 @@ const THEME = `
     opacity:.85;
   }
 
-  .lbProfileOverlay{
-    position: fixed;
-    inset: 0;
-    z-index: 12000;
-    background: rgba(0,0,0,0.55);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
-    display:flex;
-    align-items:center;
-    justify-content:center;
-    padding: 16px;
-    touch-action: none;
-  }
-  .lbProfileCard{
-    width: min(420px, 92vw);
-    border-radius: 18px;
-    border: 1px solid rgba(148,163,184,0.18);
-    background:
-      radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.18), transparent 55%),
-      radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.18), transparent 55%),
-      rgba(7, 12, 24, 0.98);
-    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
-    overflow: hidden;
-  }
-  .lbProfileHeader{
-    padding: 14px 14px;
-    display:flex;
-    align-items:center;
-    justify-content: space-between;
-    border-bottom: 1px solid rgba(148,163,184,0.14);
-    background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(255,255,255,0.00));
-  }
-  .lbProfileTitle{ font-weight: 950; font-size: 14px; letter-spacing: .2px; color:#e5e7eb; }
-  .lbProfileClose{
-    width: 34px; height: 34px; border-radius: 12px;
-    border: 1px solid rgba(148,163,184,0.18);
-    background: rgba(255,255,255,0.04);
-    color: #cbd5e1;
-    font-size: 16px;
-    cursor: pointer;
-  }
-  .lbProfileBody{ padding: 14px; }
-  .lbProfileMuted{ color:#94a3b8; font-size: 13px; }
-
-  .lbProfileTopRow{ display:flex; gap:12px; align-items:center; margin-bottom: 12px; }
-  .lbProfileAvatar{
-    width: 64px; height: 64px; border-radius: 16px;
-    object-fit: cover;
-    background: rgba(255,255,255,0.04);
-    flex: 0 0 auto;
-  }
-  .lbProfileAvatarFallback{
-    width: 64px; height: 64px; border-radius: 16px;
-    border: 1px solid rgba(148,163,184,0.18);
-    background: radial-gradient(900px 500px at 20% 0%, rgba(124,58,237,0.22), transparent 55%),
-      radial-gradient(700px 400px at 90% 20%, rgba(37,99,235,0.20), transparent 55%),
-      rgba(255,255,255,0.04);
-    flex: 0 0 auto;
-  }
-  .lbProfileName{
-    font-size: 16px;
-    font-weight: 950;
-    color:#e5e7eb;
-    line-height: 1.1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .lbProfilePills{ margin-top: 8px; display:flex; gap:8px; align-items:center; flex-wrap: wrap; }
-  .lbProfilePill{
-    font-size: 12px;
-    font-weight: 950;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(148,163,184,0.18);
-    background: rgba(255,255,255,0.04);
-    color: #e5e7eb;
-    white-space: nowrap;
-  }
-
-  .lbProfileStatsGrid{
-    display:grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-    margin-top: 10px;
-  }
-  .lbProfileStatBox{
-    padding: 10px 10px;
-    border-radius: 14px;
-    border: 1px solid rgba(148,163,184,0.14);
-    background: rgba(255,255,255,0.04);
-    min-width: 0;
-  }
-  .lbProfileStatLabel{
-    font-size: 11px;
-    font-weight: 900;
-    color: #94a3b8;
-    letter-spacing: .2px;
-    margin-bottom: 4px;
-    white-space: nowrap;
-  }
-  .lbProfileStatValue{
-    font-size: 13px;
-    font-weight: 950;
-    color: #e5e7eb;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
-  }
-
-  .lbNearInline{
-    display:inline-flex;
-    align-items:center;
-    gap:6px;
-    white-space:nowrap;
-    min-width: 0;
-  }
-  .lbNearInlineIcon{
-    width:14px;
-    height:14px;
-    opacity:.95;
-    flex:0 0 auto;
-    display:block;
-    filter: drop-shadow(0px 2px 0px rgba(0,0,0,0.45));
-  }
-
   @media (max-width: 520px){
     .jpOuter{ padding: 60px 10px 34px; }
     .jpTopBar{ padding: 10px 12px; border-radius: 16px; }
@@ -683,7 +465,7 @@ const THEME = `
     .lbLvlPill{ right: -6px; top: -8px; height: 14px; line-height: 14px; font-size: 8px; padding: 0 5px; }
 
     .lbAmtPillInner{ height: 34px; padding: 0 10px; }
-    .lbNearIcon{ width: 16px; height: 16px; }
+    .lbSolIcon{ width: 16px; height: 16px; }
 
     .modeRow{
       display:flex;
@@ -706,23 +488,6 @@ const THEME = `
     }
     .modePillInner{ height: 36px; padding: 0 12px; }
 
-    .lbProfileStatsGrid{
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 6px;
-      margin-top: 8px;
-    }
-    .lbProfileStatBox{
-      padding: 9px 8px;
-      border-radius: 13px;
-    }
-    .lbProfileStatLabel{
-      font-size: 10px;
-      margin-bottom: 3px;
-      letter-spacing: 0.12px;
-    }
-    .lbProfileStatValue{
-      font-size: 11.5px;
-    }
   }
 `;
 
@@ -819,9 +584,8 @@ const LEADERBOARD_V2_CSS = `
   .lbRowSub{color:#7288ad;display:block;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:230px;}
   .lbRankRow .lbRight{min-width:0;}.lbRankRow .lbAmtPillInner{height:auto;background:transparent;padding:0;gap:7px;}.lbRankRow .lbAmtText{font-size:14px;}
   .lbRankRow .lbAvatarShell{flex:0 0 44px;display:block;}.lbRankRow .lbAvatarInner{display:flex;}
-  .lbProfileCard{border-radius:22px;}.lbProfileHeader{padding:17px 19px;}.lbProfileBody{padding:19px;}
   @media(max-width:700px){.jpOuter{padding:22px 12px 55px}.jpCard{padding:15px}.lbModes{gap:7px;margin-bottom:18px}.lbMode{padding:13px 10px}.lbMode>span{font-size:12px}.lbMode>small{font-size:10px}.lbPodium{padding:18px 7px;}.lbPodium1{min-height:217px}.lbPodium2,.lbPodium3{min-height:194px}.lbPodiumAvatar{height:58px;width:58px;border-radius:17px}.lbPodium1 .lbPodiumAvatar{height:69px;width:69px}.lbPodiumAvatar img{border-radius:13px}.lbPodiumName{font-size:12px}.lbPodiumScore{font-size:12px}.lbPodiumScore img{height:13px;width:13px}.lbLeaders{gap:7px;margin-bottom:20px}.lbRowSub{max-width:140px}.jpTopBar{padding:17px 18px}}
-  @media(max-width:400px){.jpOuter{padding:15px 8px 50px}.jpCard{padding:11px}.lbMode{padding:11px 7px}.lbMode>small{display:none}.lbPodium{gap:7px;padding:16px 5px 13px}.lbPodium1{min-height:195px}.lbPodium2,.lbPodium3{min-height:180px}.lbPodiumAvatar{height:51px;width:51px}.lbPodium1 .lbPodiumAvatar{height:60px;width:60px}.lbPodiumLevel{font-size:9px}.lbPodiumScore{font-size:11px;gap:3px}.lbPodiumScore img{height:12px;width:12px}.lbRankRow{padding:10px 8px;gap:5px}.lbRankRow .lbLeft{gap:7px}.lbRankRow .lbRank{width:18px}.lbRankRow .lbAvatarShell{width:34px;height:34px;flex-basis:34px}.lbRankRow .lbAvatarInner{border-radius:10px}.lbRankRow .lbName{font-size:12px}.lbRowSub{max-width:90px;font-size:9px}.lbRankRow .lbAmtText{font-size:12px}.lbRankRow .lbNearIcon{width:13px;height:13px}}
+  @media(max-width:400px){.jpOuter{padding:15px 8px 50px}.jpCard{padding:11px}.lbMode{padding:11px 7px}.lbMode>small{display:none}.lbPodium{gap:7px;padding:16px 5px 13px}.lbPodium1{min-height:195px}.lbPodium2,.lbPodium3{min-height:180px}.lbPodiumAvatar{height:51px;width:51px}.lbPodium1 .lbPodiumAvatar{height:60px;width:60px}.lbPodiumLevel{font-size:9px}.lbPodiumScore{font-size:11px;gap:3px}.lbPodiumScore img{height:12px;width:12px}.lbRankRow{padding:10px 8px;gap:5px}.lbRankRow .lbLeft{gap:7px}.lbRankRow .lbRank{width:18px}.lbRankRow .lbAvatarShell{width:34px;height:34px;flex-basis:34px}.lbRankRow .lbAvatarInner{border-radius:10px}.lbRankRow .lbName{font-size:12px}.lbRowSub{max-width:90px;font-size:9px}.lbRankRow .lbAmtText{font-size:12px}.lbRankRow .lbSolIcon{width:13px;height:13px}}
 
   /* Show only player usernames; restore level pills on avatars. */
   .lbRowAvatarWrap{position:relative;display:inline-flex;flex:0 0 44px;width:44px;height:44px;align-items:center;justify-content:center;overflow:visible;}
@@ -873,336 +637,178 @@ const LEADERBOARD_V2_CSS = `
   }
   @media(max-width:600px){.weeklyStylePodiumAvatar .weeklyStyleAvatarLevel{right:-12px;top:-8px;font-size:8px;padding:2px 5px;}}
 
+  /* Match weekly podium V1.7. No rank artwork or podium background images. */
+  .jpOuter{min-height:100dvh;padding:clamp(12px,2.4vw,24px);background:#09090f var(--leaderboard-bg) center top / cover no-repeat;background-attachment:fixed;box-sizing:border-box;}
+  .jpOuter::before,.jpOuter::after{display:none;}
+  .jpInner{max-width:1180px;gap:14px;}
+  .weeklyStyleHero{background:linear-gradient(180deg,rgba(18,18,28,.78),rgba(8,8,12,.68));background-color:#11111c;backdrop-filter:none;-webkit-backdrop-filter:none;}
+  .weeklyStylePositions{background:linear-gradient(180deg,rgba(18,18,28,.78),rgba(8,8,12,.68));}
+  .weeklyStyleModes{margin:0 0 12px;}
+  .weeklyStyleModes .lbMode{border-radius:999px;text-align:center;align-items:center;justify-content:center;padding:12px 5px;background:rgba(255,255,255,.055);border:1px solid rgba(155,136,241,.2);}
+  .weeklyStyleModes .lbModeActive{background:linear-gradient(110deg,rgba(103,65,255,.52),rgba(82,65,154,.34));border-color:rgba(155,136,241,.58);}
+  .weeklyStylePodium{grid-template-columns:minmax(0,240px) minmax(0,270px) minmax(0,240px);justify-content:center;gap:clamp(12px,2vw,22px);padding:36px 0 40px;min-height:260px;}
+  .weeklyStylePodiumColumn{transform:translateY(28px);}
+  .weeklyStylePlace1{transform:translateY(-28px);--weekly-accent:#facc15;--weekly-accent-soft:#facc1533;}
+  .weeklyStylePlace2{--weekly-accent:#60a5fa;--weekly-accent-soft:#60a5fa33;}
+  .weeklyStylePlace3{--weekly-accent:#a855f7;--weekly-accent-soft:#a855f733;}
+  .weeklyStylePodiumColumn .weeklyStylePodiumCard,.weeklyStylePodiumColumn .weeklyStylePodiumCard:hover:not(:disabled){
+    position:relative;isolation:isolate;box-sizing:border-box;border:2px solid var(--weekly-accent);border-radius:14px;padding:46px 10px 14px;gap:10px;
+    background:radial-gradient(ellipse at 50% 12%,var(--weekly-accent-soft),transparent 65%),linear-gradient(112deg,#ffffff09,transparent 24%,transparent 75%,#ffffff08),linear-gradient(180deg,#151421,#080910 67%,#161221);
+    box-shadow:inset 0 0 0 1px #ffffff70,inset 0 0 9px var(--weekly-accent),inset 0 -5px 0 #0009,0 3px 0 #080710,0 5px 0 var(--weekly-accent-soft),0 0 12px var(--weekly-accent-soft);
+  }
+  .weeklyStylePodiumCard::before{content:"";position:absolute;inset:3px;border:1px solid #ffffff38;border-radius:10px;pointer-events:none;z-index:-1;background:linear-gradient(105deg,#ffffff18,transparent 12%,transparent 88%,#ffffff12);}
+  .leaderboardSignatureDrip{position:absolute;top:0;left:0;width:100%;height:36px;color:var(--weekly-accent);border-radius:12px 12px 0 0;overflow:hidden;pointer-events:none;z-index:1;filter:drop-shadow(0 3px 2px #000c) drop-shadow(0 0 4px var(--weekly-accent));}
+  .weeklyStylePodiumColumn .weeklyStylePodiumAvatar{width:64px;height:64px;border:2px solid var(--weekly-accent);border-radius:50%;box-shadow:0 0 0 1px #ffffff7a,0 3px 0 #05040a,0 0 12px var(--weekly-accent-soft);}
+  .weeklyStylePlace1 .weeklyStylePodiumAvatar{width:76px;height:76px;}
+  .leaderboardMetricStack{display:flex;flex-direction:column;align-items:center;width:100%;min-width:0;gap:3px;margin-bottom:4px;}
+  .weeklyStylePodiumAmount{font-size:clamp(13px,1.8vw,19px);font-weight:950;text-shadow:0 2px 5px #000,0 0 12px var(--weekly-accent-soft);}
+  .leaderboardMetricUsd{color:rgba(255,255,255,.72);font-size:11px;font-weight:800;line-height:1.25;font-variant-numeric:tabular-nums;text-shadow:0 2px 5px #000;max-width:100%;overflow-wrap:anywhere;}
+  .weeklyStyleEmpty{opacity:.7;cursor:default;}
+  .weeklyStylePodiumCard:focus-visible,.weeklyStyleModes .lbMode:focus-visible{outline:2px solid #a78bfa;outline-offset:4px;}
+  @media(max-width:600px){.weeklyStylePodium{grid-template-columns:minmax(0,1fr) minmax(0,1.12fr) minmax(0,1fr);gap:7px;padding:28px 0 34px;min-height:0;}.weeklyStylePodiumColumn{transform:translateY(18px);}.weeklyStylePlace1{transform:translateY(-14px);}.weeklyStylePodiumColumn .weeklyStylePodiumCard,.weeklyStylePodiumColumn .weeklyStylePodiumCard:hover:not(:disabled){padding:34px 5px 11px;border-radius:12px;gap:8px;}.leaderboardSignatureDrip{height:27px;border-radius:10px 10px 0 0;}.weeklyStylePodiumColumn .weeklyStylePodiumAvatar{width:46px;height:46px;}.weeklyStylePlace1 .weeklyStylePodiumAvatar{width:56px;height:56px;}.weeklyStylePodiumAmount{font-size:11px;gap:3px;}.leaderboardMetricUsd{font-size:10px;}.weeklyStyleModes .lbMode{padding:10px 2px;}.jpOuter{background-attachment:scroll;padding:12px 8px 48px;}}
+  @media(max-width:370px){.weeklyStylePodium{gap:5px;}.weeklyStylePodiumColumn .weeklyStylePodiumCard,.weeklyStylePodiumColumn .weeklyStylePodiumCard:hover:not(:disabled){padding-left:3px;padding-right:3px;}.weeklyStylePodiumAmount{font-size:10px;}}
+
 `;
 
-export default function LeaderboardPage() {
-  const { viewFunction } = useWalletSelector() as WalletSelectorHook;
+export default function LeaderboardPage(){
+  const {connection}=useConnection();
+  const scopeRef=useRef({connection,version:0});
+  if(scopeRef.current.connection!==connection)scopeRef.current={connection,version:scopeRef.current.version+1};
+  const scope=scopeRef.current;
+  return <LeaderboardContent key={scope.version} connection={connection} isCurrent={()=>scopeRef.current===scope}/>;
+}
+function LeaderboardContent({connection,isCurrent}:{connection:LeaderboardConnection;isCurrent:()=>boolean}){
+  const [loading,setLoading]=useState(true);
+  const [refreshing,setRefreshing]=useState(false);
+  const [err,setErr]=useState("");
+  const [allRows,setAllRows]=useState<Row[]>([]);
+  const [loadedAt,setLoadedAt]=useState(0);
+  const [clock,setClock]=useState(Date.now);
+  const [mode,setMode]=useState<Mode>("wagered");
+  const [selectedPlayer,setSelectedPlayer]=useState<Row|null>(null);
+  const selected=selectedPlayer&&allRows.find(row=>row.account_id===selectedPlayer.account_id);
+  const retryRef=useRef<()=>void>(()=>{});
+  useEffect(()=>{if(selectedPlayer&&!selected)setSelectedPlayer(null);},[selectedPlayer,selected]);
+  const mounted=useRef(false);
+  useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const current=()=>mounted.current&&isCurrent();
 
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState("");
-  const [allRows, setAllRows] = useState<Row[]>([]);
-  const [mode, setMode] = useState<Mode>("wagered");
-
-  const [profileOpen, setProfileOpen] = useState(false);
-  const [profileLoading, setProfileLoading] = useState(false);
-  const [profileAccountId, setProfileAccountId] = useState<string>("");
-  const [profileName, setProfileName] = useState<string>("");
-  const [profilePfp, setProfilePfp] = useState<string | null>(null);
-  const [profileLevel, setProfileLevel] = useState<number>(1);
-  const [profileStats, setProfileStats] = useState<ProfileStatsState | null>(
-    null
-  );
-  const profileCardRef = useRef<HTMLDivElement | null>(null);
-
-  const modalTheme = useMemo(() => {
-    const lvl = Math.max(1, Number(profileLevel || 1));
-    const hex = levelHexColor(lvl);
-    const border = hexToRgba(hex, 0.35);
-    const glow = hexToRgba(hex, 0.22);
-    const bg = `linear-gradient(180deg, ${hexToRgba(
-      hex,
-      0.16
-    )}, rgba(0,0,0,0))`;
-    return { lvl, hex, border, glow, bg };
-  }, [profileLevel]);
-
-  function closeProfileModal() {
-    setProfileOpen(false);
-    setProfileLoading(false);
-    setProfileStats(null);
+  function clickSound(){
+    const started=performance.now();
+    void unlockAudio().then(()=>{if(current()&&!document.hidden&&performance.now()-started<150)playSound("uiClick");});
   }
-
-  useEffect(() => {
-    if (!profileOpen) return;
-
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") closeProfileModal();
+  function metric(row:Row){return metricLamports(row,mode);}
+  useEffect(()=>{
+    let disposed=false,inFlight=false,dirty=false;
+    let hasData=false,lastAt=0,lastStart=0,lastFailure=false;
+    let profileTimer:ReturnType<typeof setTimeout>|undefined;
+    let slowTimer:ReturnType<typeof setTimeout>|undefined;
+    const active=()=>!disposed&&current();
+    function scheduleProfile(){
+      if(profileTimer!==undefined)clearTimeout(profileTimer);
+      if(!active()||document.hidden||!dirty)return;
+      profileTimer=setTimeout(()=>{
+        profileTimer=undefined;
+        if(active()&&!document.hidden&&!inFlight&&dirty)void load("profile");
+      },Math.max(LEADERBOARD_PROFILE_DEBOUNCE_MS,MIN_REFRESH_GAP_MS-(Date.now()-lastStart)));
     }
-    function onDown(e: MouseEvent) {
-      const el = profileCardRef.current;
-      if (!el) return;
-      if (el.contains(e.target as Node)) return;
-      closeProfileModal();
+    async function load(reason:"initial"|"background"|"retry"|"profile"){
+      if(!active()||inFlight||document.hidden)return;
+      inFlight=true;setRefreshing(true);lastStart=Date.now();
+      if(reason==="profile")dirty=false;
+      if(!hasData||reason==="retry")setLoading(true);
+      // Keep one underlying request, even when archive/RPC is slow. Do not
+      // start duplicate scans just because the view reports a slow read.
+      slowTimer=setTimeout(()=>{if(active()&&inFlight){setErr("Leaderboard refresh is taking longer than expected.");}},45000);
+      try{
+        const next=await loadLeaderboard(connection,reason==="retry"||reason==="profile");
+        if(!active())return;
+        setAllRows(next.value);lastAt=next.at;hasData=true;lastFailure=false;setLoadedAt(next.at);setClock(Date.now());setErr("");
+        if(reason==="retry"&&!document.hidden){notify.success("Leaderboard refreshed successfully.");playSound("uiSuccess");}
+      }catch{
+        if(!active())return;
+        lastFailure=true;
+        const message="Unable to refresh the leaderboard. Please try again.";
+        setErr(message);
+        if(reason==="retry"&&!document.hidden){notify.error(message);playSound("uiError");}
+      }finally{
+        if(slowTimer!==undefined)clearTimeout(slowTimer);
+        slowTimer=undefined;inFlight=false;
+        if(active()){setLoading(false);setRefreshing(false);if(dirty)scheduleProfile();}
+      }
     }
-
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("mousedown", onDown);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("mousedown", onDown);
+    retryRef.current=()=>{void load("retry");};
+    const resume=()=>{
+      if(document.hidden||!active())return;
+      setClock(Date.now());
+      if(dirty)scheduleProfile();
+      else if(!inFlight&&(!hasData||lastFailure||!isFresh(lastAt,Date.now(),LEADERBOARD_CACHE_MS))&&Date.now()-lastStart>=MIN_REFRESH_GAP_MS)void load("background");
     };
-  }, [profileOpen]);
+    const poll=()=>{if(!document.hidden&&active()){setClock(Date.now());if(!inFlight)void load(dirty?"profile":"background");}};
+    const profile=()=>{dirty=true;scheduleProfile();};
+    const tick=()=>{if(!document.hidden&&active())setClock(Date.now());};
+    if(!document.hidden)void load("initial");
+    const timer=window.setInterval(poll,LEADERBOARD_POLL_MS),ageTimer=window.setInterval(tick,5000);
+    document.addEventListener("visibilitychange",resume);window.addEventListener("focus",resume);window.addEventListener("online",resume);window.addEventListener("dripz-profile-updated",profile);
+    return()=>{
+      disposed=true;retryRef.current=()=>{};
+      if(profileTimer!==undefined)clearTimeout(profileTimer);
+      if(slowTimer!==undefined)clearTimeout(slowTimer);
+      window.clearInterval(timer);window.clearInterval(ageTimer);
+      document.removeEventListener("visibilitychange",resume);window.removeEventListener("focus",resume);window.removeEventListener("online",resume);window.removeEventListener("dripz-profile-updated",profile);
+    };
+  },[connection]);
 
-  async function openProfileModal(
-    accountId: string,
-    fallbackName?: string,
-    fallbackPfp?: string | null,
-    fallbackLevel?: number
-  ) {
-    const acct = String(accountId || "").trim();
-    if (!acct) return;
-
-    setProfileAccountId(acct);
-    setProfileOpen(true);
-    setProfileLoading(true);
-    setProfileStats(null);
-
-    const baseName = String(fallbackName || acct).trim() || acct;
-    const basePfp = normalizeMediaUrl(fallbackPfp || null);
-    const baseLvl = Number.isFinite(Number(fallbackLevel))
-      ? Math.max(1, Number(fallbackLevel))
-      : 1;
-
-    setProfileName(baseName);
-    setProfilePfp(basePfp);
-    setProfileLevel(baseLvl);
-
-    try {
-      const [profRes, xpRes] = await Promise.allSettled([
-        viewFunction({
-          contractId: PROFILE_CONTRACT,
-          method: "get_profile",
-          args: { account_id: acct },
-        }) as Promise<ProfileView>,
-        viewFunction({
-          contractId: XP_CONTRACT,
-          method: "get_player_xp",
-          args: { player: acct },
-        }) as Promise<PlayerXPView>,
-      ]);
-
-      const prof =
-        profRes.status === "fulfilled" ? (profRes.value as ProfileView) : null;
-      const xp =
-        xpRes.status === "fulfilled" ? (xpRes.value as PlayerXPView) : null;
-
-      const uname =
-        typeof (prof as any)?.username === "string" &&
-        (prof as any).username.trim()
-          ? String((prof as any).username).trim()
-          : baseName;
-
-      const pfp = normalizeMediaUrl(
-        typeof (prof as any)?.pfp_url === "string" &&
-          (prof as any).pfp_url.trim()
-          ? String((prof as any).pfp_url).trim()
-          : null
-      );
-
-      const lvlRaw = xp?.level ? Number(xp.level) : baseLvl;
-      const lvl = Number.isFinite(lvlRaw) && lvlRaw > 0 ? lvlRaw : baseLvl;
-
-      setProfileName(uname);
-      setProfilePfp(pfp || basePfp);
-      setProfileLevel(lvl);
-
-      let coin: PlayerStatsView | null = null;
-      let jack: PlayerStatsView | null = null;
-
-      try {
-        coin = (await viewFunction({
-          contractId: COINFLIP_CONTRACT,
-          method: "get_player_stats",
-          args: { player: acct },
-        })) as PlayerStatsView;
-      } catch {
-        coin = null;
-      }
-
-      try {
-        jack = (await viewFunction({
-          contractId: JACKPOT_CONTRACT,
-          method: "get_player_stats",
-          args: { account_id: acct },
-        })) as PlayerStatsView;
-      } catch {
-        try {
-          jack = (await viewFunction({
-            contractId: JACKPOT_CONTRACT,
-            method: "get_player_stats",
-            args: { player: acct },
-          })) as PlayerStatsView;
-        } catch {
-          jack = null;
-        }
-      }
-
-      const totalWagerYocto = sumYocto(
-        coin?.total_wagered_yocto ?? "0",
-        jack?.total_wagered_yocto ?? "0"
-      );
-
-      const highestPayoutYocto = maxYocto(
-        coin?.highest_payout_yocto ?? "0",
-        jack?.highest_payout_yocto ?? "0"
-      );
-
-      const pnlYocto = sumYocto(coin?.pnl_yocto ?? "0", jack?.pnl_yocto ?? "0");
-
-      setProfileStats({
-        totalWager: yoctoToNearNumber4(totalWagerYocto),
-        highestWin: yoctoToNearNumber4(highestPayoutYocto),
-        pnl: yoctoToNearNumber4(pnlYocto),
-      });
-    } catch {
-      setProfileStats(null);
-    } finally {
-      setProfileLoading(false);
+  // Display-only SOL/USD from the same validated, coalesced Pyth source as Jackpot.
+  // A missing or expired price never alters ranking or replaces it with zero.
+  const [price,setPrice]=useState<SolPrice|null>(null);
+  useEffect(()=>{
+    let disposed=false,inFlight=false;
+    let expires:ReturnType<typeof setTimeout>|undefined;
+    let lastPrice:SolPrice|null=null;
+    const active=()=>!disposed&&current();
+    function publish(next:SolPrice|null){
+      if(!active())return;
+      lastPrice=next;setPrice(next);
+      if(expires!==undefined)clearTimeout(expires);
+      if(next)expires=setTimeout(()=>{if(active()){lastPrice=null;setPrice(null);}},Math.max(0,next.expiresAt-Date.now()));
     }
-  }
-
-  function metricYocto(r: Row): string {
-    if (mode === "wagered") return r.total_wagered_yocto;
-    if (mode === "win") return r.biggest_win_yocto;
-    return r.pnl_yocto;
-  }
-
-  async function load() {
-    setErr("");
-    setLoading(true);
-    try {
-      const profiles = (await viewFunction({
-        contractId: PROFILE_CONTRACT,
-        method: "list_profiles",
-        args: { from_index: 0, limit: 500 },
-      })) as ProfileView[] | null;
-
-      const list = Array.isArray(profiles) ? profiles : [];
-      if (!list.length) {
-        throw new Error(
-          `No profiles returned from ${PROFILE_CONTRACT}.list_profiles({from_index:0,limit:500}).`
-        );
-      }
-
-      const built = await mapWithConcurrency(
-        list,
-        10,
-        async (p): Promise<Row> => {
-          const account_id = String((p as any)?.account_id || "").trim();
-          const username =
-            typeof (p as any)?.username === "string" &&
-            (p as any).username.trim()
-              ? String((p as any).username).trim()
-              : account_id;
-
-          const pfp_url = normalizeMediaUrl(
-            typeof (p as any)?.pfp_url === "string" &&
-              (p as any).pfp_url.trim()
-              ? String((p as any).pfp_url).trim()
-              : null
-          );
-
-          const [xpRes, cfRes, jpRes] = await Promise.allSettled([
-            viewFunction({
-              contractId: XP_CONTRACT,
-              method: "get_player_xp",
-              args: { player: account_id },
-            }),
-            viewFunction({
-              contractId: COINFLIP_CONTRACT,
-              method: "get_player_stats",
-              args: { player: account_id },
-            }),
-            viewFunction({
-              contractId: JACKPOT_CONTRACT,
-              method: "get_player_stats",
-              args: { account_id },
-            }),
-          ]);
-
-          const px: PlayerXPView | null =
-            xpRes.status === "fulfilled" ? (xpRes.value as PlayerXPView) : null;
-
-          const cf: PlayerStatsView | null =
-            cfRes.status === "fulfilled"
-              ? (cfRes.value as PlayerStatsView)
-              : null;
-
-          const jp: Partial<PlayerStatsView> | null =
-            jpRes.status === "fulfilled" ? (jpRes.value as any) : null;
-
-          const lvlNum = px?.level ? Number(px.level) : NaN;
-          const level = Number.isFinite(lvlNum) && lvlNum > 0 ? lvlNum : 1;
-
-          const totalWagerYocto = sumYocto(
-            cf?.total_wagered_yocto ?? "0",
-            (jp as any)?.total_wagered_yocto ?? "0"
-          );
-
-          const biggestWinYocto = maxYocto(
-            cf?.highest_payout_yocto ?? "0",
-            (jp as any)?.highest_payout_yocto ?? "0"
-          );
-
-          const pnlYocto = sumYocto(
-            cf?.pnl_yocto ?? "0",
-            (jp as any)?.pnl_yocto ?? "0"
-          );
-
-          return {
-            account_id,
-            username,
-            pfp_url,
-            level,
-            total_wagered_yocto: totalWagerYocto,
-            biggest_win_yocto: biggestWinYocto,
-            pnl_yocto: pnlYocto,
-          };
-        }
-      );
-
-      setAllRows(built);
-    } catch (e: any) {
-      setErr(e?.message ?? String(e));
-      setAllRows([]);
-    } finally {
-      setLoading(false);
+    async function refreshPrice(){
+      if(inFlight||document.hidden||!active())return;
+      inFlight=true;
+      try{
+        const next=await sharedSolPrice(connection);
+        if(active())publish(Date.now()<next.expiresAt?next:null);
+      }catch{if(active()&&(!lastPrice||Date.now()>=lastPrice.expiresAt))publish(null);}
+      finally{inFlight=false;}
     }
+    const resume=()=>{if(!document.hidden&&active()&&(!lastPrice||Date.now()>=lastPrice.expiresAt-15000))void refreshPrice();};
+    void refreshPrice();
+    const timer=window.setInterval(refreshPrice,30000);
+    document.addEventListener("visibilitychange",resume);window.addEventListener("focus",resume);
+    return()=>{disposed=true;window.clearInterval(timer);if(expires!==undefined)clearTimeout(expires);document.removeEventListener("visibilitychange",resume);window.removeEventListener("focus",resume);};
+  },[connection]);
+  function formatEstimatedUsd(raw:string):string{
+    if(!price||Date.now()>=price.expiresAt)return "—";
+    try{
+      const value=Number(BigInt(raw))*price.usd/1e9;
+      if(!Number.isFinite(value))return "—";
+      return `~${new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"}).format(value)}`;
+    }catch{return "—";}
   }
-
-  useEffect(() => {
-    load().catch(() => {});
-    const i = window.setInterval(() => {
-      load().catch(() => {});
-    }, 20_000);
-    return () => window.clearInterval(i);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const visibleRows = useMemo(() => {
-    const rows = allRows.filter((r) => {
-      try {
-        const v = BigInt(metricYocto(r) || "0");
-        if (mode === "pnl") return v !== 0n;
-        return v > 0n;
-      } catch {
-        return false;
-      }
-    });
-
-    rows.sort((a, b) => {
-      try {
-        const A = BigInt(metricYocto(a) || "0");
-        const B = BigInt(metricYocto(b) || "0");
-        return A === B ? 0 : A < B ? 1 : -1;
-      } catch {
-        return 0;
-      }
-    });
-
-    return rows.slice(0, 50);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allRows, mode]);
-
+  const visibleRows=useMemo(()=>rankRows(allRows,mode),[allRows,mode]);
+  const stale=loadedAt>0&&!isFresh(loadedAt,clock,LEADERBOARD_STALE_MS);
+  const statusError=err||(stale?"Rankings are out of date.":"");
   return (
     <div
-      className="jpOuter"
+      className="jpOuter" data-dripz-weather-region="page"
       style={{ "--leaderboard-bg": `url(${BG_SRC})` } as any}
     >
       <style>{THEME + LEADERBOARD_V2_CSS}</style>
+      <SeasonalBackdrop />
 
-      <div className="jpInner">
-        <section className="weeklyStyleHero" aria-label="Leaderboard leaders">
+      <div className="jpInner" data-dripz-weather-content>
+        <section data-dripz-weather-surface="leaderboard-podium-box" className="weeklyStyleHero" aria-label="Leaderboard leaders">
           <div className="lbModes weeklyStyleModes" role="group" aria-label="Leaderboard ranking category">
             {([
               { id: "wagered" as Mode, label: "Wagered" },
@@ -1210,204 +816,87 @@ export default function LeaderboardPage() {
               { id: "pnl" as Mode, label: "PNL" },
             ]).map((tab) => (
               <button type="button" key={tab.id} className={`lbMode ${mode === tab.id ? "lbModeActive" : ""}`}
-                aria-pressed={mode === tab.id} onClick={() => setMode(tab.id)}>
+                aria-pressed={mode === tab.id} onClick={() => { clickSound(); setMode(tab.id); }}>
                 <span>{tab.label}</span>
               </button>
             ))}
           </div>
-          {err ? <div className="jpError">{err}</div> : null}
+          {statusError ? (
+            <div className="weeklyStyleMessage" role="status">
+              <div>{statusError}{loadedAt>0?" Showing last loaded rankings.":""}</div>
+              <button type="button" className="jpBtn" disabled={loading||refreshing}
+                onClick={() => { clickSound(); retryRef.current(); }}>
+                {refreshing?"Refreshing…":"Retry"}
+              </button>
+            </div>
+          ) : null}
           <div className="weeklyStylePodium" aria-label="Top three players">
-            {[1,0,2].map((index) => {
+            {([1,0,2] as const).map((index) => {
               const r = visibleRows[index];
               const labels = ["1st", "2nd", "3rd"];
               return (
                 <div className={`weeklyStylePodiumColumn weeklyStylePlace${index+1}`} key={index}>
                   {r ? (
-                    <button type="button" className="weeklyStylePodiumCard"
-                      onClick={() => openProfileModal(r.account_id,r.username,r.pfp_url,r.level)}
-                      title={`View ${r.username}'s profile`}>
+                    <button type="button" data-dripz-weather-surface="leaderboard-podium" className="weeklyStylePodiumCard"
+                      onClick={() => { clickSound(); setSelectedPlayer(r); }}
+                      aria-label={`View ${r.username}'s profile`}>
+                      <LeaderboardSignatureDrip shape={([0, 2, 4] as const)[index]} />
+                      <span className="leaderboardMetricStack">
+                        <span className="weeklyStylePodiumAmount"><img src={SOLANA_SRC} alt="SOL" />{lamportsToSol4(metric(r))}</span>
+                        <span className="leaderboardMetricUsd" title="Estimated USD value">{formatEstimatedUsd(metric(r))}</span>
+                      </span>
                       <span className="weeklyStylePodiumAvatar" >
-                        <img src={r.pfp_url || DRIPZ_FALLBACK_SRC} alt="" onError={(e) => {e.currentTarget.src=DRIPZ_FALLBACK_SRC;}} />
+                        <Avatar key={r.account_id} url={r.pfp_url}/>
                         <span className="weeklyStyleAvatarLevel" style={levelBadgeStyle(r.level)}>Lvl {r.level}</span>
                       </span>
                       <span className="weeklyStylePlaceLabel">{labels[index]}</span>
                       <strong className="weeklyStylePodiumName">{r.username}</strong>
-                      <span className="weeklyStylePodiumAmount"><img src={NEAR_SRC} alt="NEAR" />{yoctoToNear4(metricYocto(r))}</span>
                     </button>
-                  ) : <div className="weeklyStylePodiumCard weeklyStyleEmpty" aria-label={`No ${labels[index]} player`}><span className="weeklyStylePlaceLabel">{labels[index]}</span><span>—</span></div>}
+                  ) : <div className="weeklyStylePodiumCard weeklyStyleEmpty" aria-label={`No ${labels[index]} player`}><LeaderboardSignatureDrip shape={([0, 2, 4] as const)[index]} /><span className="leaderboardMetricStack"><span className="weeklyStylePodiumAmount">—</span><span className="leaderboardMetricUsd">—</span></span><span className="weeklyStylePodiumAvatar"><img src={DRIPZ_FALLBACK_SRC} alt="" /></span><span className="weeklyStylePlaceLabel">{labels[index]}</span><strong className="weeklyStylePodiumName">{loading?"Loading":statusError&&!loadedAt?"Unavailable":"Waiting"}</strong></div>}
                 </div>
               );
             })}
           </div>
         </section>
-        <section className="weeklyStylePositions" aria-label="Positions">
-          <div className="weeklyStyleRows">
-            {visibleRows.slice(3).map((r,i)=>{
-              const rank = i + 4;
-              const ring = levelPfpTheme(r.level);
-              return (
-                <button type="button" className={`weeklyStyleRankRow `} key={`${r.account_id}_${mode}`}
-                  onClick={()=>openProfileModal(r.account_id,r.username,r.pfp_url,r.level)}>
-                  <span className="weeklyStyleRankLeft">
-                    <span className="weeklyStyleRankNumber">#{rank}</span>
-                    <span className="lbAvatarWrap lbRowAvatarWrap">
-                      <span className="lbAvatarShell" style={{"--pfpBorder":ring.border,"--pfpGlow":ring.glow} as CSSProperties}>
-                        <span className="lbAvatarInner"><img src={r.pfp_url || DRIPZ_FALLBACK_SRC} alt="" onError={(e)=>{e.currentTarget.src=DRIPZ_FALLBACK_SRC;}} /></span>
+        {visibleRows.length > 3 && (
+          <section data-dripz-weather-surface="leaderboard-positions" className="weeklyStylePositions" aria-label="Positions">
+            <div className="weeklyStyleRows">
+              {visibleRows.slice(3).map((r,i)=>{
+                const rank = i + 4;
+                const ring = levelPfpTheme(r.level);
+                return (
+                  <button type="button" data-dripz-weather-surface="leaderboard-row" className={`weeklyStyleRankRow `} key={`${r.account_id}_${mode}`}
+                    onClick={()=>{ clickSound(); setSelectedPlayer(r); }}>
+                    <span className="weeklyStyleRankLeft">
+                      <span className="weeklyStyleRankNumber">#{rank}</span>
+                      <span className="lbAvatarWrap lbRowAvatarWrap">
+                        <span className="lbAvatarShell" style={{"--pfpBorder":ring.border,"--pfpGlow":ring.glow} as CSSProperties}>
+                          <span className="lbAvatarInner"><Avatar url={r.pfp_url} lazy/></span>
+                        </span>
+                        <span className="lbLvlPill" style={levelBadgeStyle(r.level)}>Lvl {r.level}</span>
                       </span>
-                      <span className="lbLvlPill" style={levelBadgeStyle(r.level)}>Lvl {r.level}</span>
+                      <strong className="weeklyStyleRankName">{r.username}</strong>
                     </span>
-                    <strong className="weeklyStyleRankName">{r.username}</strong>
-                  </span>
-                  <span className="weeklyStyleRankAmount"><img src={NEAR_SRC} alt="NEAR" /><strong>{yoctoToNear4(metricYocto(r))}</strong></span>
-                </button>
-              );
-            })}
-            {!err && !loading && visibleRows.length===0 ? <div className="weeklyStyleMessage">No entries for this leaderboard yet.</div> : null}
-            {loading && visibleRows.length===0 ? <div className="weeklyStyleMessage">Loading leaderboard…</div> : null}
-          </div>
-        </section>
+                    <span className="weeklyStyleRankAmount"><img src={SOLANA_SRC} alt="SOL" /><strong>{lamportsToSol4(metric(r))}</strong></span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+        {!statusError && !loading && visibleRows.length===0 ? <div className="weeklyStyleMessage">No entries for this leaderboard yet.</div> : null}
+        {loading && visibleRows.length===0 ? <div className="weeklyStyleMessage">Loading leaderboard…</div> : null}
       </div>
 
-      {profileOpen ? (
-        <div className="lbProfileOverlay" aria-hidden="true">
-          <div
-            ref={profileCardRef}
-            className="lbProfileCard"
-            style={{
-              border: `1px solid ${modalTheme.border}`,
-              boxShadow:
-                `0 24px 60px rgba(0,0,0,0.65), ` +
-                `0 0 0 1px rgba(255,255,255,0.04), ` +
-                `0 0 26px ${modalTheme.glow}`,
-            }}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Profile"
-          >
-            <div className="lbProfileHeader">
-              <div className="lbProfileTitle">Profile</div>
-              <button
-                type="button"
-                className="lbProfileClose"
-                onClick={closeProfileModal}
-                title="Close"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="lbProfileBody">
-              {profileLoading ? (
-                <div className="lbProfileMuted">Loading…</div>
-              ) : (
-                <>
-                  <div className="lbProfileTopRow">
-                    {profilePfp ? (
-                      <img
-                        alt="pfp"
-                        src={profilePfp}
-                        className="lbProfileAvatar"
-                        draggable={false}
-                        style={{
-                          border: `1px solid ${hexToRgba(modalTheme.hex, 0.55)}`,
-                          boxShadow: `0 0 0 3px ${modalTheme.glow}, 0 14px 26px rgba(0,0,0,0.30)`,
-                        }}
-                        onError={(e) => {
-                          (e.currentTarget as HTMLImageElement).src =
-                            DRIPZ_FALLBACK_SRC;
-                        }}
-                      />
-                    ) : (
-                      <div className="lbProfileAvatarFallback" />
-                    )}
-
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div className="lbProfileName">
-                        {profileName || profileAccountId || "User"}
-                      </div>
-
-                      <div className="lbProfilePills">
-                        <span
-                          className="lbProfilePill"
-                          style={{
-                            border: `1px solid ${modalTheme.border}`,
-                            background: modalTheme.bg,
-                            color: modalTheme.hex,
-                            boxShadow: `0 0 16px ${modalTheme.glow}`,
-                            backdropFilter: "blur(8px)",
-                            WebkitBackdropFilter: "blur(8px)",
-                          }}
-                        >
-                          Lvl {modalTheme.lvl}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="lbProfileStatsGrid">
-                    <div className="lbProfileStatBox">
-                      <div className="lbProfileStatLabel">Wagered</div>
-                      <div className="lbProfileStatValue">
-                        {profileStats ? (
-                          <span className="lbNearInline">
-                            <img
-                              src={NEAR_SRC}
-                              className="lbNearInlineIcon"
-                              alt="NEAR"
-                              draggable={false}
-                            />
-                            <span>{profileStats.totalWager.toFixed(4)}</span>
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="lbProfileStatBox">
-                      <div className="lbProfileStatLabel">Biggest Win</div>
-                      <div className="lbProfileStatValue">
-                        {profileStats ? (
-                          <span className="lbNearInline">
-                            <img
-                              src={NEAR_SRC}
-                              className="lbNearInlineIcon"
-                              alt="NEAR"
-                              draggable={false}
-                            />
-                            <span>{profileStats.highestWin.toFixed(4)}</span>
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="lbProfileStatBox">
-                      <div className="lbProfileStatLabel">PnL</div>
-                      <div className="lbProfileStatValue">
-                        {profileStats ? (
-                          <span className="lbNearInline">
-                            <img
-                              src={NEAR_SRC}
-                              className="lbNearInlineIcon"
-                              alt="NEAR"
-                              draggable={false}
-                            />
-                            <span>{profileStats.pnl.toFixed(4)}</span>
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {selected && (
+        <PlayerProfilePopup
+          accountId={selected.account_id}
+          fallbackName={selected.username}
+          fallbackAvatar={selected.pfp_url || undefined}
+          fallbackLevel={selected.level}
+          onClose={() => { clickSound(); setSelectedPlayer(null); }}
+        />
+      )}
     </div>
   );
 }

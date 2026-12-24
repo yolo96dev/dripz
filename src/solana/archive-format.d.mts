@@ -1,0 +1,14 @@
+import { Buffer } from 'buffer';
+export const PAGE_SIZE:number,PAGE_BYTES:number;
+export function zero():Buffer;
+export function digest(...parts:(string|Uint8Array)[]):Promise<Buffer>;
+export function stateDigest(program:Uint8Array,key:Uint8Array,data:Uint8Array):Promise<Buffer>;
+export function recordDigest(state:Uint8Array,supplement:Uint8Array):Promise<Buffer>;
+export function nodeDigest(left:Uint8Array,right:Uint8Array):Promise<Buffer>;
+export function validHex(s:unknown,n:number):s is string;
+export function b64(s:unknown,max:number):Buffer;
+export function u64(n:any):Buffer;
+export function tree(leaves:Uint8Array[],slot?:number):Promise<{root:Buffer;siblings:Buffer[]}>;
+export function pathRoot(leaf:Uint8Array,slot:number,siblings:Uint8Array[]):Promise<Buffer>;
+export function validateEntryEvents(events:any[],r:any):Promise<{wallet:Buffer;amount:bigint;index:number;clientSeed:Buffer;entropy:Buffer}[]>;
+export function summary(record:any):Promise<{version:number;key:string;nonce:string;stateB64:string;supplementHash:string}>;

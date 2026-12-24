@@ -11,7 +11,7 @@ export const GameNav = () => {
     <div className={styles.gameNav}>
       <Link
         to="/"
-        className={`${styles.gameLink} ${isActive('/jackpot')}`}
+        className={`${styles.gameLink} ${isActive('/') || isActive('/jackpot')}`}
       >
         Jackpot
       </Link>
@@ -21,36 +21,8 @@ export const GameNav = () => {
         className={`${styles.gameLink} ${isActive('/coinflip')}`}
       >
         Coinflip
-      </Link>
 
-        {/* Dominion Coming Soon */}
-      <div
-        className={`${styles.gameLink} ${styles.disabledLink}`}
-        title="Coming Soon"
-      >
-        Dominion
-      </div>
-              {/* Crackr Coming Soon */}
-      <div
-        className={`${styles.gameLink} ${styles.disabledLink}`}
-        title="Coming Soon"
-      >
-        Crackr
-      </div>
-              {/* RPS Coming Soon */}
-      <div
-        className={`${styles.gameLink} ${styles.disabledLink}`}
-        title="Coming Soon"
-      >
-        RPS
-      </div>
-              {/* Mines Coming Soon */}
-      <div
-        className={`${styles.gameLink} ${styles.disabledLink}`}
-        title="Coming Soon"
-      >
-        Mines
-      </div>
+      </Link>
 
     </div>
   );

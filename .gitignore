@@ -10,3 +10,6 @@ build/
 .next/
 .vercel/
 .DS_Store
+
+# generated compiler cache
+*.tsbuildinfo
