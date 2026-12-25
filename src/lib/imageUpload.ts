@@ -37,7 +37,7 @@ export async function uploadProfileImage(file:File,kind:ImageKind,wallet:string,
  const db=chatClient;
  const origin=new URL(String(import.meta.env.VITE_SUPABASE_URL)).origin;
  if(!origin.startsWith('https://'))throw new ImageUploadError('Image uploads require a secure connection.');
- const endpoint=new URL('/functions/v1/dripz-images',origin);
+ const endpoint=new URL('/functions/v1/dripz-images-mainnet',origin);
  const blob=await toWebP(file,kind);
  const raw=new Uint8Array(await blob.arrayBuffer());
  let binary='';for(let i=0;i<raw.length;i+=8192)binary+=String.fromCharCode(...raw.subarray(i,i+8192));

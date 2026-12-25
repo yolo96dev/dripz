@@ -2,6 +2,7 @@ import { PublicKey, SystemProgram } from '@solana/web3.js';
 import { allowLocalPreview } from './previewPolicy';
 import { tokenFeatureEnabled } from './launchPolicy';
 import { mainnetRpcEndpoint } from './rpcPolicy';
+import { mainnetEdgeUrl } from '../lib/mainnetEdge';
 
 export const NETWORK = 'mainnet-beta' as const;
 export const GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
@@ -43,7 +44,7 @@ const readIssues=Object.freeze([...new Set(issues)]);
 export const transactionsEnabled=!localReadOnlyPreview && import.meta.env.VITE_DRIPZ_MAINNET_TRANSACTIONS==='1';
 export const readOnlyMode=!transactionsEnabled;
 secureUrl(import.meta.env.VITE_SUPABASE_URL,'Production Supabase URL',true);
-secureUrl(import.meta.env.VITE_DRIPZ_PROFILE_API,'Production profile API');
+if(!mainnetEdgeUrl(import.meta.env.VITE_DRIPZ_PROFILE_API,'dripz-profile-mainnet'))issues.push('Production Mainnet profile API');
 const anon=value(import.meta.env.VITE_SUPABASE_ANON_KEY);
 let publicAnon=false;
 try {
@@ -55,7 +56,7 @@ const archives=value(import.meta.env.VITE_DRIPZ_ARCHIVE_URLS).split(',').map(s=>
 if(!archives.length)issues.push('Production archive endpoint');
 for(const url of archives)secureUrl(url,'Production archive endpoint');
 export const referralsEnabled=transactionsEnabled&&import.meta.env.VITE_DRIPZ_REFERRALS_ENABLED==='true';
-if(referralsEnabled)secureUrl(import.meta.env.VITE_DRIPZ_REFERRAL_INDEX_API,'Production referral index API');
+if(referralsEnabled&&!mainnetEdgeUrl(import.meta.env.VITE_DRIPZ_REFERRAL_INDEX_API,'dripz-referral-index-mainnet'))issues.push('Production Mainnet referral index API');
 export const dailyCaseEnabled=transactionsEnabled && import.meta.env.VITE_DRIPZ_DAILY_CASE_ENABLED==='1';
 export const deploymentIssues=Object.freeze([...new Set(issues)]);
 export const startupIssues=readOnlyMode?readIssues:deploymentIssues;

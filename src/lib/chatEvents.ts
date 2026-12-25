@@ -81,7 +81,7 @@ export async function flushChatEvents(owner:string,connection?:Connection,isCurr
       const session=await db.auth.getSession();
       if(!isCurrent()||session.error||session.data.session?.user.id!==data.user.id||!session.data.session?.access_token)return;
       if(published++>=10)break;
-      const {error:failure}=await db.functions.invoke('dripz-chat-event',{
+      const {error:failure}=await db.functions.invoke('dripz-chat-event-mainnet',{
         headers:{Authorization:'Bearer '+session.data.session.access_token},
         body:{signature:item.signature,kind:item.kind,roundId:item.roundId}
       });

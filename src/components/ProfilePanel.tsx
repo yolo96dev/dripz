@@ -51,8 +51,9 @@ type Identity = { username: string; url: string; total: bigint; spent: bigint };
 type ProfileExtras = { banner: string; bio: string; showReferral: boolean };
 const emptyExtras = (): ProfileExtras => ({ banner: "", bio: "", showReferral: false });
 const REFERRAL_BPS = 30;
+import { mainnetEdgeUrl } from "@/lib/mainnetEdge";
 import { readOnlyMode } from "@/solana/deployment";
-const PROFILE_API = readOnlyMode ? "" : String(import.meta.env.VITE_DRIPZ_PROFILE_API || "").trim().replace(/\/+$/, "");
+const PROFILE_API = readOnlyMode ? "" : mainnetEdgeUrl(import.meta.env.VITE_DRIPZ_PROFILE_API,"dripz-profile-mainnet");
 function referralLink(username: string) {
   if (!validName(username)) return "";
   const url = new URL("/", window.location.origin);
@@ -292,7 +293,7 @@ function ProfileDashboard({connection,publicKey,verified,isCurrent,sendTransacti
     void request.then(clear,clear);return request;
   }
   useEffect(()=>{
-    const api=String(import.meta.env.VITE_DRIPZ_REFERRAL_INDEX_API||"").trim();
+    const api=mainnetEdgeUrl(import.meta.env.VITE_DRIPZ_REFERRAL_INDEX_API,"dripz-referral-index-mainnet");
     if(!refVisible||!referralsEnabled||!api)return;
     const abort=new AbortController();
     const timeout=setTimeout(()=>abort.abort(),12_000);
@@ -531,7 +532,7 @@ function ProfileDashboard({connection,publicKey,verified,isCurrent,sendTransacti
         window.dispatchEvent(new CustomEvent("dripz-profile-updated",{detail:{accountId:wallet,username:clean,pfp_url:url,updated_at_ms:String(Date.now())}}));
       }
       guard();
-      const payload=JSON.stringify({action:"dripz-profile-v1",wallet,username:clean,...next,issuedAt:Date.now(),nonce:crypto.randomUUID()});
+      const payload=JSON.stringify({action:"dripz-profile-mainnet-v1",network:"mainnet-beta",wallet,username:clean,...next,issuedAt:Date.now(),nonce:crypto.randomUUID()});
       const signature=await signMessage(new TextEncoder().encode(payload));guard();
       if(signature.length!==64)throw Error("Invalid wallet signature.");
       postAttempted=true;

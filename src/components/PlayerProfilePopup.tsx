@@ -26,8 +26,9 @@ export type PlayerProfilePopupProps = {
 };
 type GameResult = { state: 'loading' | 'ready' | 'error'; rows: ProfileRound[] };
 type Identity = { name: string; avatar: string; level: number | null; xpMilli: bigint | null; verifiedName: string };
+import { mainnetEdgeUrl } from "@/lib/mainnetEdge";
 import { readOnlyMode } from "@/solana/deployment";
-const PROFILE_API = readOnlyMode ? "" : String(import.meta.env.VITE_DRIPZ_PROFILE_API || '').trim().replace(/\/+$/, '');
+const PROFILE_API = readOnlyMode ? "" : mainnetEdgeUrl(import.meta.env.VITE_DRIPZ_PROFILE_API,"dripz-profile-mainnet");
 function validWallet(value:string):string|null {
   try { const wallet=new PublicKey(value).toBase58();return wallet===value?wallet:null; } catch { return null; }
 }
