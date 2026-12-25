@@ -1,6 +1,7 @@
 import { PublicKey, SystemProgram } from '@solana/web3.js';
 import { allowLocalPreview } from './previewPolicy';
 import { tokenFeatureEnabled } from './launchPolicy';
+import { mainnetRpcEndpoint } from './rpcPolicy';
 
 export const NETWORK = 'mainnet-beta' as const;
 export const GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
@@ -26,9 +27,11 @@ const requestedNetwork=value(import.meta.env.VITE_SOLANA_NETWORK);
 if(requestedNetwork && requestedNetwork!==NETWORK && requestedNetwork!=='mainnet')issues.push('Solana network');
 export const localReadOnlyPreview=import.meta.env.DEV && allowLocalPreview(
   true, typeof window==='undefined'?'':window.location.hostname, import.meta.env);
-export const RPC = localReadOnlyPreview
-  ? 'http://127.0.0.1:9897'
-  : secureUrl(import.meta.env.VITE_SOLANA_MAINNET_RPC,'Mainnet RPC') || 'https://api.mainnet-beta.solana.com';
+function configuredRpc():string {
+  try{return mainnetRpcEndpoint(import.meta.env.VITE_SOLANA_MAINNET_RPC);}
+  catch {issues.push('Mainnet RPC');return 'https://api.mainnet-beta.solana.com';}
+}
+export const RPC = localReadOnlyPreview?'http://127.0.0.1:9897':configuredRpc();
 export const CORE = publicKey(import.meta.env.VITE_DRIPZ_CORE_PROGRAM_ID,'Core program');
 export const GAMES = publicKey(import.meta.env.VITE_DRIPZ_GAMES_PROGRAM_ID,'Games program');
 export const PYTH_PRICE = publicKey(import.meta.env.VITE_DRIPZ_PYTH_PRICE_ACCOUNT,'Pyth price account');

@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useState, Component, type ReactNode } from 'react';
 import { Connection } from '@solana/web3.js';
-import { startupIssues, RPC, localReadOnlyPreview, readOnlyMode } from './deployment';
+import { startupIssues, RPC, readOnlyMode } from './deployment';
 import { verifyDeployment, verifyReadOnlyDeployment } from './client';
+import { startupFailureMessage } from './startupDiagnostics';
 import { chatClient, CHAT_NETWORK } from '../lib/chat';
 import Logo from '@/assets/dripz.png';
 import Background from '@/assets/bg.png';
@@ -25,22 +26,32 @@ class StartupBoundary extends Component<{children:ReactNode},{failed:boolean}>{
 export default function MainnetStartup(){
   const [attempt,setAttempt]=useState(0);
   const [state,setState]=useState<'checking'|'ready'|'unavailable'>('checking');
+  const [failure,setFailure]=useState('Mainnet verification unavailable.');
   useEffect(()=>{
     if(startupIssues.length){setState('unavailable');return;}
     let stopped=false;
     setState('checking');
+    const abort=new AbortController();
     const check=async()=>{
-      const connection=new Connection(RPC,'finalized');
+      const connection=new Connection(RPC,{
+        commitment:'finalized',
+        disableRetryOnRateLimit:true,
+        fetch:async(url,init)=>{
+          const response=await fetch(url,{...init,signal:abort.signal,redirect:'error'});
+          if(!response.ok)throw Error('RPC HTTP '+response.status);
+          return response;
+        }
+      });
       if(readOnlyMode){await verifyReadOnlyDeployment(connection);return;}
       if(!chatClient)throw Error('Production authentication unavailable');
       const [,network]=await Promise.all([verifyDeployment(connection),chatClient.rpc('dripz_chat_network')]);
       if(network.error||network.data!==CHAT_NETWORK)throw Error('Mainnet database configuration mismatch');
     };
     let timer:ReturnType<typeof setTimeout>;
-    const bounded=Promise.race([check(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('Startup timed out')),20000);})]);
-    void bounded.then(()=>{if(!stopped)setState('ready');},(error)=>{if(localReadOnlyPreview)console.error('DRIPZ preview:',error);else console.warn('DRIPZ Mainnet startup verification failed.');if(!stopped)setState('unavailable');}).finally(()=>clearTimeout(timer));
-    return()=>{stopped=true;clearTimeout(timer);};
+    const bounded=Promise.race([check(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>{reject(Error('Startup timed out'));abort.abort();},20000);})]);
+    void bounded.then(()=>{if(!stopped)setState('ready');},(error)=>{if(!stopped){setFailure(startupFailureMessage(error));setState('unavailable');}}).finally(()=>clearTimeout(timer));
+    return()=>{stopped=true;clearTimeout(timer);abort.abort();};
   },[attempt]);
-  if(state!=='ready')return <LaunchScreen message={state==='checking'?'Connecting to Solana Mainnet…':startupIssues.length?'Mainnet configuration incomplete: '+startupIssues.join(', ')+'.':localReadOnlyPreview?'Local preview could not verify the paused Mainnet contracts. Retry.':'Mainnet services are temporarily unavailable.'} retry={state==='unavailable'&&!startupIssues.length?()=>setAttempt(x=>x+1):undefined}/>;
+  if(state!=='ready')return <LaunchScreen message={state==='checking'?'Connecting to Solana Mainnet…':startupIssues.length?'Mainnet configuration incomplete: '+startupIssues.join(', ')+'.':failure} retry={state==='unavailable'&&!startupIssues.length?()=>setAttempt(x=>x+1):undefined}/>;
   return <StartupBoundary><Suspense fallback={<LaunchScreen message="Loading DRIPZ…"/>}><Application/></Suspense></StartupBoundary>;
 }
