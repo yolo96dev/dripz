@@ -2,8 +2,8 @@ import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.
 import { CORE, GAMES, pda, decode, asBig, referralsEnabled, assertMainnet, getPrograms } from './client';
 export const bindingKey = (wallet: PublicKey) => pda(GAMES,'referral-binding',wallet.toBuffer());
 export const rewardKey = (wallet: PublicKey) => pda(GAMES,'referral-reward',wallet.toBuffer());
-export function wagerReferralAccounts(round: PublicKey,wallet: PublicKey): Record<string, PublicKey> { return referralsEnabled ? {binding:bindingKey(wallet),referralWager:pda(GAMES,'referral-wager',round.toBuffer(),wallet.toBuffer())} : {}; }
-export function claimReferralAccounts(round: PublicKey,wallet: PublicKey): Record<string, PublicKey> { return referralsEnabled ? {referralWager:pda(GAMES,'referral-wager',round.toBuffer(),wallet.toBuffer())} : {}; }
+export function wagerReferralAccounts(round: PublicKey,wallet: PublicKey): Record<string, PublicKey> { return {binding:bindingKey(wallet),referralWager:pda(GAMES,'referral-wager',round.toBuffer(),wallet.toBuffer())}; }
+export function claimReferralAccounts(round: PublicKey,wallet: PublicKey): Record<string, PublicKey> { return {referralWager:pda(GAMES,'referral-wager',round.toBuffer(),wallet.toBuffer())}; }
 export async function resolveReferral(c:Connection,name:string) {
  if(!referralsEnabled) throw Error('Referrals disabled');
  if(!/^[a-zA-Z0-9_-]{2,24}$/.test(name)) throw Error('Invalid referral username');

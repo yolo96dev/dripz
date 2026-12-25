@@ -27,7 +27,7 @@ function getProgram(connection: Connection, name: string, expected: PublicKey) {
   if (idl.address !== expected.toBase58()) throw new Error(`${name} IDL address does not match the deployed program.`);
   return new Program(idl, { connection });
 }
-export const getPrograms = (connection: Connection) => ({ core: getProgram(connection,'dripz_core',CORE), games: getProgram(connection,referralsEnabled ? 'dripz_games_referrals' : 'dripz_games',GAMES) });
+export const getPrograms = (connection: Connection) => ({ core: getProgram(connection,'dripz_core',CORE), games: getProgram(connection,'dripz_games',GAMES) });
 export function decode(program: Program, name: string, account: AccountInfo<Buffer> | null, optional = false): any {
   if (!account) { if (optional) return null; throw new Error(`Missing ${name} account`); }
   if (!account.owner.equals(program.programId)) throw new Error(`Wrong owner for ${name}`);

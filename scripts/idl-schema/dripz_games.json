@@ -1,8 +1,500 @@
 {
+  "accounts": [
+    {
+      "discriminator": [
+        188,
+        165,
+        40,
+        64,
+        94,
+        112,
+        220,
+        105
+      ],
+      "name": "AirdropBank"
+    },
+    {
+      "discriminator": [
+        142,
+        49,
+        166,
+        242,
+        50,
+        66,
+        97,
+        188
+      ],
+      "name": "Bank"
+    },
+    {
+      "discriminator": [
+        155,
+        12,
+        170,
+        224,
+        30,
+        250,
+        204,
+        130
+      ],
+      "name": "Config"
+    },
+    {
+      "discriminator": [
+        255,
+        49,
+        175,
+        35,
+        154,
+        206,
+        25,
+        218
+      ],
+      "name": "GamesConfig"
+    },
+    {
+      "discriminator": [
+        152,
+        209,
+        198,
+        133,
+        112,
+        105,
+        144,
+        98
+      ],
+      "name": "JackpotArchiveConfig"
+    },
+    {
+      "discriminator": [
+        57,
+        185,
+        63,
+        99,
+        134,
+        151,
+        239,
+        163
+      ],
+      "name": "JackpotArchivePage"
+    },
+    {
+      "discriminator": [
+        205,
+        222,
+        112,
+        7,
+        165,
+        155,
+        206,
+        218
+      ],
+      "name": "Player"
+    },
+    {
+      "discriminator": [
+        22,
+        207,
+        5,
+        244,
+        67,
+        215,
+        130,
+        156
+      ],
+      "name": "ReferralBinding"
+    },
+    {
+      "discriminator": [
+        208,
+        26,
+        65,
+        47,
+        113,
+        179,
+        92,
+        114
+      ],
+      "name": "ReferralReward"
+    },
+    {
+      "discriminator": [
+        40,
+        67,
+        231,
+        132,
+        24,
+        87,
+        163,
+        164
+      ],
+      "name": "ReferralSettlement"
+    },
+    {
+      "discriminator": [
+        112,
+        204,
+        185,
+        8,
+        77,
+        187,
+        216,
+        112
+      ],
+      "name": "ReferralWager"
+    },
+    {
+      "discriminator": [
+        87,
+        127,
+        165,
+        51,
+        73,
+        78,
+        116,
+        174
+      ],
+      "name": "Round"
+    },
+    {
+      "discriminator": [
+        169,
+        179,
+        241,
+        170,
+        228,
+        255,
+        118,
+        128
+      ],
+      "name": "SpinState"
+    },
+    {
+      "discriminator": [
+        42,
+        172,
+        136,
+        41,
+        240,
+        123,
+        100,
+        204
+      ],
+      "name": "UsernameRecord"
+    },
+    {
+      "discriminator": [
+        158,
+        119,
+        55,
+        77,
+        51,
+        92,
+        176,
+        236
+      ],
+      "name": "WalletNonce"
+    },
+    {
+      "discriminator": [
+        189,
+        31,
+        84,
+        251,
+        1,
+        211,
+        185,
+        155
+      ],
+      "name": "Week"
+    },
+    {
+      "discriminator": [
+        247,
+        116,
+        76,
+        112,
+        97,
+        237,
+        158,
+        136
+      ],
+      "name": "WeeklyBank"
+    }
+  ],
   "address": "$GAMES",
+  "errors": [
+    {
+      "code": 6000,
+      "msg": "Invalid game or amount",
+      "name": "Invalid"
+    },
+    {
+      "code": 6001,
+      "msg": "Wrong phase or deadline",
+      "name": "Timing"
+    },
+    {
+      "code": 6002,
+      "msg": "Invalid or unavailable oracle data",
+      "name": "Oracle"
+    },
+    {
+      "code": 6003,
+      "msg": "Already processed",
+      "name": "Already"
+    },
+    {
+      "code": 6004,
+      "msg": "Arithmetic or rent reserve invariant",
+      "name": "Math"
+    },
+    {
+      "code": 6005,
+      "msg": "Round bet limit reached",
+      "name": "BetLimit"
+    },
+    {
+      "code": 6006,
+      "msg": "Round unique player limit reached",
+      "name": "PlayerLimit"
+    },
+    {
+      "code": 6007,
+      "msg": "Case is not at the head of the settlement queue",
+      "name": "CaseQueue"
+    },
+    {
+      "code": 6008,
+      "msg": "Daily settled wager minimum not met",
+      "name": "DailyWagerMinimum"
+    }
+  ],
+  "events": [
+    {
+      "discriminator": [
+        47,
+        180,
+        234,
+        111,
+        228,
+        99,
+        73,
+        61
+      ],
+      "name": "CaseCancelled"
+    },
+    {
+      "discriminator": [
+        202,
+        20,
+        75,
+        91,
+        74,
+        173,
+        26,
+        189
+      ],
+      "name": "CasePaid"
+    },
+    {
+      "discriminator": [
+        122,
+        165,
+        187,
+        125,
+        69,
+        89,
+        89,
+        80
+      ],
+      "name": "CaseQueued"
+    },
+    {
+      "discriminator": [
+        183,
+        7,
+        239,
+        202,
+        177,
+        137,
+        255,
+        131
+      ],
+      "name": "CaseResolved"
+    },
+    {
+      "discriminator": [
+        217,
+        192,
+        123,
+        72,
+        108,
+        150,
+        248,
+        33
+      ],
+      "name": "Claimed"
+    },
+    {
+      "discriminator": [
+        247,
+        164,
+        21,
+        222,
+        219,
+        178,
+        237,
+        160
+      ],
+      "name": "Entered"
+    },
+    {
+      "discriminator": [
+        56,
+        253,
+        137,
+        175,
+        193,
+        91,
+        110,
+        159
+      ],
+      "name": "FeesRouted"
+    },
+    {
+      "discriminator": [
+        33,
+        144,
+        113,
+        221,
+        113,
+        60,
+        93,
+        158
+      ],
+      "name": "HybridCommitted"
+    },
+    {
+      "discriminator": [
+        231,
+        130,
+        141,
+        192,
+        151,
+        218,
+        196,
+        28
+      ],
+      "name": "HybridVerified"
+    },
+    {
+      "discriminator": [
+        233,
+        97,
+        120,
+        36,
+        162,
+        140,
+        44,
+        90
+      ],
+      "name": "JackpotArchiveCommitted"
+    },
+    {
+      "discriminator": [
+        107,
+        165,
+        37,
+        109,
+        112,
+        198,
+        38,
+        3
+      ],
+      "name": "JackpotCompacted"
+    },
+    {
+      "discriminator": [
+        195,
+        109,
+        77,
+        196,
+        134,
+        226,
+        78,
+        108
+      ],
+      "name": "ReferralClaimed"
+    },
+    {
+      "discriminator": [
+        168,
+        129,
+        33,
+        226,
+        83,
+        56,
+        219,
+        73
+      ],
+      "name": "ReferralCredited"
+    },
+    {
+      "discriminator": [
+        223,
+        197,
+        69,
+        73,
+        86,
+        142,
+        110,
+        193
+      ],
+      "name": "RoundArchived"
+    },
+    {
+      "discriminator": [
+        249,
+        225,
+        66,
+        54,
+        157,
+        200,
+        234,
+        222
+      ],
+      "name": "RoundSettled"
+    }
+  ],
   "instructions": [
     {
-      "name": "accept_admin",
+      "accounts": [
+        {
+          "name": "next",
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
+        }
+      ],
+      "args": [],
       "discriminator": [
         112,
         42,
@@ -13,14 +505,17 @@
         13,
         170
       ],
+      "name": "accept_admin"
+    },
+    {
       "accounts": [
         {
-          "name": "next",
-          "signer": true
+          "name": "authority",
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -36,12 +531,313 @@
               }
             ]
           }
+        },
+        {
+          "name": "archive_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  106,
+                  97,
+                  99,
+                  107,
+                  112,
+                  111,
+                  116,
+                  45,
+                  97,
+                  114,
+                  99,
+                  104,
+                  105,
+                  118,
+                  101,
+                  45,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "round",
+          "writable": true
+        },
+        {
+          "name": "rent_recipient",
+          "writable": true
+        },
+        {
+          "name": "archive_page",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  106,
+                  97,
+                  99,
+                  107,
+                  112,
+                  111,
+                  116,
+                  45,
+                  97,
+                  114,
+                  99,
+                  104,
+                  105,
+                  118,
+                  101,
+                  45,
+                  112,
+                  97,
+                  103,
+                  101
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "page_index"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        },
+        {
+          "name": "referral_settlement",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  115,
+                  101,
+                  116,
+                  116,
+                  108,
+                  101,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "referral_rent_recipient",
+          "writable": true
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "page_index",
+          "type": "u64"
+        },
+        {
+          "name": "state_hash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "supplement_hash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "siblings",
+          "type": {
+            "array": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              6
+            ]
+          }
+        }
+      ],
+      "discriminator": [
+        158,
+        81,
+        73,
+        77,
+        31,
+        199,
+        145,
+        188
+      ],
+      "name": "archive_jackpot"
     },
     {
-      "name": "cancel_open",
+      "accounts": [
+        {
+          "name": "wallet",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "username_record",
+          "pda": {
+            "program": {
+              "kind": "const",
+              "value": "$CORE_BYTES"
+            },
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  117,
+                  115,
+                  101,
+                  114,
+                  110,
+                  97,
+                  109,
+                  101
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "username"
+              }
+            ]
+          }
+        },
+        {
+          "name": "binding",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  98,
+                  105,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "username",
+          "type": "string"
+        }
+      ],
+      "discriminator": [
+        220,
+        68,
+        227,
+        180,
+        227,
+        82,
+        29,
+        99
+      ],
+      "name": "bind_referral"
+    },
+    {
+      "accounts": [
+        {
+          "name": "caller",
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "round",
+          "writable": true
+        },
+        {
+          "name": "wheel_bank",
+          "optional": true,
+          "writable": true
+        },
+        {
+          "name": "spin_state",
+          "optional": true,
+          "writable": true
+        }
+      ],
+      "args": [],
       "discriminator": [
         5,
         64,
@@ -52,63 +848,12 @@
         94,
         24
       ],
-      "accounts": [
-        {
-          "name": "caller",
-          "signer": true
-        },
-        {
-          "name": "config",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  99,
-                  111,
-                  110,
-                  102,
-                  105,
-                  103
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "name": "round",
-          "writable": true
-        },
-        {
-          "name": "wheel_bank",
-          "writable": true,
-          "optional": true
-        },
-        {
-          "name": "spin_state",
-          "writable": true,
-          "optional": true
-        }
-      ],
-      "args": []
+      "name": "cancel_open"
     },
     {
-      "name": "cancel_oracle_timeout",
-      "discriminator": [
-        206,
-        99,
-        51,
-        207,
-        88,
-        243,
-        162,
-        112
-      ],
       "accounts": [
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -123,7 +868,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "round",
@@ -134,19 +880,75 @@
         },
         {
           "name": "wheel_bank",
-          "writable": true,
-          "optional": true
+          "optional": true,
+          "writable": true
         },
         {
           "name": "spin_state",
-          "writable": true,
-          "optional": true
+          "optional": true,
+          "writable": true
         }
       ],
-      "args": []
+      "args": [],
+      "discriminator": [
+        206,
+        99,
+        51,
+        207,
+        88,
+        243,
+        162,
+        112
+      ],
+      "name": "cancel_oracle_timeout"
     },
     {
-      "name": "claim",
+      "accounts": [
+        {
+          "name": "round",
+          "writable": true
+        },
+        {
+          "name": "wallet",
+          "writable": true
+        },
+        {
+          "name": "referral_wager",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  119,
+                  97,
+                  103,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          },
+          "writable": true
+        }
+      ],
+      "args": [],
       "discriminator": [
         62,
         198,
@@ -157,6 +959,9 @@
         108,
         210
       ],
+      "name": "claim"
+    },
+    {
       "accounts": [
         {
           "name": "round",
@@ -167,10 +972,7 @@
           "writable": true
         }
       ],
-      "args": []
-    },
-    {
-      "name": "claim_case",
+      "args": [],
       "discriminator": [
         198,
         228,
@@ -181,20 +983,55 @@
         104,
         18
       ],
+      "name": "claim_case"
+    },
+    {
       "accounts": [
         {
           "name": "round",
           "writable": true
         },
         {
-          "name": "wallet",
+          "name": "house",
           "writable": true
+        },
+        {
+          "name": "referral_settlement",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  115,
+                  101,
+                  116,
+                  116,
+                  108,
+                  101,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              }
+            ]
+          }
         }
       ],
-      "args": []
-    },
-    {
-      "name": "claim_dev_fee",
+      "args": [],
       "discriminator": [
         35,
         84,
@@ -205,20 +1042,116 @@
         7,
         232
       ],
+      "name": "claim_dev_fee"
+    },
+    {
+      "accounts": [
+        {
+          "name": "wallet",
+          "relations": [
+            "reward"
+          ],
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "reward",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  114,
+                  101,
+                  119,
+                  97,
+                  114,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          },
+          "writable": true
+        }
+      ],
+      "args": [],
+      "discriminator": [
+        219,
+        247,
+        18,
+        148,
+        63,
+        247,
+        112,
+        198
+      ],
+      "name": "claim_referral"
+    },
+    {
       "accounts": [
         {
           "name": "round",
           "writable": true
         },
         {
-          "name": "house",
+          "name": "rent_recipient",
+          "writable": true
+        },
+        {
+          "name": "referral_settlement",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  115,
+                  101,
+                  116,
+                  116,
+                  108,
+                  101,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "referral_rent_recipient",
           "writable": true
         }
       ],
-      "args": []
-    },
-    {
-      "name": "close_round",
+      "args": [],
       "discriminator": [
         149,
         14,
@@ -229,6 +1162,9 @@
         234,
         37
       ],
+      "name": "close_round"
+    },
+    {
       "accounts": [
         {
           "name": "round",
@@ -237,12 +1173,44 @@
         {
           "name": "rent_recipient",
           "writable": true
+        },
+        {
+          "name": "referral_settlement",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  115,
+                  101,
+                  116,
+                  116,
+                  108,
+                  101,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              }
+            ]
+          }
         }
       ],
-      "args": []
-    },
-    {
-      "name": "compact_jackpot",
+      "args": [],
       "discriminator": [
         22,
         53,
@@ -253,41 +1221,19 @@
         118,
         0
       ],
-      "accounts": [
-        {
-          "name": "round",
-          "writable": true
-        },
-        {
-          "name": "rent_recipient",
-          "writable": true
-        }
-      ],
-      "args": []
+      "name": "compact_jackpot"
     },
     {
-      "name": "configure",
-      "discriminator": [
-        245,
-        7,
-        108,
-        117,
-        95,
-        196,
-        54,
-        217
-      ],
       "accounts": [
         {
           "name": "admin",
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -302,7 +1248,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -322,10 +1269,54 @@
           "name": "jp_duration",
           "type": "i64"
         }
-      ]
+      ],
+      "discriminator": [
+        245,
+        7,
+        108,
+        117,
+        95,
+        196,
+        54,
+        217
+      ],
+      "name": "configure"
     },
     {
-      "name": "configure_case_eligibility",
+      "accounts": [
+        {
+          "name": "admin",
+          "relations": [
+            "config"
+          ],
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "min_lifetime_xp_micros",
+          "type": "u64"
+        }
+      ],
       "discriminator": [
         17,
         32,
@@ -336,17 +1327,19 @@
         92,
         184
       ],
+      "name": "configure_case_eligibility"
+    },
+    {
       "accounts": [
         {
           "name": "admin",
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -361,39 +1354,39 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         }
       ],
       "args": [
         {
-          "name": "min_lifetime_xp_micros",
+          "name": "min_daily_lamports",
           "type": "u64"
         }
-      ]
+      ],
+      "discriminator": [
+        234,
+        71,
+        126,
+        206,
+        151,
+        201,
+        114,
+        244
+      ],
+      "name": "configure_daily_case_minimum"
     },
     {
-      "name": "configure_economics",
-      "discriminator": [
-        138,
-        106,
-        39,
-        56,
-        110,
-        220,
-        138,
-        81
-      ],
       "accounts": [
         {
           "name": "admin",
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -408,7 +1401,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -457,31 +1451,30 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        138,
+        106,
+        39,
+        56,
+        110,
+        220,
+        138,
+        81
+      ],
+      "name": "configure_economics"
     },
     {
-      "name": "configure_features",
-      "discriminator": [
-        158,
-        236,
-        33,
-        136,
-        1,
-        151,
-        138,
-        47
-      ],
       "accounts": [
         {
           "name": "admin",
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -496,7 +1489,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -538,31 +1532,31 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        158,
+        236,
+        33,
+        136,
+        1,
+        151,
+        138,
+        47
+      ],
+      "name": "configure_features"
     },
     {
-      "name": "configure_timeouts",
-      "discriminator": [
-        93,
-        228,
-        215,
-        145,
-        47,
-        87,
-        112,
-        229
-      ],
       "accounts": [
         {
           "name": "admin",
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -578,6 +1572,96 @@
               }
             ]
           }
+        },
+        {
+          "name": "archive_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  106,
+                  97,
+                  99,
+                  107,
+                  112,
+                  111,
+                  116,
+                  45,
+                  97,
+                  114,
+                  99,
+                  104,
+                  105,
+                  118,
+                  101,
+                  45,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "authority",
+          "type": "pubkey"
+        },
+        {
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "discriminator": [
+        85,
+        88,
+        134,
+        183,
+        159,
+        0,
+        143,
+        249
+      ],
+      "name": "configure_jackpot_archive"
+    },
+    {
+      "accounts": [
+        {
+          "name": "admin",
+          "relations": [
+            "config"
+          ],
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -597,29 +1681,28 @@
           "name": "instant",
           "type": "i64"
         }
-      ]
+      ],
+      "discriminator": [
+        93,
+        228,
+        215,
+        145,
+        47,
+        87,
+        112,
+        229
+      ],
+      "name": "configure_timeouts"
     },
     {
-      "name": "create_compact_jackpot",
-      "discriminator": [
-        185,
-        125,
-        134,
-        144,
-        173,
-        158,
-        132,
-        220
-      ],
       "accounts": [
         {
           "name": "payer",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -634,7 +1717,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "round",
@@ -644,8 +1728,8 @@
           "name": "rent_reserve"
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -653,25 +1737,25 @@
           "name": "nonce",
           "type": "u64"
         }
-      ]
+      ],
+      "discriminator": [
+        185,
+        125,
+        134,
+        144,
+        173,
+        158,
+        132,
+        220
+      ],
+      "name": "create_compact_jackpot"
     },
     {
-      "name": "create_flip",
-      "discriminator": [
-        94,
-        179,
-        69,
-        178,
-        236,
-        34,
-        88,
-        200
-      ],
       "accounts": [
         {
           "name": "creator",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
@@ -697,7 +1781,6 @@
         },
         {
           "name": "nonce_state",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -715,14 +1798,83 @@
                 "path": "creator"
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "price"
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        },
+        {
+          "name": "binding",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  98,
+                  105,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "creator"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "referral_wager",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  119,
+                  97,
+                  103,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              },
+              {
+                "kind": "account",
+                "path": "creator"
+              }
+            ]
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -747,29 +1899,28 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        94,
+        179,
+        69,
+        178,
+        236,
+        34,
+        88,
+        200
+      ],
+      "name": "create_flip"
     },
     {
-      "name": "create_hybrid_jackpot",
-      "discriminator": [
-        45,
-        189,
-        6,
-        163,
-        214,
-        228,
-        133,
-        167
-      ],
       "accounts": [
         {
           "name": "payer",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -784,7 +1935,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "round",
@@ -803,12 +1955,12 @@
           "writable": true
         },
         {
-          "name": "vrf_program",
-          "address": "VRFzZoJdhFWL8rkvu87LpKM3RbcVezpMEc6X5GVDr7y"
+          "address": "VRFzZoJdhFWL8rkvu87LpKM3RbcVezpMEc6X5GVDr7y",
+          "name": "vrf_program"
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -825,29 +1977,28 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        45,
+        189,
+        6,
+        163,
+        214,
+        228,
+        133,
+        167
+      ],
+      "name": "create_hybrid_jackpot"
     },
     {
-      "name": "create_jackpot",
-      "discriminator": [
-        85,
-        255,
-        102,
-        109,
-        3,
-        27,
-        196,
-        241
-      ],
       "accounts": [
         {
           "name": "payer",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -862,15 +2013,16 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "round",
           "writable": true
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -878,25 +2030,25 @@
           "name": "nonce",
           "type": "u64"
         }
-      ]
+      ],
+      "discriminator": [
+        85,
+        255,
+        102,
+        109,
+        3,
+        27,
+        196,
+        241
+      ],
+      "name": "create_jackpot"
     },
     {
-      "name": "create_spin",
-      "discriminator": [
-        53,
-        218,
-        187,
-        254,
-        186,
-        203,
-        201,
-        18
-      ],
       "accounts": [
         {
           "name": "player",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
@@ -919,6 +2071,10 @@
         {
           "name": "core_player",
           "pda": {
+            "program": {
+              "kind": "const",
+              "value": "$CORE_BYTES"
+            },
             "seeds": [
               {
                 "kind": "const",
@@ -935,16 +2091,11 @@
                 "kind": "account",
                 "path": "player"
               }
-            ],
-            "program": {
-              "kind": "const",
-              "value": "$CORE_BYTES"
-            }
+            ]
           }
         },
         {
           "name": "spin_state",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -961,11 +2112,11 @@
                 "path": "player"
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "nonce_state",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -983,7 +2134,8 @@
                 "path": "player"
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "round",
@@ -994,8 +2146,8 @@
           "writable": true
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -1012,25 +2164,125 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        53,
+        218,
+        187,
+        254,
+        186,
+        203,
+        201,
+        18
+      ],
+      "name": "create_spin"
     },
     {
-      "name": "credit_xp",
-      "discriminator": [
-        118,
-        177,
-        70,
-        84,
-        75,
-        147,
-        173,
-        231
+      "accounts": [
+        {
+          "name": "round",
+          "writable": true
+        },
+        {
+          "name": "referral_settlement",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  115,
+                  101,
+                  116,
+                  116,
+                  108,
+                  101,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "player",
+          "writable": true
+        },
+        {
+          "name": "referral_wager",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  119,
+                  97,
+                  103,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              },
+              {
+                "kind": "account",
+                "path": "player"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "reward",
+          "optional": true,
+          "writable": true
+        }
       ],
+      "args": [],
+      "discriminator": [
+        48,
+        123,
+        107,
+        168,
+        224,
+        104,
+        251,
+        245
+      ],
+      "name": "credit_referral"
+    },
+    {
       "accounts": [
         {
           "name": "payer",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "round",
@@ -1064,8 +2316,8 @@
           }
         },
         {
-          "name": "core_program",
-          "address": "$CORE"
+          "address": "$CORE",
+          "name": "core_program"
         },
         {
           "name": "core_config"
@@ -1090,29 +2342,29 @@
           "writable": true
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
-      "args": []
+      "args": [],
+      "discriminator": [
+        118,
+        177,
+        70,
+        84,
+        75,
+        147,
+        173,
+        231
+      ],
+      "name": "credit_xp"
     },
     {
-      "name": "enter",
-      "discriminator": [
-        139,
-        49,
-        209,
-        114,
-        88,
-        91,
-        77,
-        134
-      ],
       "accounts": [
         {
           "name": "player",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
@@ -1140,8 +2392,76 @@
           "name": "price"
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        },
+        {
+          "name": "binding",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  98,
+                  105,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "player"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "referral_wager",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  119,
+                  97,
+                  103,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              },
+              {
+                "kind": "account",
+                "path": "player"
+              }
+            ]
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -1158,10 +2478,41 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        139,
+        49,
+        209,
+        114,
+        88,
+        91,
+        77,
+        134
+      ],
+      "name": "enter"
     },
     {
-      "name": "fund_bank",
+      "accounts": [
+        {
+          "name": "funder",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "bank",
+          "writable": true
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ],
       "discriminator": [
         168,
         176,
@@ -1172,49 +2523,18 @@
         239,
         247
       ],
-      "accounts": [
-        {
-          "name": "funder",
-          "writable": true,
-          "signer": true
-        },
-        {
-          "name": "bank",
-          "writable": true
-        },
-        {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
-        }
-      ],
-      "args": [
-        {
-          "name": "amount",
-          "type": "u64"
-        }
-      ]
+      "name": "fund_bank"
     },
     {
-      "name": "initialize",
-      "discriminator": [
-        175,
-        175,
-        109,
-        31,
-        13,
-        152,
-        155,
-        237
-      ],
       "accounts": [
         {
           "name": "admin",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
-          "name": "program",
-          "address": "$GAMES"
+          "address": "$GAMES",
+          "name": "program"
         },
         {
           "name": "program_data"
@@ -1224,7 +2544,6 @@
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -1239,11 +2558,12 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -1259,28 +2579,28 @@
           "name": "admin_wallet",
           "type": "pubkey"
         }
-      ]
+      ],
+      "discriminator": [
+        175,
+        175,
+        109,
+        31,
+        13,
+        152,
+        155,
+        237
+      ],
+      "name": "initialize"
     },
     {
-      "name": "initialize_bank",
-      "discriminator": [
-        217,
-        55,
-        77,
-        45,
-        245,
-        197,
-        75,
-        140
-      ],
       "accounts": [
         {
           "name": "admin",
-          "writable": true,
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
@@ -1305,8 +2625,8 @@
           "writable": true
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -1314,31 +2634,90 @@
           "name": "kind",
           "type": "u8"
         }
-      ]
+      ],
+      "discriminator": [
+        217,
+        55,
+        77,
+        45,
+        245,
+        197,
+        75,
+        140
+      ],
+      "name": "initialize_bank"
     },
     {
-      "name": "propose_admin",
-      "discriminator": [
-        121,
-        214,
-        199,
-        212,
-        87,
-        39,
-        117,
-        234
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "referrer"
+        },
+        {
+          "name": "reward",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  114,
+                  101,
+                  119,
+                  97,
+                  114,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "referrer"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
+        }
       ],
+      "args": [],
+      "discriminator": [
+        95,
+        143,
+        164,
+        28,
+        124,
+        175,
+        173,
+        119
+      ],
+      "name": "initialize_referral_reward"
+    },
+    {
       "accounts": [
         {
           "name": "admin",
-          "signer": true,
           "relations": [
             "config"
-          ]
+          ],
+          "signer": true
         },
         {
           "name": "config",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -1353,7 +2732,8 @@
                 ]
               }
             ]
-          }
+          },
+          "writable": true
         }
       ],
       "args": [
@@ -1361,25 +2741,25 @@
           "name": "next",
           "type": "pubkey"
         }
-      ]
+      ],
+      "discriminator": [
+        121,
+        214,
+        199,
+        212,
+        87,
+        39,
+        117,
+        234
+      ],
+      "name": "propose_admin"
     },
     {
-      "name": "request_randomness",
-      "discriminator": [
-        213,
-        5,
-        173,
-        166,
-        37,
-        236,
-        31,
-        18
-      ],
       "accounts": [
         {
           "name": "payer",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "round",
@@ -1398,12 +2778,12 @@
           "writable": true
         },
         {
-          "name": "vrf_program",
-          "address": "VRFzZoJdhFWL8rkvu87LpKM3RbcVezpMEc6X5GVDr7y"
+          "address": "VRFzZoJdhFWL8rkvu87LpKM3RbcVezpMEc6X5GVDr7y",
+          "name": "vrf_program"
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
       "args": [
@@ -1416,10 +2796,54 @@
             ]
           }
         }
-      ]
+      ],
+      "discriminator": [
+        213,
+        5,
+        173,
+        166,
+        37,
+        236,
+        31,
+        18
+      ],
+      "name": "request_randomness"
     },
     {
-      "name": "set_house",
+      "accounts": [
+        {
+          "name": "admin",
+          "relations": [
+            "config"
+          ],
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "house",
+          "type": "pubkey"
+        }
+      ],
       "discriminator": [
         61,
         250,
@@ -1430,80 +2854,17 @@
         135,
         165
       ],
-      "accounts": [
-        {
-          "name": "admin",
-          "signer": true,
-          "relations": [
-            "config"
-          ]
-        },
-        {
-          "name": "config",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  99,
-                  111,
-                  110,
-                  102,
-                  105,
-                  103
-                ]
-              }
-            ]
-          }
-        }
-      ],
-      "args": [
-        {
-          "name": "house",
-          "type": "pubkey"
-        }
-      ]
+      "name": "set_house"
     },
     {
-      "name": "settle",
-      "discriminator": [
-        175,
-        42,
-        185,
-        87,
-        144,
-        131,
-        102,
-        212
-      ],
       "accounts": [
         {
           "name": "core_config",
           "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  99,
-                  111,
-                  110,
-                  102,
-                  105,
-                  103
-                ]
-              }
-            ],
             "program": {
               "kind": "const",
               "value": "$CORE_BYTES"
-            }
-          }
-        },
-        {
-          "name": "config",
-          "writable": true,
-          "pda": {
+            },
             "seeds": [
               {
                 "kind": "const",
@@ -1518,6 +2879,25 @@
               }
             ]
           }
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          },
+          "writable": true
         },
         {
           "name": "round",
@@ -1545,6 +2925,10 @@
         {
           "name": "weekly_bank",
           "pda": {
+            "program": {
+              "kind": "const",
+              "value": "$CORE_BYTES"
+            },
             "seeds": [
               {
                 "kind": "const",
@@ -1562,17 +2946,16 @@
                   107
                 ]
               }
-            ],
-            "program": {
-              "kind": "const",
-              "value": "$CORE_BYTES"
-            }
+            ]
           }
         },
         {
           "name": "weekly_week",
-          "writable": true,
           "pda": {
+            "program": {
+              "kind": "const",
+              "value": "$CORE_BYTES"
+            },
             "seeds": [
               {
                 "kind": "const",
@@ -1584,21 +2967,21 @@
                 ]
               },
               {
+                "account": "Week",
                 "kind": "account",
-                "path": "weekly_week.id",
-                "account": "Week"
+                "path": "weekly_week.id"
               }
-            ],
-            "program": {
-              "kind": "const",
-              "value": "$CORE_BYTES"
-            }
-          }
+            ]
+          },
+          "writable": true
         },
         {
           "name": "airdrop_bank",
-          "writable": true,
           "pda": {
+            "program": {
+              "kind": "const",
+              "value": "$CORE_BYTES"
+            },
             "seeds": [
               {
                 "kind": "const",
@@ -1617,28 +3000,70 @@
                   107
                 ]
               }
-            ],
-            "program": {
-              "kind": "const",
-              "value": "$CORE_BYTES"
-            }
-          }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "referral_settlement",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  102,
+                  101,
+                  114,
+                  114,
+                  97,
+                  108,
+                  45,
+                  115,
+                  101,
+                  116,
+                  116,
+                  108,
+                  101,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              }
+            ]
+          },
+          "writable": true
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "name": "system_program"
         }
       ],
-      "args": []
+      "args": [],
+      "discriminator": [
+        175,
+        42,
+        185,
+        87,
+        144,
+        131,
+        102,
+        212
+      ],
+      "name": "settle"
     },
     {
-      "name": "settle_case",
-      "discriminator": [
-        222,
-        233,
-        67,
-        200,
-        167,
-        221,
-        116,
-        216
-      ],
       "accounts": [
         {
           "name": "round",
@@ -1646,7 +3071,6 @@
         },
         {
           "name": "spin_state",
-          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -1659,12 +3083,13 @@
                 ]
               },
               {
+                "account": "Round",
                 "kind": "account",
-                "path": "round.creator",
-                "account": "Round"
+                "path": "round.creator"
               }
             ]
-          }
+          },
+          "writable": true
         },
         {
           "name": "wheel_bank",
@@ -1675,24 +3100,24 @@
         },
         {
           "name": "wallet",
-          "writable": true,
-          "optional": true
+          "optional": true,
+          "writable": true
         }
       ],
-      "args": []
+      "args": [],
+      "discriminator": [
+        222,
+        233,
+        67,
+        200,
+        167,
+        221,
+        116,
+        216
+      ],
+      "name": "settle_case"
     },
     {
-      "name": "verify_hybrid_jackpot",
-      "discriminator": [
-        21,
-        128,
-        19,
-        39,
-        231,
-        34,
-        104,
-        141
-      ],
       "accounts": [
         {
           "name": "round",
@@ -1716,25 +3141,25 @@
           "name": "witness",
           "type": "bytes"
         }
-      ]
+      ],
+      "discriminator": [
+        21,
+        128,
+        19,
+        39,
+        231,
+        34,
+        104,
+        141
+      ],
+      "name": "verify_hybrid_jackpot"
     },
     {
-      "name": "withdraw_jackpot_rent",
-      "discriminator": [
-        17,
-        115,
-        44,
-        19,
-        149,
-        73,
-        33,
-        44
-      ],
       "accounts": [
         {
           "name": "creator",
-          "writable": true,
-          "signer": true
+          "signer": true,
+          "writable": true
         },
         {
           "name": "config",
@@ -1759,508 +3184,28 @@
           "writable": true
         },
         {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
-        }
-      ],
-      "args": []
-    },
-    {
-      "name": "configure_jackpot_archive",
-      "discriminator": [
-        85,
-        88,
-        134,
-        183,
-        159,
-        0,
-        143,
-        249
-      ],
-      "accounts": [
-        {
-          "name": "admin",
-          "writable": true,
-          "signer": true
-        },
-        {
-          "name": "config"
-        },
-        {
-          "name": "archive_config",
-          "writable": true
-        },
-        {
+          "address": "11111111111111111111111111111111",
           "name": "system_program"
         }
       ],
-      "args": [
-        {
-          "name": "authority",
-          "type": "pubkey"
-        },
-        {
-          "name": "enabled",
-          "type": "bool"
-        }
-      ]
-    },
-    {
-      "name": "archive_jackpot",
+      "args": [],
       "discriminator": [
-        158,
-        81,
-        73,
-        77,
-        31,
-        199,
-        145,
-        188
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "writable": true,
-          "signer": true
-        },
-        {
-          "name": "config"
-        },
-        {
-          "name": "archive_config"
-        },
-        {
-          "name": "round",
-          "writable": true
-        },
-        {
-          "name": "rent_recipient",
-          "writable": true
-        },
-        {
-          "name": "archive_page",
-          "writable": true
-        },
-        {
-          "name": "system_program"
-        }
-      ],
-      "args": [
-        {
-          "name": "page_index",
-          "type": "u64"
-        },
-        {
-          "name": "state_hash",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        },
-        {
-          "name": "supplement_hash",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        },
-        {
-          "name": "siblings",
-          "type": {
-            "array": [
-              {
-                "array": [
-                  "u8",
-                  32
-                ]
-              },
-              6
-            ]
-          }
-        }
-      ]
-    }
-  ],
-  "accounts": [
-    {
-      "name": "AirdropBank",
-      "discriminator": [
-        188,
-        165,
-        40,
-        64,
-        94,
-        112,
-        220,
-        105
-      ]
-    },
-    {
-      "name": "Bank",
-      "discriminator": [
-        142,
-        49,
-        166,
-        242,
-        50,
-        66,
-        97,
-        188
-      ]
-    },
-    {
-      "name": "Config",
-      "discriminator": [
-        155,
-        12,
-        170,
-        224,
-        30,
-        250,
-        204,
-        130
-      ]
-    },
-    {
-      "name": "GamesConfig",
-      "discriminator": [
-        255,
-        49,
-        175,
-        35,
-        154,
-        206,
-        25,
-        218
-      ]
-    },
-    {
-      "name": "Player",
-      "discriminator": [
-        205,
-        222,
-        112,
-        7,
-        165,
-        155,
-        206,
-        218
-      ]
-    },
-    {
-      "name": "Round",
-      "discriminator": [
-        87,
-        127,
-        165,
-        51,
-        73,
-        78,
-        116,
-        174
-      ]
-    },
-    {
-      "name": "SpinState",
-      "discriminator": [
-        169,
-        179,
-        241,
-        170,
-        228,
-        255,
-        118,
-        128
-      ]
-    },
-    {
-      "name": "WalletNonce",
-      "discriminator": [
-        158,
-        119,
-        55,
-        77,
-        51,
-        92,
-        176,
-        236
-      ]
-    },
-    {
-      "name": "Week",
-      "discriminator": [
-        189,
-        31,
-        84,
-        251,
-        1,
-        211,
-        185,
-        155
-      ]
-    },
-    {
-      "name": "WeeklyBank",
-      "discriminator": [
-        247,
-        116,
-        76,
-        112,
-        97,
-        237,
-        158,
-        136
-      ]
-    },
-    {
-      "name": "JackpotArchiveConfig",
-      "discriminator": [
-        152,
-        209,
-        198,
-        133,
-        112,
-        105,
-        144,
-        98
-      ]
-    },
-    {
-      "name": "JackpotArchivePage",
-      "discriminator": [
-        57,
-        185,
-        63,
-        99,
-        134,
-        151,
-        239,
-        163
-      ]
-    }
-  ],
-  "events": [
-    {
-      "name": "CaseCancelled",
-      "discriminator": [
-        47,
-        180,
-        234,
-        111,
-        228,
-        99,
-        73,
-        61
-      ]
-    },
-    {
-      "name": "CasePaid",
-      "discriminator": [
-        202,
-        20,
-        75,
-        91,
-        74,
-        173,
-        26,
-        189
-      ]
-    },
-    {
-      "name": "CaseQueued",
-      "discriminator": [
-        122,
-        165,
-        187,
-        125,
-        69,
-        89,
-        89,
-        80
-      ]
-    },
-    {
-      "name": "CaseResolved",
-      "discriminator": [
-        183,
-        7,
-        239,
-        202,
-        177,
-        137,
-        255,
-        131
-      ]
-    },
-    {
-      "name": "Claimed",
-      "discriminator": [
-        217,
-        192,
-        123,
-        72,
-        108,
-        150,
-        248,
-        33
-      ]
-    },
-    {
-      "name": "Entered",
-      "discriminator": [
-        247,
-        164,
-        21,
-        222,
-        219,
-        178,
-        237,
-        160
-      ]
-    },
-    {
-      "name": "FeesRouted",
-      "discriminator": [
-        56,
-        253,
-        137,
-        175,
-        193,
-        91,
-        110,
-        159
-      ]
-    },
-    {
-      "name": "HybridCommitted",
-      "discriminator": [
-        33,
-        144,
-        113,
-        221,
-        113,
-        60,
-        93,
-        158
-      ]
-    },
-    {
-      "name": "HybridVerified",
-      "discriminator": [
-        231,
-        130,
-        141,
-        192,
-        151,
-        218,
-        196,
-        28
-      ]
-    },
-    {
-      "name": "JackpotCompacted",
-      "discriminator": [
-        107,
-        165,
-        37,
-        109,
-        112,
-        198,
-        38,
-        3
-      ]
-    },
-    {
-      "name": "RoundArchived",
-      "discriminator": [
-        223,
-        197,
-        69,
-        73,
-        86,
-        142,
-        110,
-        193
-      ]
-    },
-    {
-      "name": "RoundSettled",
-      "discriminator": [
-        249,
-        225,
-        66,
-        54,
-        157,
-        200,
-        234,
-        222
-      ]
-    },
-    {
-      "name": "JackpotArchiveCommitted",
-      "discriminator": [
-        233,
-        97,
-        120,
-        36,
-        162,
-        140,
+        17,
+        115,
         44,
-        90
-      ]
-    }
-  ],
-  "errors": [
-    {
-      "code": 6000,
-      "name": "Invalid",
-      "msg": "Invalid game or amount"
-    },
-    {
-      "code": 6001,
-      "name": "Timing",
-      "msg": "Wrong phase or deadline"
-    },
-    {
-      "code": 6002,
-      "name": "Oracle",
-      "msg": "Invalid or unavailable oracle data"
-    },
-    {
-      "code": 6003,
-      "name": "Already",
-      "msg": "Already processed"
-    },
-    {
-      "code": 6004,
-      "name": "Math",
-      "msg": "Arithmetic or rent reserve invariant"
-    },
-    {
-      "code": 6005,
-      "name": "BetLimit",
-      "msg": "Round bet limit reached"
-    },
-    {
-      "code": 6006,
-      "name": "PlayerLimit",
-      "msg": "Round unique player limit reached"
-    },
-    {
-      "code": 6007,
-      "name": "CaseQueue",
-      "msg": "Case is not at the head of the settlement queue"
+        19,
+        149,
+        73,
+        33,
+        44
+      ],
+      "name": "withdraw_jackpot_rent"
     }
   ],
   "types": [
     {
       "name": "AirdropBank",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -2274,13 +3219,13 @@
             "name": "active_until",
             "type": "i64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Bank",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -2298,13 +3243,13 @@
             "name": "next_case_to_settle",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "CaseCancelled",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2318,13 +3263,13 @@
             "name": "sequence",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "CasePaid",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2342,13 +3287,13 @@
             "name": "amount",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "CaseQueued",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2362,13 +3307,13 @@
             "name": "sequence",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "CaseResolved",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2402,13 +3347,13 @@
             "name": "paid",
             "type": "bool"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Claimed",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2426,13 +3371,13 @@
             "name": "refund",
             "type": "bool"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Config",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -2503,13 +3448,13 @@
             "name": "min_airdrop_xp_micros",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Entered",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round_creator",
@@ -2565,13 +3510,13 @@
             "name": "bet_number",
             "type": "u16"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Entry",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "wallet",
@@ -2593,13 +3538,13 @@
             "name": "xp_credited",
             "type": "bool"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "FeesRouted",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2625,13 +3570,13 @@
             "name": "progressive_each",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "GamesConfig",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -2775,14 +3720,18 @@
                 5
               ]
             }
+          },
+          {
+            "name": "min_case_daily_lamports",
+            "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "HybridCommitted",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2805,13 +3754,13 @@
             "name": "beacon_round",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "HybridVerified",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2839,13 +3788,91 @@
               ]
             }
           }
-        ]
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "JackpotArchiveCommitted",
+      "type": {
+        "fields": [
+          {
+            "name": "round",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "commitment",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "rent_returned",
+            "type": "u64"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "JackpotArchiveConfig",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "enabled",
+            "type": "bool"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "JackpotArchivePage",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "page_index",
+            "type": "u64"
+          },
+          {
+            "name": "bitmap",
+            "type": "u64"
+          },
+          {
+            "name": "root",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "JackpotCompacted",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -2876,13 +3903,13 @@
               ]
             }
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Leader",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "wallet",
@@ -2896,13 +3923,13 @@
             "name": "claimed",
             "type": "bool"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Player",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -2970,14 +3997,174 @@
           {
             "name": "updated_at",
             "type": "i64"
+          },
+          {
+            "name": "daily_settlement_day",
+            "type": "i64"
+          },
+          {
+            "name": "daily_wager_lamports",
+            "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "ReferralBinding",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "referrer",
+            "type": "pubkey"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "ReferralClaimed",
+      "type": {
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "ReferralCredited",
+      "type": {
+        "fields": [
+          {
+            "name": "round",
+            "type": "pubkey"
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "referrer",
+            "type": "pubkey"
+          },
+          {
+            "name": "volume",
+            "type": "u64"
+          },
+          {
+            "name": "commission",
+            "type": "u64"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "ReferralReward",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "earned",
+            "type": "u64"
+          },
+          {
+            "name": "claimed",
+            "type": "u64"
+          },
+          {
+            "name": "volume",
+            "type": "u64"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "ReferralSettlement",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "round",
+            "type": "pubkey"
+          },
+          {
+            "name": "payer",
+            "type": "pubkey"
+          },
+          {
+            "name": "gross_dev",
+            "type": "u64"
+          },
+          {
+            "name": "cursor",
+            "type": "u16"
+          },
+          {
+            "name": "commission",
+            "type": "u64"
+          }
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "ReferralWager",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "round",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "referrer",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Round",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -3222,13 +4409,13 @@
               }
             }
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "RoundArchived",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -3281,13 +4468,13 @@
             "name": "state",
             "type": "u8"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "RoundSettled",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "round",
@@ -3322,13 +4509,13 @@
             "name": "outcome",
             "type": "u8"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "SpinState",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -3350,13 +4537,29 @@
             "name": "pending",
             "type": "pubkey"
           }
-        ]
+        ],
+        "kind": "struct"
+      }
+    },
+    {
+      "name": "UsernameRecord",
+      "type": {
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          }
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "WalletNonce",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "wallet",
@@ -3366,13 +4569,13 @@
             "name": "next",
             "type": "u64"
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "Week",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -3425,13 +4628,13 @@
               }
             }
           }
-        ]
+        ],
+        "kind": "struct"
       }
     },
     {
       "name": "WeeklyBank",
       "type": {
-        "kind": "struct",
         "fields": [
           {
             "name": "version",
@@ -3441,85 +4644,8 @@
             "name": "last_finalized",
             "type": "u64"
           }
-        ]
-      }
-    },
-    {
-      "name": "JackpotArchiveConfig",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "authority",
-            "type": "pubkey"
-          },
-          {
-            "name": "enabled",
-            "type": "bool"
-          }
-        ]
-      }
-    },
-    {
-      "name": "JackpotArchivePage",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "page_index",
-            "type": "u64"
-          },
-          {
-            "name": "bitmap",
-            "type": "u64"
-          },
-          {
-            "name": "root",
-            "type": {
-              "array": [
-                "u8",
-                32
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "name": "JackpotArchiveCommitted",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "round",
-            "type": "pubkey"
-          },
-          {
-            "name": "nonce",
-            "type": "u64"
-          },
-          {
-            "name": "commitment",
-            "type": {
-              "array": [
-                "u8",
-                32
-              ]
-            }
-          },
-          {
-            "name": "rent_returned",
-            "type": "u64"
-          }
-        ]
+        ],
+        "kind": "struct"
       }
     }
   ]

@@ -1,5 +1,5 @@
 import { dailyCaseEnabled } from "@/solana/deployment";
-import { CORE, GAMES, EMPTY, pda, asBig, assertMainnet, decode } from "@/solana/client";
+import { CORE, GAMES, EMPTY, pda, asBig, assertMainnet, decode, amount as formatChainAmount } from "@/solana/client";
 import { account, checked, availableBank, roundKey, buildCase, sendChecked, invalidateRounds, listRounds } from "@/solana/actions";
 "use client";
 
@@ -12,7 +12,7 @@ import SeasonalBackdrop from "@/components/seasons/SeasonalBackdrop";
 import DripzImg from "@/assets/dripz.png";
 import { landingProfile, SNAP_MS } from "@/lib/jackpotAnimation";
 import { safeProfileImage } from "@/lib/jackpotSafety";
-import { caseEligibility, caseLevel, casePreviewFresh, readCaseClock, canDiscardCaseReference } from "@/lib/dailyCaseSafety";
+import { caseEligibility, caseDailyWager, caseLevel, casePreviewFresh, readCaseClock, canDiscardCaseReference } from "@/lib/dailyCaseSafety";
 import { pendingSubmission, submissionInFlight, checkPendingSubmission, acknowledgePendingSubmission, SUBMISSION_EVENT, WalletContextChangedError, SubmissionUncertainError } from "@/solana/submissionRecovery";
 import { Buffer } from "buffer";
 
@@ -293,6 +293,9 @@ type TierRow = {
 
 type SpinPreview = {
   can_spin: boolean;
+  minimum_daily_lamports?: string;
+  daily_wager_lamports?: string;
+  eligibility_reason?: string;
   pending?: boolean;
   target_slot?: number;
   next_spin_ts_ms?: number;
@@ -1175,7 +1178,10 @@ function DailyCaseSession({
     const next = asBig(state?.nextEligible??0);
     const paused = !!(g.paused || (g.pausedMask&4));
     const minimum = asBig(g.minCaseXpMicros);
-    return { g, now, state, total, pending, next, paused, minimum };
+    const dailySettlementDay = player ? asBig(player.dailySettlementDay) : 0n;
+    const dailyWagerLamports = player ? asBig(player.dailyWagerLamports) : 0n;
+    const minimumDailyLamports = asBig(g.minCaseDailyLamports);
+    return { g, now, state, total, pending, next, paused, minimum, dailySettlementDay, dailyWagerLamports, minimumDailyLamports };
   }
   function loadPreview(): Promise<void> {
     if (!sessionActive() || caseLock.current || modeRef.current !== "SLOW" || document.hidden) return Promise.resolve();
@@ -1202,10 +1208,13 @@ function DailyCaseSession({
         const tiers:TierRow[]=([0,1,2,3,4] as const).map(tier=>({tier,label:'',rewardLamports:((balance*BigInt(weights.tiers_bps[tier]))/10000n).toString(),chancePct:chancePct[tier]}));
         const browserNow=Date.now();
         const cooldown=next>now?Number((next-now)*1000n):0;
-        const canOpen=!!publicKey&&!caseEligibility({paused,pending:!!pendingKey,totalMicros:total,minimumMicros:minimum,nextEligible:0n,now});
+        const eligibilityReason=caseEligibility({...elig, pending:!!pendingKey,totalMicros:total,minimumMicros:minimum,nextEligible:0n});
+        let dailyWager: bigint | undefined;
+        try { dailyWager=caseDailyWager(elig); } catch { /* Fail closed; pending cases remain recoverable. */ }
+        const canOpen=!!publicKey&&!eligibilityReason;
         previewErrorShown.current=false;
         setPreviewAt(browserNow);setNowMs(browserNow);
-        setConfig(cfg);setPreview({can_spin:canOpen,pending:!!pendingKey,next_spin_ts_ms:cooldown?browserNow+cooldown:undefined,tiers,level,balance_lamports:balance.toString(),cooldown_ms:Number(cfg.cooldown_ms)});
+        setConfig(cfg);setPreview({can_spin:canOpen,minimum_daily_lamports:dailyWager===undefined?undefined:elig.minimumDailyLamports.toString(),daily_wager_lamports:dailyWager?.toString(),eligibility_reason:eligibilityReason??undefined,pending:!!pendingKey,next_spin_ts_ms:cooldown?browserNow+cooldown:undefined,tiers,level,balance_lamports:balance.toString(),cooldown_ms:Number(cfg.cooldown_ms)});
       } catch(e:any) { if(current()) {
         if(openRef.current&&!previewErrorShown.current){previewErrorShown.current=true;notify.error(e?.message||'Failed to load Daily Case');}
         setPreviewAt(0);
@@ -1404,7 +1413,7 @@ function DailyCaseSession({
         if(!sameSession(w))return;
         if(eligibility.pending){key=eligibility.pending;}
         else {
-          const reason=caseEligibility({paused:eligibility.paused,pending:false,totalMicros:eligibility.total,minimumMicros:eligibility.minimum,nextEligible:eligibility.next,now:eligibility.now});
+          const reason=caseEligibility({...eligibility,pending:false,totalMicros:eligibility.total,minimumMicros:eligibility.minimum,nextEligible:eligibility.next});
           if(reason)throw Error(reason);
           setCasePhase("approval");
           const tx=await buildCase(connection,w);
@@ -1591,7 +1600,7 @@ function DailyCaseSession({
     !config || loading ? "Checking availability…" :
     config.paused ? "Daily Case is paused." :
     countdownLabel ? `Ready in ${countdownLabel}` :
-    canSpin ? "Ready to open." : "Not eligible yet.";
+    canSpin ? "Ready to open." : preview.eligibility_reason || "Not eligible yet.";
 
   const headerRight = (
     <div className="dailyCaseRulesAnchor" ref={rulesMenuRef}>
@@ -1603,6 +1612,14 @@ function DailyCaseSession({
       {rulesOpen && (
         <div className="dailyCaseRulesDropdown" id="daily-case-rules">
           <span className="dailyCaseRulesLabel">Daily Case eligibility</span>
+          {casePreviewFresh(previewAt,nowMs) && preview.minimum_daily_lamports !== undefined && (
+            <>
+              <span className="dailyCaseRulesLabel">Minimum settled wagers today</span>
+              <span className="dailyCaseRulesAmount">{formatChainAmount(BigInt(preview.minimum_daily_lamports),9)} SOL</span>
+              {isLoggedIn && <span className="dailyCaseRulesNote">Credited today: {formatChainAmount(BigInt(preview.daily_wager_lamports ?? "0"),9)} SOL</span>}
+              <span className="dailyCaseRulesNote">Daily eligibility resets at 00:00 UTC. The case cooldown still applies.</span>
+            </>
+          )}
           <span className="dailyCaseRulesNote">{dailyCaseEnabled ? "Open when the contract eligibility and cooldown requirements are met. Rewards depend on the case outcome and available pool." : "New openings are temporarily unavailable. Existing cases can still be recovered."}</span>
         </div>
       )}

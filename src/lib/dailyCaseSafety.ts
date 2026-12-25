@@ -16,12 +16,22 @@ export function caseLevel(totalMicros: bigint) {
   while (level < 100 && 100000000n * BigInt(level) ** 2n <= totalMicros) level++;
   return level;
 }
-export function caseEligibility(input: { paused: boolean; pending: boolean; totalMicros: bigint; minimumMicros: bigint; nextEligible: bigint; now: bigint }) {
+type DailyWagerInputs = { dailySettlementDay: bigint; dailyWagerLamports: bigint; minimumDailyLamports: bigint; now: bigint };
+export function caseDailyWager(input: DailyWagerInputs): bigint {
+  const { dailySettlementDay, dailyWagerLamports, minimumDailyLamports, now } = input;
+  if (now <= 0n || dailySettlementDay < 0n || dailySettlementDay > now / 86400n ||
+      dailyWagerLamports < 0n || minimumDailyLamports <= 0n) throw Error("Daily Case eligibility is unavailable.");
+  return dailySettlementDay === now / 86400n ? dailyWagerLamports : 0n;
+}
+export function caseEligibility(input: DailyWagerInputs & { paused: boolean; pending: boolean; totalMicros: bigint; minimumMicros: bigint; nextEligible: bigint }) {
   if (input.paused) return "Daily Case is paused.";
   if (input.pending) return "A previous case needs to be recovered.";
   if (input.totalMicros < 0n || input.minimumMicros < 0n || input.nextEligible < 0n || input.now <= 0n) return "Daily Case eligibility is unavailable.";
   if (input.now < input.nextEligible) return "Daily Case cooldown is still active.";
   if (input.totalMicros < input.minimumMicros) return "Your account has not reached the current Daily Case eligibility requirement.";
+  try {
+    if (caseDailyWager(input) < input.minimumDailyLamports) return "Daily Case minimum settled wagers not met.";
+  } catch { return "Daily Case eligibility is unavailable."; }
   return null;
 }
 export function canDiscardCaseReference(input: { hasRound: boolean; chainPending: boolean; expiry: number | null; finalizedHeight: number; submissionInFlight: boolean }) {

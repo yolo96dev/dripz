@@ -69,7 +69,7 @@ function normalize(v,config){
 }
 const sorted=v=>Array.isArray(v)?v.map(sorted):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,sorted(v[k])])):v;
 export function idlSpecs(c) {
- return [{source:'dripz_core.json',target:'dripz_core.json',address:c.core},{source:'dripz_games.json',target:c.referrals?'dripz_games_referrals.json':'dripz_games.json',address:c.games}];
+ return [{source:'dripz_core.json',target:'dripz_core.json',address:c.core},{source:'dripz_games.json',target:'dripz_games.json',address:c.games}];
 }
 export function validateIdl(data,spec,config){
   if(data.address!==spec.address.toBase58())throw Error(spec.target+': address does not match production configuration.');

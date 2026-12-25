@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {caseEligibility, caseLevel, casePreviewFresh, readCaseClock, canDiscardCaseReference} from "../src/lib/dailyCaseSafety.ts";
-const ready={paused:false,pending:false,totalMicros:100000000n,minimumMicros:100000000n,nextEligible:1000n,now:1000n};
+const ready={paused:false,pending:false,totalMicros:100000000n,minimumMicros:100000000n,nextEligible:1000n,now:1000n,dailySettlementDay:0n,dailyWagerLamports:50000000n,minimumDailyLamports:50000000n};
 test("eligibility uses exact contract XP threshold and chain cooldown",()=>{
  assert.equal(caseEligibility(ready),null);
  assert.match(caseEligibility({...ready,totalMicros:99999999n}),/eligibility/);
@@ -10,6 +10,15 @@ test("eligibility uses exact contract XP threshold and chain cooldown",()=>{
  assert.match(caseEligibility({...ready,paused:true}),/paused/);
  assert.match(caseEligibility({...ready,pending:true}),/recovered/);
  assert.match(caseEligibility({...ready,minimumMicros:-1n}),/unavailable/);
+});
+test("daily settled wagers use UTC day and exact on-chain minimum",()=>{
+ assert.equal(caseEligibility(ready),null);
+ assert.match(caseEligibility({...ready,dailyWagerLamports:49999999n}),/minimum/);
+ assert.match(caseEligibility({...ready,now:86400n}),/minimum/);
+ assert.equal(caseEligibility({...ready,now:86400n,dailySettlementDay:1n}),null);
+ assert.match(caseEligibility({...ready,dailySettlementDay:1n}),/unavailable/);
+ assert.match(caseEligibility({...ready,minimumDailyLamports:0n}),/unavailable/);
+ assert.match(caseEligibility({...ready,dailyWagerLamports:-1n}),/unavailable/);
 });
 test("freshness expires and rejects backward timestamps",()=>{
  assert.equal(casePreviewFresh(1000,31000),true);
@@ -42,8 +51,12 @@ test("discard requires finalized absence, strict expiry and no active submission
  // Legacy non-expiring references still require explicit operator/user review in the page.
  assert.equal(canDiscardCaseReference({...s,expiry:null}),true);
 });
-test("integration wiring: no new daily wager check, guarded sends and resume-only return",()=>{
+test("integration wiring: on-chain daily wager check, guarded sends and resume-only return",()=>{
  const page=readFileSync(new URL("../src/pages/dailycase.tsx",import.meta.url),"utf8");
+ assert.match(page,/g\.minCaseDailyLamports/);
+ assert.match(page,/player\.dailySettlementDay/);
+ assert.match(page,/player\.dailyWagerLamports/);
+ assert.match(page,/caseEligibility\(\{\.\.\.eligibility/);
  assert.match(page,/if\(!dailyCaseEnabled\)throw Error/);
  assert.match(page,/if\(resumeOnly\)return;/);
  assert.match(page,/await sendChecked\(connection,w,tx/);
