@@ -3,7 +3,9 @@ import { Buffer } from 'buffer';
 import { committedHybridBeacon, isHybridVersion } from '../lib/jackpotResults';
 import { Connection, PublicKey, SystemProgram, Transaction, type AccountInfo } from '@solana/web3.js';
 
-import { RPC, GENESIS, CORE, GAMES, MINT, referralsEnabled, assertConfigured } from './deployment';
+import { RPC, GENESIS, CORE, GAMES, MINT, referralsEnabled, assertConfigured, localReadOnlyPreview, readOnlyMode, tokenEnabled } from './deployment';
+import { closedPreviewConfig } from './previewPolicy';
+import { tokenFeaturesPaused } from './launchPolicy';
 export { RPC, GENESIS, CORE, GAMES, MINT, referralsEnabled };
 export const TOKEN = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
 export const ATA = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
@@ -83,15 +85,36 @@ export async function buildProfile(connection: Connection, wallet: PublicKey, us
   return {tx,latest};
 }
 
-export async function verifyDeployment(connection:Connection):Promise<void>{
+// Validate live program-owned configuration. Token state is only fetched when
+// token functionality is enabled; XP/level/daily-wager accounting is independent.
+async function verifyProgramState(connection:Connection):Promise<{c:any;g:any;reg:any}>{
   await assertMainnet(connection);
   const {core,games}=getPrograms(connection);
-  const keys=[CORE,GAMES,MINT,pda(CORE,'config'),pda(GAMES,'config'),pda(CORE,'rewards'),pda(CORE,'game',GAMES.toBuffer())];
-  const [cp,gp,mint,ci,gi,ri,regi]=await connection.getMultipleAccountsInfo(keys,'finalized');
-  if(!cp?.executable||!gp?.executable)throw Error('Mainnet programs are not deployed.');
-  if(!mint||!mint.owner.equals(TOKEN)||mint.data.length!==82||mint.data[44]!==6||mint.data[45]!==1)throw Error('Unexpected DRIPZ token mint.');
-  const c=decode(core,'config',ci),g=decode(games,'gamesConfig',gi),r=decode(core,'rewards',ri),reg=decode(core,'registration',regi);
-  if(c.version!==2||g.version!==5||r.version!==2)throw Error('Mainnet program layout requires review.');
-  if(!r.mint.equals(MINT)||!r.tokenProgram.equals(TOKEN)||asBig(r.unit)!==1000000n)throw Error('Reward configuration mismatch.');
-  if(!reg.enabled||!reg.program.equals(GAMES))throw Error('Mainnet games registration is unavailable.');
+  const keys=[CORE,GAMES,pda(CORE,'config'),pda(GAMES,'config'),pda(CORE,'game',GAMES.toBuffer()),
+    pda(CORE,'weekly-bank'),pda(CORE,'airdrop-bank'),...[0,1,2].map(kind=>pda(GAMES,'bank',Buffer.from([kind])))];
+  if(tokenEnabled)keys.push(MINT,pda(CORE,'rewards'));
+  const [cp,gp,ci,gi,regi,weekly,airdrop,...tail]=await connection.getMultipleAccountsInfo(keys,'finalized');
+  const loader=new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
+  if(!cp?.executable||!gp?.executable||!cp.owner.equals(loader)||!gp.owner.equals(loader))throw Error('Mainnet programs unavailable.');
+  const c=decode(core,'config',ci),g=decode(games,'gamesConfig',gi),reg=decode(core,'registration',regi);
+  if(c.version!==2||g.version!==5||!reg.enabled||!reg.program.equals(GAMES))throw Error('Mainnet program configuration mismatch.');
+  if(!weekly?.owner.equals(CORE)||!airdrop?.owner.equals(CORE))throw Error('Core banks unavailable.');
+  tail.slice(0,3).forEach((info,kind)=>{if(decode(games,'bank',info).kind!==kind)throw Error('Invalid game bank');});
+  if(tokenEnabled){
+    const mint=tail[3],ri=tail[4];
+    if(!mint||!mint.owner.equals(TOKEN)||mint.data.length!==82||mint.data[44]!==6||mint.data[45]!==1)throw Error('Unexpected DRIPZ token mint.');
+    const r=decode(core,'rewards',ri);
+    if(r.version!==2||!r.mint.equals(MINT)||!r.tokenProgram.equals(TOKEN)||asBig(r.unit)!==1000000n)throw Error('Reward configuration mismatch.');
+  }else if(!tokenFeaturesPaused(c.pausedMask)){
+    throw Error('Core conversion and staking must remain paused while the token is disabled.');
+  }
+  return {c,g,reg};
+}
+export async function verifyDeployment(connection:Connection):Promise<void>{
+  await verifyProgramState(connection);
+}
+export async function verifyReadOnlyDeployment(connection:Connection):Promise<void>{
+  if(!readOnlyMode)throw Error('Read-only mode is disabled.');
+  const {c,g,reg}=await verifyProgramState(connection);
+  if(localReadOnlyPreview&&!closedPreviewConfig(c,g,reg))throw Error('Mainnet programs must be fully paused for local preview.');
 }

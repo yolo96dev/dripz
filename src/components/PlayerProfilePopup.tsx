@@ -26,7 +26,8 @@ export type PlayerProfilePopupProps = {
 };
 type GameResult = { state: 'loading' | 'ready' | 'error'; rows: ProfileRound[] };
 type Identity = { name: string; avatar: string; level: number | null; xpMilli: bigint | null; verifiedName: string };
-const PROFILE_API = String(import.meta.env.VITE_DRIPZ_PROFILE_API || '').trim().replace(/\/+$/, '');
+import { readOnlyMode } from "@/solana/deployment";
+const PROFILE_API = readOnlyMode ? "" : String(import.meta.env.VITE_DRIPZ_PROFILE_API || '').trim().replace(/\/+$/, '');
 function validWallet(value:string):string|null {
   try { const wallet=new PublicKey(value).toBase58();return wallet===value?wallet:null; } catch { return null; }
 }

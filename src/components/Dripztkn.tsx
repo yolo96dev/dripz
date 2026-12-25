@@ -11,6 +11,7 @@ import { PublicKey, SystemProgram, Transaction, TransactionInstruction, SYSVAR_C
 import { Buffer } from "buffer";
 import { playSound, unlockAudio } from "@/audio";
 import { notify } from "../notifications/index";
+import { assertTokenEnabled, tokenEnabled } from '@/solana/deployment';
 import { CORE, MINT, TOKEN, ATA, pda, decode } from "@/solana/client";
 import { playerKey, buildReward, sendChecked, checked } from "@/solana/actions";
 import DripzImg from "@/assets/dripz.png";
@@ -36,6 +37,7 @@ function percent(n: bigint,d: bigint) { return d>0n ? Number(min(n,d)*10000n/d)/
 type Snapshot = { mintingEnabled: boolean; reward: RewardMath; player: PlayerMath; balance: bigint; supply: bigint; ataExists: boolean; paused: number; now: bigint; at: number };
 const emptyPlayer = ():PlayerMath => ({totalXp:0n,spentXp:0n,staked:0n,stakeIndex:0n,stakeFraction:0n,stakePending:0n});
 async function readDashboard(c:Connection,wallet:PublicKey|null):Promise<Snapshot>{
+  assertTokenEnabled();
   const at=Date.now();
   const {core}=await checked(c);
   const keys=[pda(CORE,"config"),pda(CORE,"rewards"),MINT,SYSVAR_CLOCK_PUBKEY];
@@ -200,6 +202,7 @@ function Dashboard({connection,wallet,sendTransaction,isCurrent}:{connection:Con
   const open=(kind:Modal)=>{playSound("uiClick");setInput("");setModal(kind);};
   const modalMax=modal==="unstake"?p?.staked??0n:s?.balance??0n;
   async function act(action:Action,raw?:bigint){
+    if(!tokenEnabled)return;
     if(!wallet||!walletId||!s||loading||error||lock.current||reviewLock.current||!isCurrent())return;
     if(pendingSubmission(walletId)||submissionInFlight(walletId)){showNotice("error","Review the previous wallet transaction before continuing.");return;}
     if(!freshSnapshot(s.at)){showNotice("error","Balances are being refreshed. Try again shortly.");void refresh(true);return;}

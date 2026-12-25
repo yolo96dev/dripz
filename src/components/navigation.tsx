@@ -3,6 +3,7 @@ import { playSound, unlockAudio } from "@/audio";
 import { notify } from "../notifications/index";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { RPC, buildProfile } from "@/solana/client";
+import { readOnlyMode } from "@/solana/deployment";
 import { profile as readNewProfile, xp as readPlayerXp, sendChecked } from "@/solana/actions";
 import PlayerProfilePopup from "@/components/PlayerProfilePopup";
 import GettingStartedGuide from "@/components/GettingStartedGuide";
@@ -23,6 +24,8 @@ import {
   useConnection,
   useWallet,
   WalletProvider,
+  WalletContext,
+  type WalletContextState,
 } from "@solana/wallet-adapter-react";
 import { WalletModalProvider, useWalletModal } from "@solana/wallet-adapter-react-ui";
 import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
@@ -62,12 +65,20 @@ export function useDripzNetwork() {
   return value;
 }
 
+const unavailableWallet: WalletContextState = {
+  autoConnect:false,wallets:[],wallet:null,publicKey:null,
+  connecting:false,connected:false,disconnecting:false,
+  select:()=>{},connect:async()=>{throw Error("Wallets are disabled until Mainnet services are ready.");},
+  disconnect:async()=>{},sendTransaction:async()=>{throw Error("Transactions are disabled until Mainnet services are ready.");},
+  signTransaction:undefined,signAllTransactions:undefined,signMessage:undefined,signIn:undefined,
+};
+
 export function SolanaWalletProvider({ children }: { children: ReactNode }) {
   const endpoint = RPC;
   const adapterNetwork = WalletAdapterNetwork.Mainnet;
 
   const wallets = useMemo(
-    () => [
+    () => readOnlyMode ? [] : [
       new PhantomWalletAdapter(),
       new SolflareWalletAdapter({ network: adapterNetwork }),
     ],
@@ -77,9 +88,11 @@ export function SolanaWalletProvider({ children }: { children: ReactNode }) {
   return (
     <NetworkContext.Provider value={NAV_NETWORK}>
       <ConnectionProvider endpoint={endpoint} config={NAV_CONNECTION_CONFIG}>
-        <WalletProvider wallets={wallets} autoConnect localStorageKey="dripz-mainnet-wallet-v2" onError={(error) => window.dispatchEvent(new CustomEvent("dripz-wallet-error", { detail: error.message }))}>
+        {readOnlyMode ? <WalletContext.Provider value={unavailableWallet}>
           <WalletModalProvider><DripzAuthProvider>{children}</DripzAuthProvider></WalletModalProvider>
-        </WalletProvider>
+        </WalletContext.Provider> : <WalletProvider wallets={wallets} autoConnect localStorageKey="dripz-mainnet-wallet-v2" onError={(error) => window.dispatchEvent(new CustomEvent("dripz-wallet-error", { detail: error.message }))}>
+          <WalletModalProvider><DripzAuthProvider>{children}</DripzAuthProvider></WalletModalProvider>
+        </WalletProvider>}
       </ConnectionProvider>
     </NetworkContext.Provider>
   );
@@ -2131,8 +2144,8 @@ export const Navigation = () => {
 
 
             {!signedAccountId && (
-              <button style={navBtnPrimary} onClick={openWalletPicker}>
-                Login
+              <button style={navBtnPrimary} disabled={readOnlyMode} onClick={openWalletPicker}>
+                {readOnlyMode ? "Read-only" : "Login"}
               </button>
             )}
 

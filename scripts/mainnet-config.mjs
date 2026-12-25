@@ -35,10 +35,24 @@ export function validatePublicEnv(e){
     if(role!=='anon')throw Error('Only the Supabase anon JWT may be bundled.');
   }
 }
+// Validate the public site even if real-value actions are intentionally disabled.
+export function publicReadConfig(e){
+  validatePublicEnv(e);
+  const c=programConfig(e);
+  const price=key(e,'VITE_DRIPZ_PYTH_PRICE_ACCOUNT');
+  const rpc=https(e,'VITE_SOLANA_MAINNET_RPC');
+  if(rpc!=='https://rpc.dripz.win/')throw Error('Public DRIPZ site requires https://rpc.dripz.win.');
+  if(new Set([c.core.toBase58(),c.games.toBase58(),price.toBase58()]).size!==3)throw Error('Deployment addresses must be distinct.');
+  if(value(e,'VITE_DRIPZ_TOKEN_ENABLED')==='1')throw Error('Token launch is deferred.');
+  if(value(e,'VITE_DRIPZ_MAINNET_TRANSACTIONS')==='1'||value(e,'VITE_DRIPZ_DAILY_CASE_ENABLED')==='1')throw Error('Public read-only release cannot enable wallet transactions.');
+  return {...c,price,rpc};
+}
 export function fullConfig(e){
   const {core,games,referrals}=programConfig(e);
-  const mint=key(e,'VITE_DRIPZ_TOKEN_MINT'),price=key(e,'VITE_DRIPZ_PYTH_PRICE_ACCOUNT');
-  if(new Set([core,games,mint,price].map(k=>k.toBase58())).size!==4)throw Error('Deployment addresses must be distinct.');
+  const tokenEnabled=value(e,'VITE_DRIPZ_TOKEN_ENABLED')==='1';
+  const mint=tokenEnabled?key(e,'VITE_DRIPZ_TOKEN_MINT'):null,price=key(e,'VITE_DRIPZ_PYTH_PRICE_ACCOUNT');
+  const addresses=[core,games,price,...(mint?[mint]:[])];
+  if(new Set(addresses.map(k=>k.toBase58())).size!==addresses.length)throw Error('Deployment addresses must be distinct.');
   const rpc=https(e,'VITE_SOLANA_MAINNET_RPC'),db=https(e,'VITE_SUPABASE_URL',true),profile=https(e,'VITE_DRIPZ_PROFILE_API');
   const anon=value(e,'VITE_SUPABASE_ANON_KEY');
   let publicKey=false;
@@ -49,7 +63,7 @@ export function fullConfig(e){
   archives.forEach(a=>https({archive:a},'archive'));
   if(referrals)https(e,'VITE_DRIPZ_REFERRAL_INDEX_API');
   validatePublicEnv(e);
-  return {core,games,referrals,mint,price,rpc,db,anon,profile,archives};
+  return {core,games,referrals,tokenEnabled,mint,price,rpc,db,anon,profile,archives};
 }
 function normalize(v,config){
   if(typeof v==='string'){

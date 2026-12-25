@@ -51,7 +51,8 @@ type Identity = { username: string; url: string; total: bigint; spent: bigint };
 type ProfileExtras = { banner: string; bio: string; showReferral: boolean };
 const emptyExtras = (): ProfileExtras => ({ banner: "", bio: "", showReferral: false });
 const REFERRAL_BPS = 30;
-const PROFILE_API = String(import.meta.env.VITE_DRIPZ_PROFILE_API || "").trim().replace(/\/+$/, "");
+import { readOnlyMode } from "@/solana/deployment";
+const PROFILE_API = readOnlyMode ? "" : String(import.meta.env.VITE_DRIPZ_PROFILE_API || "").trim().replace(/\/+$/, "");
 function referralLink(username: string) {
   if (!validName(username)) return "";
   const url = new URL("/", window.location.origin);

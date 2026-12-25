@@ -27,6 +27,7 @@ import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey, type Connection } from "@solana/web3.js";
 import { utils } from "@coral-xyz/anchor";
 import { useDripzNetwork } from "@/components/navigation";
+import { tokenEnabled } from "@/solana/deployment";
 import { asBig, amount, CORE, MINT, TOKEN, pda, le64, decode } from "@/solana/client";
 import { pendingSubmission, submissionInFlight, checkPendingSubmission, acknowledgePendingSubmission, SUBMISSION_EVENT, WalletContextChangedError, SubmissionUncertainError } from "@/solana/submissionRecovery";
 import { cachedRounds, cachedRetainedJackpots, account, roundKey, sendChecked, buildClaim, buildCaseClaim, buildCancelFlip, invalidateRounds, checked, playerKey, tokenAccount } from "@/solana/actions";
@@ -63,7 +64,7 @@ const GAME_NAMES: Record<ActivityKey, string> = { coinflip: "Coinflip", jackpot:
 const FILTER_OPTIONS: { group: string; items: { value: FilterKey; label: string; detail: string }[] }[] = [
   { group: "Overview", items: [ { value: "all", label: "All Transactions", detail: "" }, { value: "refunds", label: "Refunds", detail: "Claims & refunds" } ] },
   { group: "Games", items: [ { value: "coinflip", label: "Coinflip", detail: "" }, { value: "jackpot", label: "Jackpot", detail: "" } ] },
-  { group: "Rewards", items: [ { value: "spin", label: "Daily Cases", detail: "" }, { value: "weekly", label: "Leaderboard Rewards", detail: "" }, { value: "dripz", label: "$DRIPZ", detail: "" } ] },
+  { group: "Rewards", items: [ { value: "spin", label: "Daily Cases", detail: "" }, { value: "weekly", label: "Leaderboard Rewards", detail: "" }, ...(tokenEnabled?[{ value: "dripz" as const, label: "$DRIPZ", detail: "" }]:[]) ] },
 ];
 
 const PULSE_CSS = `
@@ -989,7 +990,7 @@ function readU64At(bytes: Uint8Array, offset: number): bigint {
 function tokenReceipts(tx: Awaited<ReturnType<Connection["getParsedTransaction"]>>, signature: string, wallet: PublicKey): { rows: Tx[]; incomplete: boolean } {
   const rows: Tx[] = [];
   let incomplete = false;
-  if (!tx || !tx.meta || tx.meta.err) return { rows, incomplete };
+  if (!tokenEnabled || !tx || !tx.meta || tx.meta.err) return { rows, incomplete };
   const meta = tx.meta;
   const message = tx.transaction.message;
   const owner = wallet.toBase58();
@@ -1342,7 +1343,7 @@ function TransactionCenter({connection,accountId,publicKey,sendTransaction,isCur
   },[connection,accountId,cache,active]);
   const tokenLock=useRef(false);
   const refreshTokens=useCallback(async(manual=false,olderBefore?:string)=>{
-    if(!active()||tokenLock.current)return;
+    if(!tokenEnabled||!active()||tokenLock.current)return;
     tokenLock.current=true;setTokenLoading(true);setTokenError("");
     try{
       const previous=cache.tokens.value,ttl=manual?15_000:TOKEN_CACHE_MS,now=Date.now();
@@ -1367,7 +1368,7 @@ function TransactionCenter({connection,accountId,publicKey,sendTransaction,isCur
     if((activeTab==="all"||activeTab==="weekly")&&!openedSources.current.weekly){
       openedSources.current.weekly=true;void refreshWeekly();
     }
-    if((activeTab==="all"||activeTab==="dripz")&&!openedSources.current.tokens){
+    if(tokenEnabled&&(activeTab==="all"||activeTab==="dripz")&&!openedSources.current.tokens){
       // Delay only the initial token scan; cleanup cancels an unstarted scan.
       const timer=window.setTimeout(()=>{
         if(!active()||openedSources.current.tokens)return;
@@ -1442,7 +1443,7 @@ function TransactionCenter({connection,accountId,publicKey,sendTransaction,isCur
   const refundableTotalLamports=useMemo(()=>refundableItems.reduce((sum,item)=>sum+safeBigInt(item.wagerLamports),0n).toString(),[refundableItems]);
   const activeTxs=useMemo(()=>filterActivityRows(activeTab, rows, weeklyRows, xpRows),[activeTab,rows,weeklyRows,xpRows]);
   const showWeekly = activeTab === "all" || activeTab === "weekly";
-  const showXp = activeTab === "all" || activeTab === "dripz";
+  const showXp = tokenEnabled && (activeTab === "all" || activeTab === "dripz");
   const showGameHistory = activeTab === "all" || activeTab === "coinflip" || activeTab === "jackpot" || activeTab === "spin";
   // One silent notification per continuous failure, per history source.
   // Ignore temporary clearing of error state while a retry is in progress.

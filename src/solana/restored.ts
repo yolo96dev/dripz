@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import { assertTokenEnabled } from './deployment';
 import { Connection, PublicKey } from '@solana/web3.js';
 import { CORE, GAMES, MINT, TOKEN, pda, asBig, le64, decode } from './client';
 import { account, checked, cachedRounds, getRound, playerKey } from './actions';
@@ -27,7 +28,7 @@ export async function weekly(c:Connection){
 }
 export function statsFor(rows:any[],wallet:string){let wager=0n,win=0n,pnl=0n;for(const {account:r} of rows){if(r.state!==2)continue;const e=r.entries.find((e:any)=>e.wallet.toBase58()===wallet);if(!e)continue;const a=asBig(e.amount);const p=r.winner.toBase58()===wallet?asBig(r.prize):0n;wager+=a;pnl+=p-a;if(p>win)win=p;}return {total_wagered_lamports:wager.toString(),highest_payout_lamports:win.toString(),pnl_lamports:pnl.toString()};}
 export async function playerStats(c:Connection,wallet:string,kind:number){return statsFor(await cachedRounds(c,kind),wallet);}
-export async function rewardState(c:Connection){const r=await account(c,'core','rewards',pda(CORE,'rewards'));if(!r.mint.equals(MINT)||!r.tokenProgram.equals(TOKEN)||asBig(r.unit)!==1000000n)throw Error('Unexpected reward mint');return r;}
+export async function rewardState(c:Connection){assertTokenEnabled();const r=await account(c,'core','rewards',pda(CORE,'rewards'));if(!r.mint.equals(MINT)||!r.tokenProgram.equals(TOKEN)||asBig(r.unit)!==1000000n)throw Error('Unexpected reward mint');return r;}
 // Replay only the deterministic draw from the bytes retained in the program-owned account.
 // This does not independently verify ORAO fulfillment, the entropy history, or transfers.
 async function draw(key:PublicKey,r:any,tag:string,bound:bigint){if(bound<=0n||bound>=2n**64n)throw Error('Invalid draw bound');const threshold=(2n**64n)%bound;for(let i=0;i<128;i++){const counter=Buffer.alloc(4);counter.writeUInt32LE(i);const bytes=Buffer.concat([Buffer.from('DRIPZ_DRAW_V1'),GAMES.toBuffer(),key.toBuffer(),Buffer.from(r.randomness),Buffer.from(r.entropy),Buffer.from(tag),counter]);const h=Buffer.from(await crypto.subtle.digest('SHA-256',new Uint8Array(bytes)));const x=h.readBigUInt64LE();if(x>=threshold)return x%bound;}throw Error('Draw rejection limit reached');}

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { GUIDE_SLIDES, guideStorageKey, legacyGuideStorageKey, isTerminal, shouldAutoShow, type GuideCard, type ProfileStage } from "@/lib/gettingStartedModel";
+import { GUIDE_SLIDES as ALL_GUIDE_SLIDES, guideStorageKey, legacyGuideStorageKey, isTerminal, shouldAutoShow, type GuideCard, type ProfileStage } from "@/lib/gettingStartedModel";
 import { readGuideRecord, reconcileGuide } from "@/lib/gettingStarted";
 import "./GettingStartedGuide.css";
 import "./GettingStartedWelcome.css";
+import { tokenEnabled } from "@/solana/deployment";
+const GUIDE_SLIDES=tokenEnabled?ALL_GUIDE_SLIDES:ALL_GUIDE_SLIDES.filter(slide=>slide.id!=="token");
 
 // Reuse the artwork already bundled in DRIPZ. Optional guide-* images take priority.
 // A missing optional asset never breaks the production build.

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState, Component, type ReactNode } from 'react';
 import { Connection } from '@solana/web3.js';
-import { deploymentIssues, RPC, transactionsEnabled } from './deployment';
-import { verifyDeployment } from './client';
+import { startupIssues, RPC, localReadOnlyPreview, readOnlyMode } from './deployment';
+import { verifyDeployment, verifyReadOnlyDeployment } from './client';
 import { chatClient, CHAT_NETWORK } from '../lib/chat';
 import Logo from '@/assets/dripz.png';
 import Background from '@/assets/bg.png';
@@ -26,20 +26,21 @@ export default function MainnetStartup(){
   const [attempt,setAttempt]=useState(0);
   const [state,setState]=useState<'checking'|'ready'|'unavailable'>('checking');
   useEffect(()=>{
-    if(deploymentIssues.length){setState('unavailable');return;}
+    if(startupIssues.length){setState('unavailable');return;}
     let stopped=false;
     setState('checking');
     const check=async()=>{
-      if(!chatClient)throw Error('Production authentication unavailable');
       const connection=new Connection(RPC,'finalized');
+      if(readOnlyMode){await verifyReadOnlyDeployment(connection);return;}
+      if(!chatClient)throw Error('Production authentication unavailable');
       const [,network]=await Promise.all([verifyDeployment(connection),chatClient.rpc('dripz_chat_network')]);
       if(network.error||network.data!==CHAT_NETWORK)throw Error('Mainnet database configuration mismatch');
     };
     let timer:ReturnType<typeof setTimeout>;
     const bounded=Promise.race([check(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('Startup timed out')),20000);})]);
-    void bounded.then(()=>{if(!stopped)setState('ready');},()=>{if(!stopped)setState('unavailable');}).finally(()=>clearTimeout(timer));
+    void bounded.then(()=>{if(!stopped)setState('ready');},(error)=>{if(localReadOnlyPreview)console.error('DRIPZ preview:',error);else console.warn('DRIPZ Mainnet startup verification failed.');if(!stopped)setState('unavailable');}).finally(()=>clearTimeout(timer));
     return()=>{stopped=true;clearTimeout(timer);};
   },[attempt]);
-  if(state!=='ready')return <LaunchScreen message={state==='checking'?'Connecting to Solana Mainnet…':deploymentIssues.length?'Mainnet is being prepared. Check back soon.':'Mainnet services are temporarily unavailable.'} retry={state==='unavailable'&&!deploymentIssues.length?()=>setAttempt(x=>x+1):undefined}/>;
+  if(state!=='ready')return <LaunchScreen message={state==='checking'?'Connecting to Solana Mainnet…':startupIssues.length?'Mainnet configuration incomplete: '+startupIssues.join(', ')+'.':localReadOnlyPreview?'Local preview could not verify the paused Mainnet contracts. Retry.':'Mainnet services are temporarily unavailable.'} retry={state==='unavailable'&&!startupIssues.length?()=>setAttempt(x=>x+1):undefined}/>;
   return <StartupBoundary><Suspense fallback={<LaunchScreen message="Loading DRIPZ…"/>}><Application/></Suspense></StartupBoundary>;
 }

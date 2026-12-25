@@ -1,4 +1,5 @@
 import { createClient, type User } from '@supabase/supabase-js';
+import { readOnlyMode } from '../solana/deployment';
 import { safeChatEndpoint, resilientSessionStorage } from './chatSafety';
 
 export type ChatNetwork = 'mainnet-beta';
@@ -24,7 +25,7 @@ type ChatDatabase = {public: {Tables: {dripz_chat_events: {Row: ChatEventRow; In
 const url = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
 const key = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 function createChatClient() {
-  if (!CHAT_NETWORK || !url || !key || key.startsWith('sb_secret_')) return null;
+  if (readOnlyMode || !CHAT_NETWORK || !url || !key || key.startsWith('sb_secret_')) return null;
   // Reject legacy JWT service-role keys as well as modern secret keys.
   try {
     if (key.split('.').length === 3) {

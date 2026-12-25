@@ -15,7 +15,7 @@ import { Navigation, SolanaWalletProvider } from "@/components/navigation";
 import Home from "@/pages/home";
 import RecoveryClaims from "@/components/RecoveryClaims";
 import { Navigate } from "react-router-dom";
-import { transactionsEnabled } from "@/solana/deployment";
+import { transactionsEnabled, localReadOnlyPreview, tokenEnabled } from "@/solana/deployment";
 import CoinFlip from "@/pages/coinflip";
 import ChatSidebar from "@/components/ChatSideBar";
 import DailyCasePage from "@/pages/dailycase";
@@ -247,6 +247,7 @@ function AppShell() {
     <>
       <ResponsiblePlaySessionMonitor />
       <Navigation />
+      {localReadOnlyPreview && <div role="status" style={{position:"fixed",bottom:8,left:"50%",transform:"translateX(-50%)",zIndex:10000,background:"#1b1437",border:"1px solid #9173df",borderRadius:12,color:"#eee8ff",padding:"8px 14px",fontSize:12,pointerEvents:"none",textAlign:"center"}}>LOCAL MAINNET PREVIEW · wallets disabled · token, chat and archive not connected</div>}
 
       <div
         style={{
@@ -269,7 +270,7 @@ function AppShell() {
               <Route path="/coinflip" element={<MaintenanceGate><CoinFlip /></MaintenanceGate>} />
               <Route path="/profile" element={<ProfilePanel key={walletKey} />} />
               <Route path="/transactions" element={<TransactionsPanel key={walletKey} />} />
-              <Route path="/dripztkn" element={<MaintenanceGate forceEnabled={maintDripzEnabled}><DripzRewardsPanel key={walletKey} /></MaintenanceGate>} />
+              <Route path="/dripztkn" element={!tokenEnabled ? <section style={{padding:32,textAlign:"center"}}><h2>$DRIPZ</h2><p>Token launch coming later.</p><p>XP is recorded after eligible games settle. Conversion and staking are not available yet.</p></section> : <MaintenanceGate forceEnabled={maintDripzEnabled}><DripzRewardsPanel key={walletKey} /></MaintenanceGate>} />
               <Route path="/dailycase" element={<DailyCasePage />} />
               <Route path="/leaderboard" element={<LeaderboardPage />} />
               <Route path="/weeklylb" element={<WeeklyLeaderboard />} />
