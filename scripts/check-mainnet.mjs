@@ -36,7 +36,7 @@ try{
  if(quote<=0n||confidence*100n>quote*2n||exp>0||exp< -18||age<0n||age>58n)throw Error('Pyth quote is stale or outside contract limits.');
  console.log('PASS: Verified Pyth price quote.');
  const headers={apikey:cfg.anon,'Content-Type':'application/json',...(cfg.anon.startsWith('eyJ')?{Authorization:'Bearer '+cfg.anon}:{})};
- const res=await fetch(new URL('rest/v1/rpc/dripz_chat_network',cfg.db),{method:'POST',headers,body:'{}',signal:AbortSignal.timeout(15000),redirect:'error'});
+ const res=await fetch(new URL('rest/v1/rpc/dripz_chat_network_v2',cfg.db),{method:'POST',headers,body:JSON.stringify({p_network:'mainnet-beta'}),signal:AbortSignal.timeout(15000),redirect:'error'});
  if(!res.ok||await res.json()!=='mainnet-beta')throw Error('Production Supabase network check failed.');
  console.log('PASS: Supabase reports Mainnet.');
  console.log('READ-ONLY PREFLIGHT COMPLETE. This does not test wallet approval, server permissions, keeper settlement, archive completeness, daily eligibility, or regulatory readiness.');

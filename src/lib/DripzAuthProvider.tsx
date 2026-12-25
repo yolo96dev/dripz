@@ -106,7 +106,7 @@ export function DripzAuthProvider({ children }: { children: ReactNode }) {
     setBusy(true);
     setFailure(null);
     try {
-      const [result, genesis] = await Promise.all([db.rpc('dripz_chat_network'), connection.getGenesisHash()]);
+      const [result, genesis] = await Promise.all([db.rpc('dripz_chat_network_v2', {p_network: network}), connection.getGenesisHash()]);
       if (result.error) throw new Error(result.error.message);
       if (result.data !== network || genesis !== CHAT_GENESIS[network]) throw new Error('Dripz database and Solana network do not match.');
       if (!current()) return;

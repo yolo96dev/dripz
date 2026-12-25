@@ -7,6 +7,7 @@ const {BN, Program} = anchor;
 import {programConfig,fullConfig,validateIdl,idlSpecs,validatePublicEnv,GENESIS} from '../scripts/mainnet-config.mjs';
 const address=n=>new PublicKey(Buffer.alloc(32,n)).toBase58();
 const config={
+ VITE_DRIPZ_TOKEN_ENABLED:'1',
  VITE_SOLANA_NETWORK:'mainnet-beta',
  VITE_DRIPZ_CORE_PROGRAM_ID:address(2),VITE_DRIPZ_GAMES_PROGRAM_ID:address(3),
  VITE_DRIPZ_TOKEN_MINT:address(4),VITE_DRIPZ_PYTH_PRICE_ACCOUNT:address(5),

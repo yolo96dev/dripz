@@ -17,7 +17,7 @@ export type ChatEventRow = {
 };
 export const CHAT_EVENTS_TABLE = 'dripz_chat_events' as const;
 type ChatDatabase = {public: {Tables: {dripz_chat_events: {Row: ChatEventRow; Insert: never; Update: never; Relationships: []}; dripz_chat_messages: {Row: ChatDbRow; Insert: never; Update: never; Relationships: []}}; Views: Record<never,never>; Functions: {
-  dripz_chat_network: {Args: Record<never,never>; Returns: string};
+  dripz_chat_network_v2: {Args: {p_network: ChatNetwork}; Returns: string | null};
   dripz_chat_send: {Args: {p_network: string; p_wallet: string; p_text: string; p_reply_id: string | null}; Returns: ChatDbRow};
   dripz_chat_heartbeat: {Args: {p_network: string; p_wallet: string}; Returns: boolean};
   dripz_chat_online: {Args: {p_network: string}; Returns: number};

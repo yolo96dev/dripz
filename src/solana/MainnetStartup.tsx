@@ -44,7 +44,7 @@ export default function MainnetStartup(){
       });
       if(readOnlyMode){await verifyReadOnlyDeployment(connection);return;}
       if(!chatClient)throw Error('Production authentication unavailable');
-      const [,network]=await Promise.all([verifyDeployment(connection),chatClient.rpc('dripz_chat_network')]);
+      const [,network]=await Promise.all([verifyDeployment(connection),chatClient.rpc('dripz_chat_network_v2', {p_network: CHAT_NETWORK})]);
       if(network.error||network.data!==CHAT_NETWORK)throw Error('Mainnet database configuration mismatch');
     };
     let timer:ReturnType<typeof setTimeout>;

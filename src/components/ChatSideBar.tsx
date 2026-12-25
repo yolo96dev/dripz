@@ -3737,7 +3737,7 @@ function renderInputOverlayText(text: string, placeholder: string) {
       const loadAudioEpoch = audioEpoch;
       try {
         if (!networkChecked) {
-          const [result, genesis] = await Promise.all([db.rpc("dripz_chat_network"), connection.getGenesisHash()]);
+          const [result, genesis] = await Promise.all([db.rpc("dripz_chat_network_v2", {p_network: network}), connection.getGenesisHash()]);
           if (genesis !== CHAT_GENESIS[network]) throw new Error("Connected Solana RPC does not match the chat network.");
           if (result.error) throw result.error;
           if (result.data !== network) throw new Error("Chat database network does not match frontend configuration.");
