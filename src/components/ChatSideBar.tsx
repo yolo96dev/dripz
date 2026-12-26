@@ -3112,7 +3112,6 @@ useEffect(() => {
   // let an already-known, active TIP round open immediately while the fresh
   // RPC read is running. The existing transaction guard above still blocks send.
   const airdropTipOpenDisabled =
-    airdropStale ||
     !walletAddress || airdropViewScope.current!==actionScopeRef.current ||
     !REWARDS_PROGRAM_ID ||
     !airdropConfig ||
@@ -3141,8 +3140,9 @@ useEffect(() => {
         setAirdropCanTip(panel.canTip);setAirdropCanJoin(panel.canJoin);setAirdropError("");
       }catch(e:any){
         if(!actionCurrent(scope))return;
-        airdropViewScope.current=null;
-        setAirdropCanTip(false);setAirdropCanJoin(false);setAirdropError(e?.message||"Airdrop state unavailable.");
+        // Preserve the last verified display state during
+        // temporary RPC failures. airdropStale blocks submission.
+        setAirdropError(e?.message||"Airdrop state unavailable.");
       }finally{if(actionCurrent(scope))setAirdropRefreshBusy(false);}
     })();
     airdropReadRef.current={scope,promise:task};
