@@ -6,7 +6,7 @@ export const SocialLinks = () => {
   return (
     <div className={styles.socialLinks}>
       <a
-        href="https://discord.gg/PZKvqKGgpr"
+        href="https://discord.gg/wsJXDZdnrV"
         target="_blank"
         rel="noreferrer"
         aria-label="Discord"
@@ -15,7 +15,7 @@ export const SocialLinks = () => {
       </a>
 
       <a
-        href="https://x.com/dripzlabs"
+        href="https://x.com/dripzwin"
         target="_blank"
         rel="noreferrer"
         aria-label="Twitter"
