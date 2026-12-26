@@ -3132,7 +3132,7 @@ useEffect(() => {
       if(showBusy)setAirdropRefreshBusy(true);
       const started=Date.now();
       try{
-        const panel=await readAirdropPanelDirect(scope.connection,scope.wallet?new PublicKey(scope.wallet):null,true);
+        const panel=await readAirdropPanelDirect(scope.connection,scope.wallet?new PublicKey(scope.wallet):null,false);
         if(!actionCurrent(scope))return;
         airdropViewScope.current=scope;
         setAirdropVerifiedAt(started);setAirdropTickMs(Date.now());
