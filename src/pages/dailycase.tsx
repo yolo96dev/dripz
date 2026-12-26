@@ -1,6 +1,7 @@
+import { displayRent, watchDisplayAccounts } from "@/solana/liveRead";
 import { dailyCaseEnabled } from "@/solana/deployment";
 import { CORE, GAMES, EMPTY, pda, asBig, assertMainnet, decode, amount as formatChainAmount } from "@/solana/client";
-import { account, checked, availableBank, roundKey, buildCase, sendChecked, invalidateRounds, listRounds } from "@/solana/actions";
+import { account, checked, roundKey, buildCase, sendChecked, invalidateRounds, listRounds } from "@/solana/actions";
 "use client";
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -1163,10 +1164,11 @@ function DailyCaseSession({
     if(state&&!state.wallet.equals(w))throw Error('Case state wallet mismatch');
     return state;
   }
-  async function readEligibility(w: PublicKey | null, commitment: "confirmed" | "finalized" = "confirmed") {
+  async function readEligibility(w: PublicKey | null, commitment: "confirmed" | "finalized" = "confirmed", display=false) {
     const programs = await checked(connection);
     const keys = [pda(GAMES,"config"),SYSVAR_CLOCK_PUBKEY];
     if (w) keys.push(pda(GAMES,"spin",w.toBuffer()),pda(CORE,"player",w.toBuffer()));
+    if(display)keys.push(pda(GAMES,"bank",Buffer.from([0])));
     const values = await connection.getMultipleAccountsInfo(keys,commitment);
     const g = decode(programs.games,"gamesConfig",values[0]);
     const now = readCaseClock(values[1]);
@@ -1181,7 +1183,13 @@ function DailyCaseSession({
     const dailySettlementDay = player ? asBig(player.dailySettlementDay) : 0n;
     const dailyWagerLamports = player ? asBig(player.dailyWagerLamports) : 0n;
     const minimumDailyLamports = asBig(g.minCaseDailyLamports);
-    return { g, now, state, total, pending, next, paused, minimum, dailySettlementDay, dailyWagerLamports, minimumDailyLamports };
+    let balance=0n;
+    if(display){
+      const bank=values.at(-1);
+      if(!bank||decode(programs.games,'bank',bank).kind!==0)throw Error('Bank mismatch');
+      balance=BigInt(Math.max(0,bank.lamports-await displayRent(connection,bank.data.length)));
+    }
+    return { g, now, state, total, pending, next, paused, minimum, dailySettlementDay, dailyWagerLamports, minimumDailyLamports, balance };
   }
   function loadPreview(): Promise<void> {
     if (!sessionActive() || caseLock.current || modeRef.current !== "SLOW" || document.hidden) return Promise.resolve();
@@ -1192,7 +1200,8 @@ function DailyCaseSession({
     const task=(async()=>{
       try {
         // Read eligibility and the Clock in one confirmed account batch.
-        const [elig,balance]=await Promise.all([readEligibility(publicKey),availableBank(connection,0)]);
+        const elig=await readEligibility(publicKey,"confirmed",true);
+        const {balance}=elig;
         if(!current())return;
         const {g,now,pending,next,paused,total,minimum}=elig;
         const cfg:SpinConfig={owner:g.admin.toBase58(),xp_program:CORE.toBase58(),paused,cooldown_ms:(asBig(g.spinCooldown)*1000n).toString(),tiers_bps:g.caseTiers.map(String),base_weights:g.baseWeights.map(Number),boost_per_level:g.boostWeights.map(Number),max_weights:g.maxWeights.map(Number),min_payout_lamports:'0',max_payout_lamports:'0'};
@@ -1228,11 +1237,24 @@ function DailyCaseSession({
   useEffect(() => {
     if (!isOpen) return;
     previewErrorShown.current=false;
-    void loadPreview();
-    const timer=window.setInterval(()=>{if(!document.hidden)void loadPreview();},12_000);
-    const visible=()=>{if(!document.hidden){setNowMs(Date.now());void loadPreview();}};
-    document.addEventListener("visibilitychange",visible);
-    return ()=>{window.clearInterval(timer);document.removeEventListener("visibilitychange",visible);previewSeq.current++;previewInFlight.current=null;};
+    let stopped=false,running=false,dirty=false,lastStart=0;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const update=async()=>{
+      if(stopped||document.hidden)return;
+      if(running){dirty=true;return;}
+      clearTimeout(timer);
+      const wait=1500-(Date.now()-lastStart);
+      if(wait>0){timer=setTimeout(()=>void update(),wait);return;}
+      running=true;dirty=false;lastStart=Date.now();
+      try{await loadPreview();}finally{running=false;if(!stopped)timer=setTimeout(()=>void update(),dirty?300:12000);}
+    };
+    const visible=()=>{if(!document.hidden){setNowMs(Date.now());void update();}};
+    const keys=[pda(GAMES,"config"),pda(GAMES,"bank",Buffer.from([0]))];
+    if(publicKey)keys.push(pda(GAMES,"spin",publicKey.toBuffer()),pda(CORE,"player",publicKey.toBuffer()));
+    const unwatch=watchDisplayAccounts(connection,keys,()=>void update());
+    void update();
+    document.addEventListener("visibilitychange",visible);window.addEventListener("online",visible);
+    return ()=>{stopped=true;clearTimeout(timer);unwatch();document.removeEventListener("visibilitychange",visible);window.removeEventListener("online",visible);previewSeq.current++;previewInFlight.current=null;};
   },[isOpen,walletAddress,spinProgramId,connection,mode]);
 
   // Global biggest settled case in the rolling 24-hour window (on-chain data only).

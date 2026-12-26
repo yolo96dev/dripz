@@ -3,6 +3,7 @@ import { Connection } from '@solana/web3.js';
 import { startupIssues, RPC, readOnlyMode } from './deployment';
 import { verifyDeployment, verifyReadOnlyDeployment } from './client';
 import { startupFailureMessage } from './startupDiagnostics';
+import { gatewayWebSocket } from './rpcPolicy';
 import { chatClient, CHAT_NETWORK } from '../lib/chat';
 import Logo from '@/assets/dripz.png';
 import Background from '@/assets/bg.png';
@@ -34,7 +35,7 @@ export default function MainnetStartup(){
     const abort=new AbortController();
     const check=async()=>{
       const connection=new Connection(RPC,{
-        commitment:'finalized',
+        commitment:'finalized',wsEndpoint:gatewayWebSocket(RPC),
         disableRetryOnRateLimit:true,
         fetch:async(url,init)=>{
           const response=await fetch(url,{...init,signal:abort.signal,redirect:'error'});

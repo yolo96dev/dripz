@@ -1,3 +1,4 @@
+import { readLinkedDisplayAccounts, displayRent } from "./liveRead";
 import { Buffer } from 'buffer';
 import { assertTokenEnabled } from './deployment';
 import { Connection, PublicKey } from '@solana/web3.js';
@@ -9,14 +10,16 @@ export function profileView(p:any,wallet:string){return p?{account_id:wallet,use
 export async function playerRows(c:Connection){const {core}=await checked(c);const rows=await (core.account as any).player.all();return rows.filter((r:any)=>playerKey(r.account.wallet).equals(r.publicKey)).map((r:any)=>r.account);}
 export async function weekly(c:Connection){
   const {core}=await checked(c);
-  const config=await account(c,'core','config',pda(CORE,'config'));
-  const weekKey=pda(CORE,'week',le64(config.weekId));
-  const [weekInfo,legacyInfo]=await c.getMultipleAccountsInfo([weekKey,pda(CORE,'weekly-bank')],'confirmed');
+  const snapshot=await readLinkedDisplayAccounts(c,'weekly',[pda(CORE,'config'),pda(CORE,'weekly-bank')],values=>
+    pda(CORE,'week',le64(decode(core,'config',values[0]).weekId)),key=>[key]);
+  const config=decode(core,'config',snapshot.head[0]);
+  const weekKey=snapshot.key!;
+  const weekInfo=snapshot.linked[0],legacyInfo=snapshot.head[1];
   const w=decode(core,'week',weekInfo);
   const mode=decode(core,'weeklyBank',legacyInfo);
   if(asBig(w.id)!==asBig(config.weekId)||w.version!==3||![1,2].includes(mode.version))throw Error('Unexpected weekly account state');
   const vault=mode.version===2?weekInfo!:legacyInfo!;
-  const rent=await c.getMinimumBalanceForRentExemption(vault.data.length,'confirmed');
+  const rent=await displayRent(c,vault.data.length);
   if(!Number.isSafeInteger(vault.lamports)||vault.lamports<rent)throw Error('Invalid weekly vault balance');
   const poolBalance=BigInt(vault.lamports-rent);
   const percent=mode.version===2?(w.rewardBps===0?0:10000):w.rewardBps;

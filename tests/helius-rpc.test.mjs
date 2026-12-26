@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mainnetRpcEndpoint,isHeliusMainnetRpc} from '../src/solana/rpcPolicy.ts';
+import {mainnetRpcEndpoint,isHeliusMainnetRpc,isGatewayMainnetRpc,gatewayWebSocket} from '../src/solana/rpcPolicy.ts';
 import {startupFailureMessage} from '../src/solana/startupDiagnostics.ts';
 test('direct Mainnet Helius browser RPC accepts only expected API-key syntax',()=>{
  const endpoint='https://mainnet.helius-rpc.com/?api-key=example-browser-key';
@@ -28,4 +28,12 @@ test('startup failures distinguish HTTP and chain failures without echoing URL o
  assert.match(startupFailureMessage(new TypeError('Failed to fetch')),/connection failed/);
  assert.match(startupFailureMessage(new Error('Refusing non-mainnet RPC.')),/wrong network/);
  assert.ok(!startupFailureMessage(new Error(secret)).includes(secret));
+});
+
+test('gateway RPC has an explicit matching WSS endpoint, no credentials or custom path',()=>{
+ assert.equal(mainnetRpcEndpoint('https://rpc.dripz.win'),'https://rpc.dripz.win/');
+ assert.equal(isGatewayMainnetRpc('https://rpc.dripz.win'),true);
+ assert.equal(gatewayWebSocket('https://rpc.dripz.win'),'wss://rpc.dripz.win/');
+ assert.equal(gatewayWebSocket('https://mainnet.helius-rpc.com/?api-key=example-browser-key'),undefined);
+ for(const u of ['https://rpc.dripz.win/?secret=foo','https://rpc.dripz.win:8443','https://rpc.dripz.win/stats','http://rpc.dripz.win'])assert.throws(()=>mainnetRpcEndpoint(u));
 });

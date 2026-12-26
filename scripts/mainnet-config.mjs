@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { PublicKey } from '@solana/web3.js';
 import { loadEnv } from 'vite';
-import {mainnetRpcEndpoint,isHeliusMainnetRpc} from '../src/solana/rpcPolicy.ts';
+import {mainnetRpcEndpoint,isHeliusMainnetRpc,isGatewayMainnetRpc} from '../src/solana/rpcPolicy.ts';
 
 export const GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 export const env=()=>({...loadEnv('production',process.cwd(),'VITE_'),...Object.fromEntries(Object.entries(process.env).filter(([name])=>name.startsWith('VITE_')))});
@@ -46,7 +46,7 @@ export function publicReadConfig(e){
   const c=programConfig(e);
   const price=key(e,'VITE_DRIPZ_PYTH_PRICE_ACCOUNT');
   const rpc=rpcEndpoint(e);
-  if(!isHeliusMainnetRpc(rpc))throw Error('Public DRIPZ release requires the direct Mainnet Helius RPC URL, not the tunnel URL.');
+  if(!isGatewayMainnetRpc(rpc)&&!isHeliusMainnetRpc(rpc))throw Error('Use https://rpc.dripz.win or a dedicated Mainnet Helius browser endpoint.');
   if(new Set([c.core.toBase58(),c.games.toBase58(),price.toBase58()]).size!==3)throw Error('Deployment addresses must be distinct.');
   if(value(e,'VITE_DRIPZ_TOKEN_ENABLED')==='1')throw Error('Token launch is deferred.');
   if(value(e,'VITE_DRIPZ_MAINNET_TRANSACTIONS')==='1'||value(e,'VITE_DRIPZ_DAILY_CASE_ENABLED')==='1')throw Error('Public read-only release cannot enable wallet transactions.');
@@ -59,6 +59,7 @@ export function fullConfig(e){
   const addresses=[core,games,price,...(mint?[mint]:[])];
   if(new Set(addresses.map(k=>k.toBase58())).size!==addresses.length)throw Error('Deployment addresses must be distinct.');
   const rpc=rpcEndpoint(e),db=https(e,'VITE_SUPABASE_URL',true),profile=https(e,'VITE_DRIPZ_PROFILE_API');
+  if(value(e,'VITE_DRIPZ_PUBLIC_SITE')==='1'&&!isGatewayMainnetRpc(rpc)&&!isHeliusMainnetRpc(rpc))throw Error('Use https://rpc.dripz.win or a dedicated Mainnet Helius browser endpoint.');
   const anon=value(e,'VITE_SUPABASE_ANON_KEY');
   let publicKey=false;
   try{publicKey=anon.startsWith('sb_publishable_')||(anon.split('.').length===3&&JSON.parse(Buffer.from(anon.split('.')[1],'base64url').toString()).role==='anon');}catch{}

@@ -1,4 +1,5 @@
-import { GAMES, EMPTY, asBig } from "@/solana/client";
+import { watchDisplayAccounts } from "@/solana/liveRead";
+import { GAMES, EMPTY, asBig, pda } from "@/solana/client";
 import { gamesConfig, getLiveCoinflip, cachedRounds, invalidateRounds, profile as coreProfile, xp as coreXp, buildFlip, buildEnter, buildClaim, sendChecked, hasPrice } from "@/solana/actions";
 "use client";
 
@@ -775,13 +776,13 @@ function CoinFlipSession({context}:{context:{current:{connection:Connection;wall
   },[connection,activeAccountId,loggedIn]);
 
   useEffect(()=>{
-    let stopped=false,busy=false;let timer:number|undefined;
+    let stopped=false,busy=false,dirty=false,revision=0;let timer:number|undefined;
     const load=async()=>{
-      if(stopped||busy||document.hidden)return;busy=true;
+      if(stopped||document.hidden)return;if(busy){dirty=true;return;}busy=true;dirty=false;const readRevision=revision;
       if(timer!==undefined)window.clearTimeout(timer);
       try {
         const limits=await gamesConfig(connection);
-        if(stopped||!stillCurrent())return;
+        if(stopped||!stillCurrent()||readRevision!==revision)return;
         const min=asBig(limits.minBet),max=asBig(limits.maxBet);
         if(min<=0n||max<min||max>(1n<<64n)-1n)throw Error("Invalid Coinflip limits");
         setMinBet(min.toString());setMaxBet(max.toString());
@@ -789,11 +790,13 @@ function CoinFlipSession({context}:{context:{current:{connection:Connection;wall
         setPaused(!!(limits.paused||(limits.pausedMask&1)||!hasPrice));
         setConfigAt(Date.now());
       }catch{if(!stopped&&stillCurrent())setConfigAt(0);}
-      finally{busy=false;if(!stopped)timer=window.setTimeout(load,15000);}
+      finally{busy=false;if(!stopped)timer=window.setTimeout(load,dirty?500:15000);}
     };
     void load();const resume=()=>{if(!document.hidden)void load();else setConfigAt(0);};
+    // A pause/limit change should not wait for the regular 15s poll.
+    const unwatch=watchDisplayAccounts(connection,[pda(GAMES,"config")],()=>{revision++;setConfigAt(0);void load();});
     document.addEventListener("visibilitychange",resume);
-    return ()=>{stopped=true;if(timer!==undefined)window.clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
+    return ()=>{stopped=true;unwatch();if(timer!==undefined)window.clearTimeout(timer);document.removeEventListener("visibilitychange",resume);};
   },[connection]);
 
   function startFlipAnimation(target: Side, from: number, gameId: string, replay: boolean) {

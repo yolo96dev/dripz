@@ -1,3 +1,4 @@
+import { readLinkedDisplayAccounts, displayRent, watchDisplayAccounts } from "@/solana/liveRead";
 import { CORE, GAMES, pda, le64, asBig, assertMainnet, decode } from "@/solana/client";
 import { account, checked, profile as coreProfile, xp as coreXp, buildAirdrop, sendChecked, rawAmount } from "@/solana/actions";
 "use client";
@@ -935,22 +936,27 @@ function toAirdropRoundView(
   };
 }
 
-async function readAirdropPanelDirect(connection:any,player:PublicKey|null):Promise<{config:AirdropConfigView;round:AirdropRoundView|null;phase:'IDLE'|'TIP'|'JOIN'|'ENDED';canTip:boolean;canJoin:boolean}>{
+async function readAirdropPanelDirect(connection:any,player:PublicKey|null,display=false):Promise<{config:AirdropConfigView;round:AirdropRoundView|null;phase:'IDLE'|'TIP'|'JOIN'|'ENDED';canTip:boolean;canJoin:boolean}>{
   const bankKey=pda(CORE,'airdrop-bank');
   const programs=await checked(connection);
-  const [configInfo,info,clock]=await connection.getMultipleAccountsInfo([pda(CORE,'config'),bankKey,SYSVAR_CLOCK_PUBKEY],'confirmed');
+  const heads=[pda(CORE,'config'),bankKey,SYSVAR_CLOCK_PUBKEY];
+  const live=display?await readLinkedDisplayAccounts(connection,'airdrop',heads,values=>{
+    const bank=decode(programs.core,'airdropBank',values[1]);
+    return asBig(bank.lastId)>0n?pda(CORE,'airdrop',le64(bank.lastId)):null;
+  },key=>[key,...(player?[pda(CORE,'airdrop-ticket',key.toBuffer(),player.toBuffer()),pda(CORE,'player',player.toBuffer())]:[])]):null;
+  const [configInfo,info,clock]=live?live.head:await connection.getMultipleAccountsInfo(heads,'confirmed');
   const c=decode(programs.core,'config',configInfo), b=decode(programs.core,'airdropBank',info);
   if(!info||!clock||clock.owner.toBase58()!=="Sysvar1111111111111111111111111111111111111"||clock.data.byteLength!==40)throw Error("Airdrop state or chain clock unavailable.");
   const now=new DataView(clock.data.buffer,clock.data.byteOffset,clock.data.byteLength).getBigInt64(32,true);
   if(now<=0n)throw Error("Airdrop chain time unavailable.");
-  const rent=await connection.getMinimumBalanceForRentExemption(info.data.length,'confirmed');
+  const rent=display?await displayRent(connection,info.data.length):await connection.getMinimumBalanceForRentExemption(info.data.length,'confirmed');
   const config:AirdropConfigView={owner:c.admin.toBase58(),xp_program_id:CORE.toBase58(),paused:!!(c.pausedMask&4),tip_duration_sec:c.tipDuration.toString(),join_duration_sec:c.joinDuration.toString(),reserve_bps:String(c.airdropBps),base_weight:c.baseWeight.toString(),level_multiplier:c.levelMultiplier.toString(),treasury_balance_lamports:String(Math.max(0,(info?.lamports??0)-rent)),active_round_id:b.lastId.toString(),next_round_id:(asBig(b.lastId)+1n).toString(),next_round_at_ms:(asBig(b.activeUntil)*1000n).toString(),airdrop_interval_sec:c.airdropInterval.toString()};
-  const key=pda(CORE,'airdrop',le64(b.lastId));const r=asBig(b.lastId)>0n?await account(connection,'core','airdropRound',key,true):null;
+  const key=pda(CORE,'airdrop',le64(b.lastId));const r=asBig(b.lastId)>0n?(live?decode(programs.core,'airdropRound',live.linked[0],true):await account(connection,'core','airdropRound',key,true)):null;
   if(!r)return {config,round:null,phase:'IDLE',canTip:false,canJoin:false};
   if(asBig(r.id)!==asBig(b.lastId))throw Error('Airdrop round changed.');
   const tip=asBig(r.tipEnd),join=asBig(r.joinEnd);
   const phase=now<tip?'TIP':now<join?'JOIN':'ENDED';
-  const [ticket,p]=player&&phase==='JOIN'?await Promise.all([account(connection,'core','airdropTicket',pda(CORE,'airdrop-ticket',key.toBuffer(),player.toBuffer()),true),account(connection,'core','player',pda(CORE,'player',player.toBuffer()),true)]):[null,null];
+  const [ticket,p]=player&&phase==='JOIN'?(live?[decode(programs.core,'airdropTicket',live.linked[1],true),decode(programs.core,'player',live.linked[2],true)]:await Promise.all([account(connection,'core','airdropTicket',pda(CORE,'airdrop-ticket',key.toBuffer(),player.toBuffer()),true),account(connection,'core','player',pda(CORE,'player',player.toBuffer()),true)])):[null,null];
   const round:AirdropRoundView={round_id:r.id.toString(),state:phase,started_at_ms:((asBig(b.activeUntil)-asBig(c.airdropInterval))*1000n).toString(),tip_ends_at_ms:(tip*1000n).toString(),join_ends_at_ms:(join*1000n).toString(),reserved_from_treasury_lamports:'—',tipped_lamports:'—',total_pot_lamports:r.pot.toString(),participants_count:'—',total_weight:r.weight.toString(),created_by:r.payer.toBase58()};
   return {config,round,phase,canTip:!!player&&!config.paused&&phase==='TIP',canJoin:!!player&&!config.paused&&phase==='JOIN'&&!ticket&&asBig(p?.lifetimeUsdMicros??0)>=asBig(r.minXpMicros)};
 }
@@ -2957,6 +2963,8 @@ useEffect(() => {
   const [airdropRefreshBusy, setAirdropRefreshBusy] = useState(false);
   const [airdropActionBusy, setAirdropActionBusy] = useState(false);
   const [airdropError, setAirdropError] = useState("");
+  const [airdropVerifiedAt,setAirdropVerifiedAt]=useState(0);
+  const airdropEventRefresh=useRef<()=>void>(()=>{});
   const [airdropTickMs, setAirdropTickMs] = useState<number>(() => Date.now());
   const [airdropTipMenuOpen, setAirdropTipMenuOpen] = useState(false);
   const airdropControlsRef = useRef<HTMLDivElement>(null);
@@ -3088,7 +3096,9 @@ useEffect(() => {
     ? "Current airdrop pot (including tips)"
     : "Estimated next airdrop from the available treasury";
 
+  const airdropStale = airdropViewScope.current!==actionScopeRef.current || !!airdropError || !airdropVerifiedAt || airdropTickMs-airdropVerifiedAt>20_000;
   const airdropActionDisabled =
+    airdropStale ||
     !walletAddress || airdropViewScope.current!==actionScopeRef.current ||
     (airdropPhase==="JOIN" && !!sharedPending) || walletTxActive ||
     !REWARDS_PROGRAM_ID ||
@@ -3102,6 +3112,7 @@ useEffect(() => {
   // let an already-known, active TIP round open immediately while the fresh
   // RPC read is running. The existing transaction guard above still blocks send.
   const airdropTipOpenDisabled =
+    airdropStale ||
     !walletAddress || airdropViewScope.current!==actionScopeRef.current ||
     !REWARDS_PROGRAM_ID ||
     !airdropConfig ||
@@ -3120,10 +3131,12 @@ useEffect(() => {
     const task=(async()=>{
       if(!REWARDS_PROGRAM_ID)return;
       if(showBusy)setAirdropRefreshBusy(true);
+      const started=Date.now();
       try{
-        const panel=await readAirdropPanelDirect(scope.connection,scope.wallet?new PublicKey(scope.wallet):null);
+        const panel=await readAirdropPanelDirect(scope.connection,scope.wallet?new PublicKey(scope.wallet):null,true);
         if(!actionCurrent(scope))return;
         airdropViewScope.current=scope;
+        setAirdropVerifiedAt(started);setAirdropTickMs(Date.now());
         setAirdropConfig(panel.config);setAirdropRound(panel.round);setAirdropPhase(panel.phase);
         setAirdropCanTip(panel.canTip);setAirdropCanJoin(panel.canJoin);setAirdropError("");
       }catch(e:any){
@@ -3138,14 +3151,38 @@ useEffect(() => {
   }
   useEffect(()=>{
     if(!isOpen)return;
-    const refresh=()=>{if(!document.hidden){setAirdropTickMs(Date.now());void refreshAirdropPanel(true);}};
+    let stopped=false,running=false,dirty=false;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    let lastStart=0;
+    const run=async()=>{
+      if(stopped||document.hidden)return;
+      if(running){dirty=true;return;}
+      clearTimeout(timer);
+      const wait=1000-(Date.now()-lastStart);
+      if(wait>0){timer=setTimeout(()=>void run(),wait);return;}
+      running=true;dirty=false;lastStart=Date.now();
+      setAirdropTickMs(Date.now());
+      try{await refreshAirdropPanel(false);}finally{
+        running=false;
+        if(!stopped)timer=setTimeout(()=>void run(),dirty?300:8000);
+      }
+    };
+    const refresh=()=>{void run();};
+    airdropEventRefresh.current=refresh;
     refresh();
-    const t1=window.setInterval(()=>{if(!document.hidden)setAirdropTickMs(Date.now());},1000);
-    const t2=window.setInterval(()=>{if(!document.hidden)void refreshAirdropPanel(false);},15000);
+    const tick=window.setInterval(()=>{if(!document.hidden)setAirdropTickMs(Date.now());},1000);
     document.addEventListener("visibilitychange",refresh);
     window.addEventListener("online",refresh);
-    return()=>{window.clearInterval(t1);window.clearInterval(t2);document.removeEventListener("visibilitychange",refresh);window.removeEventListener("online",refresh);};
+    return()=>{stopped=true;clearTimeout(timer);window.clearInterval(tick);airdropEventRefresh.current=()=>{};document.removeEventListener("visibilitychange",refresh);window.removeEventListener("online",refresh);};
   },[isOpen,walletAddress,connection]);
+  useEffect(()=>{
+    if(!isOpen)return;
+    const keys=[pda(CORE,'config'),pda(CORE,'airdrop-bank')];
+    if(airdropRound?.round_id && /^\d+$/.test(airdropRound.round_id))keys.push(pda(CORE,'airdrop',le64(airdropRound.round_id)));
+    return watchDisplayAccounts(connection,keys,()=>airdropEventRefresh.current());
+  },[isOpen,connection,airdropRound?.round_id]);
+  // The local countdown crosses phase boundaries without a page reload.
+  useEffect(()=>{if(isOpen&&airdropFetchedPhase!==airdropPhase)airdropEventRefresh.current();},[isOpen,airdropPhase,airdropFetchedPhase]);
 
   async function submitAirdropTip(){
     if(airdropTipPendingRef.current||airdropJoinPendingRef.current||airdropTipSuccess||airdropTipRetryBlocked)return;
@@ -4760,9 +4797,9 @@ function renderInputOverlayText(text: string, placeholder: string) {
               <div className="dripz-airdrop-progress-fill" style={{ width: `${airdropProgressPct}%` }} />
             </div>
 
-            {airdropError ? (
+            {(airdropError || (airdropVerifiedAt>0 && airdropStale)) ? (
               <div role="status" className="dripz-airdrop-unavailable">
-                Airdrop data unavailable. Waiting for refresh.
+                {airdropRound || airdropConfig ? "Last verified airdrop data · reconnecting…" : "Airdrop data unavailable. Retrying automatically."}
               </div>
             ) : null}
           </div>

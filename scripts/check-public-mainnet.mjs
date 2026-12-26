@@ -1,4 +1,4 @@
-// Read-only check of the dedicated Mainnet Helius browser endpoint and the exact deployed account layout.
+// Read-only check of the configured Mainnet browser endpoint and the exact deployed account layout.
 // This never constructs, signs or sends a transaction.
 import {Connection,PublicKey} from '@solana/web3.js';
 import {Program} from '@coral-xyz/anchor';
@@ -14,7 +14,7 @@ try{
  const allowed=preflight.headers.get('access-control-allow-origin');
  if(!preflight.ok)throw Error('RPC HTTP '+preflight.status);
  if(![origin,'*'].includes(allowed))throw Error('CORS origin blocked');
- console.log('PASS: Helius browser RPC CORS.');
+ console.log('PASS: Mainnet browser RPC CORS.');
  stage='genesis and program accounts';
  const boundedFetch=(url,opts)=>{const headers=new Headers(opts?.headers);headers.set('Origin',origin);return fetch(url,{...opts,headers,signal:AbortSignal.timeout(20000),redirect:'error'}).then(r=>{if(!r.ok)throw Error('RPC HTTP '+r.status);const allowed=r.headers.get('access-control-allow-origin');if(![origin,'*'].includes(allowed))throw Error('CORS origin blocked');return r;});};
  const connection=new Connection(config.rpc,{commitment:'finalized',fetch:boundedFetch,disableRetryOnRateLimit:true});

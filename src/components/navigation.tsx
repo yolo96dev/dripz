@@ -4,6 +4,7 @@ import { notify } from "../notifications/index";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { RPC, buildProfile } from "@/solana/client";
 import { readOnlyMode } from "@/solana/deployment";
+import { gatewayWebSocket } from "@/solana/rpcPolicy";
 import { profile as readNewProfile, xp as readPlayerXp, sendChecked } from "@/solana/actions";
 import PlayerProfilePopup from "@/components/PlayerProfilePopup";
 import GettingStartedGuide from "@/components/GettingStartedGuide";
@@ -54,7 +55,7 @@ type NetworkContextValue = {
 };
 
 const NetworkContext = createContext<NetworkContextValue | null>(null);
-const NAV_CONNECTION_CONFIG = { commitment: "confirmed" as const };
+const NAV_CONNECTION_CONFIG = {commitment:"confirmed" as const,disableRetryOnRateLimit:true,wsEndpoint:gatewayWebSocket(RPC)};
 const NAV_NETWORK: NetworkContextValue = { network: "mainnet-beta", setNetwork: () => {} };
 
 export function useDripzNetwork() {

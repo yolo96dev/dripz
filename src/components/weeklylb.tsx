@@ -1,6 +1,7 @@
+import { watchDisplayAccounts } from "@/solana/liveRead";
 "use client";
 
-import { CORE, decode } from "@/solana/client";
+import { CORE, decode, pda } from "@/solana/client";
 import { playerKey, cachedRounds, checked } from "@/solana/actions";
 import { weekly, xpView } from "@/solana/restored";
 import { sharedSolPrice, type SolPrice } from "@/solana/sharedSolPrice";
@@ -353,6 +354,7 @@ function WeeklyLeaderboardView({connection,isCurrent}:{connection:Connection;isC
     if(WEEKLY_LB_COMING_SOON)return;
     let disposed=false,running=false,lastStart=0;
     let profileTimer:number|undefined;
+    let weekTimer:number|undefined, unwatch:()=>void=()=>{}, watchedWeek="";
     const volumeCache=new Map<string,{at:number;value:bigint|null}>();
     type ProfileSnapshot={username:string;pfp_url:string|null;level:number|null};
     const profileCache=new Map<string,{at:number;value:ProfileSnapshot}>();
@@ -380,6 +382,23 @@ function WeeklyLeaderboardView({connection,isCurrent}:{connection:Connection;isC
           if(cached&&isFresh(cached.at,Date.now(),60_000)){profiles.set(wallet,cached.value);return false;}
           return true;
         });
+        const nextRows:UiRow[]=walletRows.map(l=>{
+          const wallet=l.wallet.toBase58(),score=unsigned(l.usdMicros).toString(),payout=unsigned(l.payout);
+          const cached=volumeCache.get(volumeKey(epochId,startMs,endMs,wallet,score));
+          const value=cached&&isFresh(cached.at,Date.now(),VOLUME_TTL_MS)?cached.value:null;
+          return {epoch_id:epochId,player:wallet,weekly_usd_micros:score,wager_lamports:value===null?null:value.toString(),wagerSol:value===null?"—":lamportsToSol4(value.toString()),
+            ...(profiles.get(wallet)??{username:"Player",pfp_url:null,level:null}),
+            payout_lamports:payout.toString(),payoutSol:lamportsToSol4(payout.toString()),payoutPercent:l.percent.toFixed(2)+"%",isPaidSpot:payout>0n};
+        });
+        setConfig(nextConfig);setBudget(amountLamports);setRows(nextRows);setLoadedAt(Date.now());setNowMs(Date.now());setErr("");setLoading(false);
+        loadOutage.current=false;
+        if(watchedWeek!==weekAddress){
+          unwatch();watchedWeek=weekAddress;
+          unwatch=watchDisplayAccounts(connection,[pda(CORE,'config'),new PublicKey(weekAddress)],()=>{
+            if(weekTimer!==undefined)window.clearTimeout(weekTimer);
+            weekTimer=window.setTimeout(()=>void refresh(),Math.max(300,WEEKLY_MIN_REFRESH_MS-(Date.now()-lastStart)));
+          });
+        }
         const keys=missingProfiles.map(l=>playerKey(new PublicKey(l.wallet.toBase58())));
         try{
           if(keys.length){
@@ -402,16 +421,8 @@ function WeeklyLeaderboardView({connection,isCurrent}:{connection:Connection;isC
           }
         }catch{/* A profile read outage must not hide valid rankings. */}
         guard();
-        const nextRows:UiRow[]=walletRows.map(l=>{
-          const wallet=l.wallet.toBase58(),score=unsigned(l.usdMicros).toString(),payout=unsigned(l.payout);
-          const cached=volumeCache.get(volumeKey(epochId,startMs,endMs,wallet,score));
-          const value=cached&&isFresh(cached.at,Date.now(),VOLUME_TTL_MS)?cached.value:null;
-          return {epoch_id:epochId,player:wallet,weekly_usd_micros:score,wager_lamports:value===null?null:value.toString(),wagerSol:value===null?"—":lamportsToSol4(value.toString()),
-            ...(profiles.get(wallet)??{username:"Player",pfp_url:null,level:null}),
-            payout_lamports:payout.toString(),payoutSol:lamportsToSol4(payout.toString()),payoutPercent:l.percent.toFixed(2)+"%",isPaidSpot:payout>0n};
-        });
-        setConfig(nextConfig);setBudget(amountLamports);setRows(nextRows);setLoadedAt(Date.now());setNowMs(Date.now());setErr("");setLoading(false);
-        loadOutage.current=false;
+        // Optional profile failures must not delay the primary standings.
+        setRows(current=>current.map(row=>row.epoch_id===epochId&&profiles.has(row.player)?{...row,...profiles.get(row.player)!}:row));
         // Reuse matched scores (including unavailable results for one full poll).
         // Only request game history if at least one exact score lacks a fresh match.
         const missing=nextRows.filter(row=>{
@@ -456,7 +467,7 @@ function WeeklyLeaderboardView({connection,isCurrent}:{connection:Connection;isC
     void refresh();
     const interval=window.setInterval(refresh,WEEKLY_POLL_MS);
     document.addEventListener("visibilitychange",resume);window.addEventListener("focus",resume);window.addEventListener("dripz-profile-updated",updated);
-    return()=>{disposed=true;window.clearInterval(interval);if(profileTimer!==undefined)window.clearTimeout(profileTimer);document.removeEventListener("visibilitychange",resume);window.removeEventListener("focus",resume);window.removeEventListener("dripz-profile-updated",updated);};
+    return()=>{disposed=true;unwatch();if(weekTimer!==undefined)window.clearTimeout(weekTimer);window.clearInterval(interval);if(profileTimer!==undefined)window.clearTimeout(profileTimer);document.removeEventListener("visibilitychange",resume);window.removeEventListener("focus",resume);window.removeEventListener("dripz-profile-updated",updated);};
   },[connection]);
 
   // Lifetime payouts are expensive to audit. Load only when the dropdown is

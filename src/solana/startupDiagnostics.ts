@@ -17,9 +17,9 @@ const safeErrors:Record<string,string>={
 export function startupFailureMessage(error:unknown):string{
  const message=error instanceof Error?error.message:typeof error==='string'?error:'';
  if(Object.prototype.hasOwnProperty.call(safeErrors,message))return safeErrors[message];
- if(/(?:HTTP\s*|\bstatus\s*)(401|403)\b/i.test(message))return 'RPC access denied. Check the Helius frontend key and allowed website domains.';
- if(/(?:HTTP\s*|\bstatus\s*)429\b|\btoo many requests\b|rate limit/i.test(message))return 'RPC request limit reached. Check Helius credits and rate limits.';
- if(/(?:HTTP\s*|\bstatus\s*)5\d\d\b/i.test(message))return 'RPC provider is temporarily unavailable. Check the Helius service.';
+ if(/(?:HTTP\s*|\bstatus\s*)(401|403)\b/i.test(message))return 'RPC access denied. Check the DRIPZ RPC gateway and allowed website domains.';
+ if(/(?:HTTP\s*|\bstatus\s*)429\b|\btoo many requests\b|rate limit/i.test(message))return 'RPC request limit reached. Check Gateway V3 capacity and upstream RPC credits.';
+ if(/(?:HTTP\s*|\bstatus\s*)5\d\d\b/i.test(message))return 'RPC provider is temporarily unavailable. Check the RPC gateway and upstream service.';
  if(/(?:HTTP\s*|\bstatus\s*)4\d\d\b/i.test(message))return 'RPC provider rejected the request. Check the configured Mainnet endpoint.';
  if(/failed to fetch|fetch failed|networkerror|network request|load failed|cors|enotfound|econnrefused|abort/i.test(message))return 'RPC connection failed. Check the website domain allowlist, network and RPC endpoint.';
  if(/^Missing (config|gamesConfig|registration|bank|rewards) account$/.test(message))return 'A required '+message.slice(8)+ ' was not found on Mainnet.';

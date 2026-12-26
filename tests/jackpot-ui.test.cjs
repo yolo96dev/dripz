@@ -8,7 +8,7 @@ const ts = require('typescript');
 class Key { constructor(value){this.bytes=Buffer.isBuffer(value)?Buffer.from(value):Buffer.from(value,'hex');} toBase58(){return this.bytes.toString('hex');} equals(o){return this.toBase58()===o.toBase58();} }
 const GAMES=new Key(Buffer.alloc(32,7)), EMPTY=new Key(Buffer.alloc(32));
 const creator=new Key(Buffer.alloc(32,8)), a=new Key(Buffer.alloc(32,1)), b=new Key(Buffer.alloc(32,2));
-function load(name,imports,env={VITE_DRIPZ_PYTH_PRICE_ACCOUNT:""}){const src=fs.readFileSync(path.join(__dirname,'../src/lib',name+'.ts'),'utf8').replaceAll('import.meta.env','('+JSON.stringify(env)+')');const js=ts.transpileModule(src,{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText;const m={exports:{}};new Function('require','module','exports',js)(key=>imports[key]??(key==='@/solana/archive'?{readArchivedJackpot:async()=>null}:key==='@/solana/archive-format.mjs'?require('../src/solana/archive-format.mjs'):key==='@/solana/referrals'?{wagerReferralAccounts:()=>({})}:key.startsWith('./')?load(key.slice(2),imports,env):require(key)),m,m.exports);return m.exports;}
+function load(name,imports,env={VITE_DRIPZ_PYTH_PRICE_ACCOUNT:""}){const src=fs.readFileSync(path.join(__dirname,'../src/lib',name+'.ts'),'utf8').replaceAll('import.meta.env','('+JSON.stringify(env)+')');const js=ts.transpileModule(src,{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText;const m={exports:{}};new Function('require','module','exports',js)(key=>imports[key]??(key==='@/solana/liveRead'?require('../src/solana/liveRead.ts'):key==='@/solana/archive'?{readArchivedJackpot:async()=>null}:key==='@/solana/archive-format.mjs'?require('../src/solana/archive-format.mjs'):key==='@/solana/referrals'?{wagerReferralAccounts:()=>({})}:key.startsWith('./')?load(key.slice(2),imports,env):require(key)),m,m.exports);return m.exports;}
 const t=load('jackpotTickets',{'@solana/web3.js':{PublicKey:Key},'@/solana/client':{GAMES}});
 const r=load('jackpotResults',{});
 const adapter=load('jackpotSolana',{'@solana/web3.js':{PublicKey:Key},'@/solana/client':{GAMES,EMPTY,asBig:v=>BigInt(v.toString())},'@/solana/actions':{},'./jackpotTickets':t});
@@ -44,16 +44,28 @@ test('landing profiles vary but remain inside the same winning tile',()=>{const 
 test('confirmed event cache provides exact repeat tickets without RPC reads',()=>{const c={};t.recordJackpotLogs(c,GAMES,creator,3n,'test',logs(event(a,10,1,1),event(b,70,2,2),event(a,20,3,3)));assert.deepEqual(t.cachedJackpotTickets(c,GAMES,round),decoded);assert.equal(t.cachedJackpotTickets(c,GAMES,{...round,betCount:4}),null);});
 
 test('known active jackpot builds from one fresh combined account read and retains deadline checks',async()=>{
-  const key=creator,config=GAMES,price=b.toBase58();let combined=0,roundReads=0,instructions=0;
+  const key=creator,config=GAMES,price=b.toBase58();let combined=0,roundReads=0,instructions=0,displayReads=0;
   const fresh={...round,state:0,kind:1,deadline:99999n,minBet:1n,maxBet:500n,jpDuration:60n,feeRates:[230,50,100,20,50],house:a,requestSlot:0n,housePaid:0n,devPending:0n,spinPaid:0n,weeklyPaid:0n,airdropPaid:0n,progressiveContribution:0n};
   const g={activeJackpot:key,paused:false,pausedMask:0,nextJackpotNonce:4n};
   class Tx {add(i){this.instruction=i;return this;}}
   const sdk={games:{methods:{enter:(amount,seed)=>({accountsStrict:accounts=>({remainingAccounts:()=>({instruction:async()=>{instructions++;return {amount,seed,accounts};}})})})}}};
-  const c={getMultipleAccountsInfo:async(keys,commitment)=>{combined++;assert.deepEqual(keys,[key,config]);assert.equal(commitment,'confirmed');return [fresh,g];}};
+  const c={
+    getMultipleAccountsInfoAndContext:async(keys,options)=>{
+      displayReads++;
+      assert.equal(options.commitment,'confirmed');
+      if(displayReads===1){
+        assert.deepEqual(keys,[config]);
+        return {context:{slot:100},value:[g]};
+      }
+      assert.deepEqual(keys,[config,key]);
+      assert.equal(options.minContextSlot,100);
+      return {context:{slot:101},value:[g,fresh]};
+    },
+    getMultipleAccountsInfo:async(keys,commitment)=>{combined++;assert.deepEqual(keys,[key,config]);assert.equal(commitment,'confirmed');return [fresh,g];}};
   const j=load('jackpotSolana',{'@solana/web3.js':{PublicKey:Key,Transaction:Tx,SystemProgram:{programId:EMPTY}},'@/solana/client':{GAMES,EMPTY,asBig:v=>BigInt(v.toString()),decode:(p,name,info)=>info},'@/solana/actions':{gamesConfig:async()=>g,getRound:async()=>{roundReads++;return fresh;},checked:async()=>sdk,cfg:()=>config,roundKey:()=>key,bn:n=>n,seed:()=>Array(32).fill(1),nowSec:()=>100},'./jackpotTickets':t},{VITE_DRIPZ_PYTH_PRICE_ACCOUNT:price});
   await j.jackpotView(c,GAMES.toBase58(),'get_active_round');
   const tx=await j.buildJackpotTransaction(c,GAMES.toBase58(),a,'enter',{round_id:'4'},'10');
-  assert.equal(tx.instruction.amount,10n);assert.equal(combined,1);assert.equal(roundReads,1);assert.equal(instructions,1);
+  assert.equal(tx.instruction.amount,10n);assert.equal(combined,1);assert.equal(roundReads,0);assert.equal(displayReads,2);assert.equal(instructions,1);
   fresh.deadline=100n;
   await assert.rejects(j.buildJackpotTransaction(c,GAMES.toBase58(),a,'enter',{round_id:'4'},'10'),/Betting has closed/);
   assert.equal(instructions,1);assert.equal(combined,2);

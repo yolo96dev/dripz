@@ -1,9 +1,10 @@
+import { readLinkedDisplayAccounts, displayRent } from "@/solana/liveRead";
 import { wagerReferralAccounts } from '@/solana/referrals';
 // Compatibility layer for the existing Jackpot UI, backed by program-owned PDAs.
 import { Connection, PublicKey, Transaction, SystemProgram } from '@solana/web3.js';
 import { Buffer } from 'buffer';
 import { asBig, GAMES, EMPTY, decode, getPrograms, pda } from '@/solana/client';
-import { availableBank, buildClaim, gamesConfig, getRound, listRounds, cachedRounds, checked, cfg, roundKey, bn, seed, nowSec } from '@/solana/actions';
+import { buildClaim, getRound, listRounds, cachedRounds, checked, cfg, roundKey, bn, seed, nowSec } from '@/solana/actions';
 import { assertWagerBounds } from './jackpotSafety';
 import { committedHybridBeacon, isHybridVersion } from './jackpotResults';
 import { readJackpotTickets, cachedJackpotTickets, type JackpotTicket } from './jackpotTickets';
@@ -30,7 +31,24 @@ const cache=new WeakMap<Connection,{at:number;promise:Promise<{g:any;key:PublicK
 const history=new WeakMap<Connection,Map<string,{at:number;promise:ReturnType<typeof listRounds>}>>();
 const known=new WeakMap<Connection,Map<string,PublicKey>>();
 function remember(c:Connection,r:any,key:PublicKey){let m=known.get(c);if(!m){m=new Map();known.set(c,m);}m.set(id(r),key);if(m.size>64)m.delete(m.keys().next().value!);}
-async function active(c:Connection){const old=cache.get(c);if(old&&Date.now()-old.at<1000)return old.promise;const promise=(async()=>{const g=await gamesConfig(c);const key:PublicKey=g.activeJackpot;const r=key.equals(EMPTY)?null:await getRound(c,key);if(!key.equals(EMPTY)&&(!r||r.__archived))throw Error('Active jackpot unavailable');if(r&&r.kind!==1)throw Error('Wrong active jackpot kind');if(r)remember(c,r,key);return {g,key,r};})();cache.set(c,{at:Date.now(),promise});promise.catch(()=>{if(cache.get(c)?.promise===promise)cache.delete(c)});return promise;}
+async function active(c:Connection){
+  const old=cache.get(c);if(old&&Date.now()-old.at<1000)return old.promise;
+  const promise=(async()=>{
+    const {games}=await checked(c);
+    const view=await readLinkedDisplayAccounts(c,'jackpot',[cfg(GAMES)],values=>{
+      const g=decode(games,'gamesConfig',values[0]);
+      return g.activeJackpot.equals(EMPTY)?null:g.activeJackpot;
+    },key=>[key]);
+    const g=decode(games,'gamesConfig',view.head[0]),key:PublicKey=g.activeJackpot;
+    const r=view.key?decode(games,'round',view.linked[0],true):null;
+    if(view.key&&(!r||r.kind!==1||!roundKey(1,r.creator,r.nonce).equals(key)))throw Error('Active jackpot unavailable');
+    if(r)remember(c,r,key);
+    return {g,key,r};
+  })();
+  const entry={at:Infinity,promise};cache.set(c,entry);
+  void promise.then(()=>{entry.at=Date.now();},()=>{if(cache.get(c)===entry)cache.delete(c);});
+  return promise;
+}
 export function invalidateJackpot(c:Connection,activeOnly=false){cache.delete(c);if(!activeOnly)history.delete(c);}
 async function byId(c:Connection,roundId:any){const n=BigInt(String(roundId));if(n<=0n)return null;const a=cache.get(c);if(a&&Date.now()-a.at<1000){const snapshot=await a.promise;if(snapshot.r&&id(snapshot.r)===String(n))return {publicKey:snapshot.key,account:snapshot.r};}let map=history.get(c);if(!map){map=new Map();history.set(c,map);}let row=map.get(String(n));if(!row||Date.now()-row.at>1500){const key=known.get(c)?.get(String(n));const promise=key?getRound(c,key).then(r=>r?[{publicKey:key,account:r}]:listRounds(c,1,n-1n)):listRounds(c,1,n-1n);row={at:Date.now(),promise};map.set(String(n),row);const target=row;promise.catch(()=>{if(map?.get(String(n))===target)map.delete(String(n));});if(map.size>32)map.delete(map.keys().next().value!);}const rows=await row.promise;if(rows.length>1)throw Error('Duplicate jackpot nonce');if(rows[0])remember(c,rows[0].account,rows[0].publicKey);return rows[0]??null;}
 // A confirmed account subscription carries the same program-owned bytes as
@@ -52,7 +70,14 @@ export async function jackpotView(c:Connection,programId:string,method:string,ar
   if(programId!==GAMES.toBase58())throw Error('Wrong Games program');
   if(['get_active_round_id','get_active_round','get_paused','get_cumulative_jackpots'].includes(method)){
     const {g,r,key}=await active(c);
-    switch(method){case 'get_active_round_id':return r?id(r):(asBig(g.nextJackpotNonce)+1n).toString();case 'get_active_round':return r?jackpotRoundView(r,key):null;case 'get_paused':return g.paused||!!(g.pausedMask&2);case 'get_cumulative_jackpots':{const [a,b]=await Promise.all([availableBank(c,1),availableBank(c,2)]);return {enabled:true,jp1_pool_lamports:s(a),jp2_pool_lamports:s(b),jp1_odds:s(g.progressiveOdds[0]),jp2_odds:s(g.progressiveOdds[1])};}}
+    switch(method){case 'get_active_round_id':return r?id(r):(asBig(g.nextJackpotNonce)+1n).toString();case 'get_active_round':return r?jackpotRoundView(r,key):null;case 'get_paused':return g.paused||!!(g.pausedMask&2);case 'get_cumulative_jackpots':{
+      const {games}=await checked(c);
+      const values=await c.getMultipleAccountsInfo([1,2].map(kind=>pda(GAMES,'bank',Buffer.from([kind]))),'confirmed');
+      const [a,b]=await Promise.all(values.map(async(info,i)=>{
+        if(!info||decode(games,'bank',info).kind!==i+1)throw Error('Bank mismatch');
+        const rent=await displayRent(c,info.data.length);return BigInt(Math.max(0,info.lamports-rent));
+      }));
+      return {enabled:true,jp1_pool_lamports:s(a),jp2_pool_lamports:s(b),jp1_odds:s(g.progressiveOdds[0]),jp2_odds:s(g.progressiveOdds[1])};}}
   }
   if(method==='list_entries_cached'){
     // No network read: only use a matching active snapshot already retrieved by refreshAll.
